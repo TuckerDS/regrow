@@ -40,7 +40,8 @@ pub const MAX_BATCH: u64 = 0x7F; // lote máx. = reintentos de write_sector
 pub const BAD_SECTOR_WINDOW: u64 = 0x5000; // 10 MB cerca de un fallo ⇒ lote 1
 pub const EXTRA_VERIFY_PASSES: u32 = 3; // pasadas extrañas post-escritura
 pub const GRID_CELLS: usize = 50; // barra de estado CLI
-pub const PRESCAN_CHUNK: usize = 128; // sectores por bloque bulk (64 KiB)
+pub const PRESCAN_CHUNK: usize = 128; // sub-bloque de aislamiento cerca del problema (64 KiB)
+pub const BULK_CHUNK_DEFAULT: usize = 1024; // barrido bulk por defecto (512 KiB)
 pub const POLL_SECTORS: u64 = 8192; // cadencia de poll del monitor de salud
 pub const UI_TICK: Duration = Duration::from_millis(100); // refresco del panel vivo
 
@@ -182,6 +183,10 @@ pub struct EngineOptions {
     /// Prescan bulk para Scan/Repair/Refresh (los bloques sanos se saltean
     /// sin lectura sector a sector). No aplica a Regenerate: ahí se escribe todo.
     pub prescan: bool,
+    /// Tamaño del bloque de barrido bulk en sectores (`prescan`/`scan`).
+    /// `None` ⇒ `BULK_CHUNK_DEFAULT`; la degradación cerca del problema usa
+    /// siempre sub-bloques de `PRESCAN_CHUNK`. El CLI lo valida en {128..1024}.
+    pub bulk: Option<usize>,
     /// Prescan/medición con verificación directa del firmware (ATA READ
     /// VERIFY, sin transferir contenido por el bus). Donde el medio no la
     /// expone, `SectorSource` degrada automáticamente a lecturas normales.
@@ -214,6 +219,7 @@ impl EngineOptions {
             bands: Some(DEFAULT_LATENCY_BANDS),
             allow_data_loss: false,
             prescan: false,
+            bulk: None,
             verify: false,
             op_timeout: Duration::from_secs(30),
             ranges: None,
@@ -436,11 +442,75 @@ fn cell_idx_for(cur: u32, start: u32, cell_span: u64) -> usize {
 
 // ---------------------------------------------------------------- prescan ----
 
-/// Lectura bulk por bloques de `PRESCAN_CHUNK` sectores. Cada bloque se lee
-/// con una sola `read_chunk`; si falla o es lento (supera el retardo, o con
-/// bandas activas su media por sector supera el umbral T1), se aísla sector a
-/// sector para clasificar Unreadable/Slow(banda). Los bloques sanos no se
-/// releen: el pase posterior los saltea (`healthy_skipped`).
+/// Intento bulk sobre `n` sectores contiguos, cronometrado EN la lectura de
+/// dispositivo (la misma lectura que clasifica; sirve al barrido y al
+/// sub-bloque).
+fn bulk_read<S: SectorSource + ?Sized>(
+    src: &mut S,
+    opts: &EngineOptions,
+    chunk_buf: &mut [u8],
+    lba: u64,
+    n: usize,
+) -> (std::io::Result<()>, Duration) {
+    let t0 = Instant::now();
+    let res = if opts.verify {
+        src.verify_chunk(lba, n, opts.op_timeout)
+    } else {
+        src.read_chunk(lba, n, &mut chunk_buf[..n * SECTOR_SIZE])
+    };
+    (res, t0.elapsed())
+}
+
+/// Aislamiento sector a sector con medida sobre `[a,b)`: clasifica
+/// Unreadable/Slow(banda) y pinta. Si llega ESC deja `rep.aborted` en el
+/// sector exacto.
+fn isolate_chunk<S: SectorSource + ?Sized>(
+    src: &mut S,
+    opts: &EngineOptions,
+    rep: &mut PrescanReport,
+    cells: &mut [Cell; GRID_CELLS],
+    on_cell: &mut impl FnMut(&[Cell; GRID_CELLS]),
+    cell_span: u64,
+    range_start: u32,
+    a: u32,
+    b: u32,
+) {
+    let mut buf = [0u8; SECTOR_SIZE];
+    for c in a..b {
+        // Abortar POR SECTOR dentro del bloque problemático: en medio lento un
+        // bloque puede tardar minutos y la comprobación por bloque retrasaría
+        // demasiado el Ctrl+C.
+        if crate::tui::interrupted() {
+            rep.aborted = true;
+            rep.last_sector = c.saturating_sub(1);
+            return;
+        }
+        let idx = cell_idx_for(c, range_start, cell_span);
+        let t = Instant::now();
+        let read_failed = if opts.verify {
+            src.verify_chunk(c as u64, 1, opts.op_timeout).is_err()
+        } else {
+            src.read_sector(c as u64, &mut buf).is_err()
+        };
+        let band = latency_band(t.elapsed(), opts.delay, opts.bands);
+        if read_failed {
+            rep.problems.push((c, ProblemKind::Unreadable));
+            paint(cells, idx, Cell::Bad, on_cell);
+        } else if band >= 1 {
+            rep.problems.push((c, ProblemKind::Slow(band)));
+            paint(cells, idx, band_cell(band), on_cell);
+        } else {
+            paint_scan(cells, idx, on_cell);
+        }
+    }
+}
+
+/// Lectura bulk por bloques de `opts.bulk` sectores (default 1024). Cada bloque
+/// se lee con una sola `read_chunk`; si falla o es lento (supera el retardo, o
+/// con bandas activas su media por sector supera el umbral T1) se degrada a
+/// sub-bloques de `PRESCAN_CHUNK` (128): SOLO el sub-bloque lento o erróneo se
+/// aísla sector a sector para clasificar Unreadable/Slow(banda). Los bloques
+/// sanos no se releen: el pase posterior los saltea (`healthy_skipped`).
 pub fn prescan<S: SectorSource + ?Sized>(
     src: &mut S,
     opts: &EngineOptions,
@@ -473,8 +543,8 @@ pub fn prescan<S: SectorSource + ?Sized>(
         last_sector: start,
     };
     let mut cells = [Cell::Empty; GRID_CELLS];
-    let mut chunk_buf = vec![0u8; PRESCAN_CHUNK * SECTOR_SIZE];
-    let mut buf = [0u8; SECTOR_SIZE];
+    let chunk = opts.bulk.unwrap_or(BULK_CHUNK_DEFAULT).max(1);
+    let mut chunk_buf = vec![0u8; chunk.max(PRESCAN_CHUNK) * SECTOR_SIZE];
     let t_start = Instant::now();
     let mut since_poll: u64 = 0;
     let mut last_ui = Instant::now();
@@ -488,14 +558,9 @@ pub fn prescan<S: SectorSource + ?Sized>(
             rep.last_sector = cur.saturating_sub(1);
             break;
         }
-        let n = PRESCAN_CHUNK.min((end - cur) as usize);
-        let t0 = Instant::now();
-        let bulk_res = if opts.verify {
-            src.verify_chunk(cur as u64, n, opts.op_timeout)
-        } else {
-            src.read_chunk(cur as u64, n, &mut chunk_buf[..n * SECTOR_SIZE])
-        };
-        let bulk_slow = chunk_is_slow(t0.elapsed(), n);
+        let n = chunk.min((end - cur) as usize);
+        let (bulk_res, bulk_el) = bulk_read(src, opts, &mut chunk_buf, cur as u64, n);
+        let bulk_slow = chunk_is_slow(bulk_el, n);
 
         if bulk_res.is_ok() && !bulk_slow {
             rep.bulk_chunks += 1;
@@ -503,34 +568,52 @@ pub fn prescan<S: SectorSource + ?Sized>(
                 paint_scan(&mut cells, cell_idx_for(c, start, cell_span), &mut on_cell);
             }
         } else {
-            // Bloque problemático: aislamiento sector a sector con medida.
+            // Degradación en dos niveles (D-b): el bloque grande se corta en
+            // sub-bloques de PRESCAN_CHUNK y solo el sub-bloque lento o erróneo
+            // se aísla sector a sector. Un chunk ya pequeño se aísla directo,
+            // sin reintentar el mismo intento fallido.
             rep.retried_chunks += 1;
-            for c in cur..cur + n as u32 {
-                // Dentro del bloque problemático, abortar POR SECTOR: en medio
-                // lento un bloque puede tardar minutos y la comprobación por
-                // bloque retrasaría demasiado el Ctrl+C.
-                if crate::tui::interrupted() {
-                    rep.aborted = true;
-                    rep.last_sector = c.saturating_sub(1);
-                    break;
+            let block_end = cur + n as u32;
+            if n <= PRESCAN_CHUNK {
+                isolate_chunk(
+                    src, opts, &mut rep, &mut cells, &mut on_cell, cell_span, start, cur, block_end,
+                );
+            } else {
+                let mut sub = cur;
+                while sub < block_end {
+                    if crate::tui::interrupted() {
+                        rep.aborted = true;
+                        rep.last_sector = sub.saturating_sub(1);
+                        break;
+                    }
+                    let m = PRESCAN_CHUNK.min((block_end - sub) as usize);
+                    let (sres, sel) = bulk_read(src, opts, &mut chunk_buf, sub as u64, m);
+                    if sres.is_ok() && !chunk_is_slow(sel, m) {
+                        rep.bulk_chunks += 1;
+                        for c in sub..sub + m as u32 {
+                            paint_scan(&mut cells, cell_idx_for(c, start, cell_span), &mut on_cell);
+                        }
+                    } else {
+                        isolate_chunk(
+                            src,
+                            opts,
+                            &mut rep,
+                            &mut cells,
+                            &mut on_cell,
+                            cell_span,
+                            start,
+                            sub,
+                            sub + m as u32,
+                        );
+                    }
+                    if rep.aborted {
+                        break;
+                    }
+                    sub += m as u32;
                 }
-                let idx = cell_idx_for(c, start, cell_span);
-                let t = Instant::now();
-                let read_failed = if opts.verify {
-                    src.verify_chunk(c as u64, 1, opts.op_timeout).is_err()
-                } else {
-                    src.read_sector(c as u64, &mut buf).is_err()
-                };
-                let band = latency_band(t.elapsed(), delay, opts.bands);
-                if read_failed {
-                    rep.problems.push((c, ProblemKind::Unreadable));
-                    paint(&mut cells, idx, Cell::Bad, &mut on_cell);
-                } else if band >= 1 {
-                    rep.problems.push((c, ProblemKind::Slow(band)));
-                    paint(&mut cells, idx, band_cell(band), &mut on_cell);
-                } else {
-                    paint_scan(&mut cells, idx, &mut on_cell);
-                }
+            }
+            if rep.aborted {
+                break;
             }
         }
 
@@ -1417,6 +1500,7 @@ mod tests {
         events: Vec<&'static str>,
         flushes: usize,
         fail_flush: bool, // fsync falla siempre (fallo de infraestructura inyectado)
+        chunk_calls: Vec<(u64, usize)>, // lecturas bulk observadas: (lba, sectores)
     }
 
     impl MockSource {
@@ -1438,6 +1522,7 @@ mod tests {
                 events: Vec::new(),
                 flushes: 0,
                 fail_flush: false,
+                chunk_calls: Vec::new(),
             }
         }
     }
@@ -1475,6 +1560,19 @@ mod tests {
                 return Ok(());
             }
             buf[0] = lba as u8;
+            Ok(())
+        }
+
+        // Bulk observado: cuenta cada llamada (lba, sectores) y delega sector a
+        // sector, como un backend sin paso bulk real; los retardos inyectados
+        // vía read_sector afectan el tiempo del bloque, como en un medio lento.
+        fn read_chunk(&mut self, lba: u64, count: usize, buf: &mut [u8]) -> io::Result<()> {
+            self.chunk_calls.push((lba, count));
+            let mut tmp = [0u8; SECTOR_SIZE];
+            for i in 0..count {
+                self.read_sector(lba + i as u64, &mut tmp)?;
+                buf[i * SECTOR_SIZE..(i + 1) * SECTOR_SIZE].copy_from_slice(&tmp);
+            }
             Ok(())
         }
 
@@ -1754,6 +1852,42 @@ mod tests {
 
     // ------------------------------------------------------------- prescan ----
 
+    /// Barrido por defecto en bloques de 1024; un bloque damnificado degrada a
+    /// sub-bloques de 128 y SOLO el sub-bloque problema se aísla sector a
+    /// sector. Verificado por conteos de lecturas bulk, sin relojes.
+    #[test]
+    fn prescan_barra_de_a_1024_y_degrada_en_dos_niveles() {
+        let opts = fast_opts(RunMode::Scan, 0, 3000);
+        let mut src = MockSource::new(3000); // todo sano
+        let rep = prescan(&mut src, &opts, &mut hooks_empty(), collect());
+        assert_eq!(src.chunk_calls, vec![(0, 1024), (1024, 1024), (2048, 952)]);
+        assert_eq!(rep.bulk_chunks, 3);
+        assert!(rep.problems.is_empty());
+
+        // Un sector lento damnifica el bloque de 1024: se degrada a sub-bloques
+        // de 128; solo el sub-bloque 384-511 (contiene el lento) se aísla.
+        let mut src2 = MockSource::new(3000);
+        src2.slow.insert(500);
+        let rep2 = prescan(&mut src2, &opts, &mut hooks_empty(), collect());
+        assert_eq!(rep2.problems, vec![(500, ProblemKind::Slow(4))]);
+        assert_eq!(
+            src2.chunk_calls,
+            vec![
+                (0, 1024),
+                (0, 128),
+                (128, 128),
+                (256, 128),
+                (384, 128),
+                (512, 128),
+                (640, 128),
+                (768, 128),
+                (896, 128),
+                (1024, 1024),
+                (2048, 952),
+            ]
+        );
+    }
+
     #[test]
     fn prescan_detecta_y_aisla() {
         let mut src = MockSource::new(300);
@@ -1761,10 +1895,13 @@ mod tests {
         src.slow.insert(260); // en el tercer bloque bulk
         let opts = fast_opts(RunMode::Scan, 0, 300);
         let rep = prescan(&mut src, &opts, &mut hooks_empty(), collect());
-        // Bloques: 0-127 OK; 128-255 aislado (contiene el broken); 256-299
-        // aislado (contiene el slow ⇒ bulk lento).
+        // Con chunk de barrido 1024, 0-299 se lee como un solo bloque: está
+        // damnificado ⇒ degrada a sub-bloques de 128: 0-127 queda bulk OK;
+        // 128-255 se aísla (contiene el broken); 256-299 se aísla (contiene el
+        // slow ⇒ sub-bloque lento). `retried_chunks` cuenta los chunks de nivel
+        // superior degradados.
         assert_eq!(rep.bulk_chunks, 1);
-        assert_eq!(rep.retried_chunks, 2);
+        assert_eq!(rep.retried_chunks, 1);
         assert_eq!(
             rep.problems,
             vec![(150, ProblemKind::Unreadable), (260, ProblemKind::Slow(4))]
