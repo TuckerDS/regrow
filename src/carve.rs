@@ -156,6 +156,284 @@ fn parse_size(s: &str) -> Result<u64, String> {
     Ok(total)
 }
 
+// ---- Aho-Corasick de cabeceras/pies + escáner determinista -----------------
+
+/// Patrón insertado en el autómata: a qué firma pertenece y si es cabecera
+/// o pie. Solo patrones cortos (las firmas del plan): el presupuesto manda.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PatternRef {
+    sig: usize,
+    head: bool,
+    len: usize,
+}
+
+/// Aho-Corasick std sobre todas las alternativas de cabecera y pie.
+#[derive(Debug)]
+pub struct SigAutomaton {
+    goto: Vec<std::collections::HashMap<u8, usize>>,
+    fail: Vec<usize>,
+    output: Vec<Vec<PatternRef>>,
+    pub max_pat: usize,
+}
+
+impl SigAutomaton {
+    pub fn from_sigs(sigs: &[Signature]) -> SigAutomaton {
+        let mut a = SigAutomaton {
+            goto: vec![std::collections::HashMap::new()],
+            fail: vec![0],
+            output: vec![Vec::new()],
+            max_pat: 0,
+        };
+        for (si, s) in sigs.iter().enumerate() {
+            for (head, pats) in [(true, &s.heads), (false, &s.tails)] {
+                for p in pats {
+                    if p.is_empty() {
+                        continue;
+                    }
+                    a.max_pat = a.max_pat.max(p.len());
+                    let mut st = 0usize;
+                    for &b in p {
+                        st = match a.goto[st].get(&b) {
+                            Some(&t) => t,
+                            None => {
+                                let t = a.goto.len();
+                                a.goto.push(std::collections::HashMap::new());
+                                a.fail.push(0);
+                                a.output.push(Vec::new());
+                                a.goto[st].insert(b, t);
+                                t
+                            }
+                        };
+                    }
+                    a.output[st].push(PatternRef {
+                        sig: si,
+                        head,
+                        len: p.len(),
+                    });
+                }
+            }
+        }
+        // Enlaces de fallo por BFS (el orden de cola no afecta al resultado).
+        let mut queue: std::collections::VecDeque<usize> =
+            a.goto[0].values().copied().collect();
+        while let Some(st) = queue.pop_front() {
+            let kids: Vec<(u8, usize)> = a.goto[st].iter().map(|(&b, &t)| (b, t)).collect();
+            for (b, t) in kids {
+                let mut f = a.fail[st];
+                while f != 0 && !a.goto[f].contains_key(&b) {
+                    f = a.fail[f];
+                }
+                a.fail[t] = a.goto[f].get(&b).copied().unwrap_or(0);
+                let mut out = a.output[t].clone();
+                out.extend(a.output[a.fail[t]].iter().copied());
+                a.output[t] = out;
+                queue.push_back(t);
+            }
+        }
+        a
+    }
+
+    /// Busca en un chunk ya leído; el hit pertenece al chunk solo si el
+    /// patrón EMPIEZA dentro del chunk ([bstart, bend)): así cada hit tiene
+    /// un único chunk atribuido y el resultado no depende del nº de hilos.
+    fn scan_chunk(&self, data: &[u8], bstart: u64, bend: u64) -> Vec<Hit> {
+        let mut out: Vec<Hit> = Vec::new();
+        let mut st = 0usize;
+        for (rel, &b) in data.iter().enumerate() {
+            while st != 0 && !self.goto[st].contains_key(&b) {
+                st = self.fail[st];
+            }
+            st = self.goto[st].get(&b).copied().unwrap_or(0);
+            if self.output[st].is_empty() {
+                continue;
+            }
+            for p in &self.output[st] {
+                let pos = bstart + (rel + 1 - p.len) as u64;
+                if pos >= bstart && pos < bend {
+                    out.push(Hit {
+                        offset: pos,
+                        sig: p.sig,
+                        head: p.head,
+                        pat_len: p.len as u64,
+                    });
+                }
+            }
+        }
+        out
+    }
+}
+
+/// Coincidencia de un patrón en la imagen: posición absoluta del inicio del
+/// patrón, firma, si es cabecera o pie, y longitud del patrón.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Hit {
+    pub offset: u64,
+    pub sig: usize,
+    pub head: bool,
+    pub pat_len: u64,
+}
+
+/// Escaneo determinista del rango [from, to) en bloques de `block` bytes con
+/// `jobs` hilos. Cada chunk se lee con un traslape de max_pat−1 para no
+/// perder patrones en la frontera, pero el hit se atribuye al chunk donde
+/// empieza: el resultado es idéntico para cualquier block/jobs. Si un chunk
+/// falla, se propaga el error del chunk de menor índice.
+pub fn scan_hits<F>(
+    read: &F,
+    auto: &SigAutomaton,
+    from: u64,
+    to: u64,
+    block: usize,
+    jobs: usize,
+) -> Result<Vec<Hit>, String>
+where
+    F: Fn(u64, usize) -> Result<Vec<u8>, String> + Send + Sync,
+{
+    if to <= from || auto.max_pat == 0 {
+        return Ok(Vec::new());
+    }
+    let block = block.max(1) as u64;
+    let overlap = (auto.max_pat - 1) as u64;
+    let nchunks = (to - from).div_ceil(block);
+    let workers = jobs.max(1).min(nchunks as usize);
+    let scan_range = |i: u64| -> ChunkResult {
+        let bstart = from + i * block;
+        let bend = (bstart + block).min(to);
+        // el traslape nunca sale del rango escaneado: un patrón que asomara
+        // más allá de `to` no es verificable y no se reporta
+        let want = (bend - bstart) + overlap.min(to - bend);
+        match read(bstart, want as usize) {
+            Ok(data) => (i, Ok(auto.scan_chunk(&data, bstart, bend))),
+            Err(e) => (i, Err(format!("sector {bstart}: {e}"))),
+        }
+    };
+    let per_worker: std::sync::Mutex<Vec<ChunkResult>> = std::sync::Mutex::new(Vec::new());
+    if workers == 1 {
+        per_worker.lock().unwrap().extend((0..nchunks).map(scan_range));
+    } else {
+        let shared = &per_worker;
+        std::thread::scope(|s| {
+            for w in 0..workers as u64 {
+                let lo = w * nchunks / workers as u64;
+                let hi = (w + 1) * nchunks / workers as u64;
+                s.spawn(move || {
+                    let mut res = shared.lock().unwrap();
+                    res.extend((lo..hi).map(scan_range));
+                });
+            }
+        });
+    }
+    let mut parts = per_worker.into_inner().unwrap();
+    parts.sort_by_key(|(i, _)| *i);
+    let mut all: Vec<Hit> = Vec::new();
+    for (_, r) in parts {
+        // el primer chunk fallado, en orden de índice, aborta el escaneo
+        all.extend(r?);
+    }
+    // Orden total determinista y un solo hit por (offset, cabecera|pie):
+    // dos firmas con la misma cabecera (p. ej. mp4/mov) comparten el hit
+    // del nombre que aparece antes en el archivo.
+    all.sort_by_key(|h| (h.offset, !h.head, h.sig, std::cmp::Reverse(h.pat_len)));
+    let mut out: Vec<Hit> = Vec::new();
+    let mut i = 0usize;
+    while i < all.len() {
+        let off = all[i].offset;
+        let (mut head_done, mut tail_done) = (false, false);
+        while i < all.len() && all[i].offset == off {
+            let h = &all[i];
+            if h.head && !head_done {
+                out.push(h.clone());
+                head_done = true;
+            } else if !h.head && !tail_done {
+                out.push(h.clone());
+                tail_done = true;
+            }
+            i += 1;
+        }
+    }
+    Ok(out)
+}
+
+/// Objeto tallado: posición inicial (ya con head_offset aplicado) y longitud.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CarveObject {
+    pub sig: usize,
+    pub start: u64,
+    pub len: u64,
+}
+
+/// Resultado de escaneo de un chunk: (índice de chunk, hits o error).
+type ChunkResult = (u64, Result<Vec<Hit>, String>);
+
+/// Convierte hits en objetos sin solaparse entre sí:
+/// - pie propio (misma firma) ⇒ cierra en el fin del pie, si cae dentro de max;
+/// - si no hay pie, cierra en el siguiente hit (cualquier firma) o en
+///   start+max, lo que llegue antes, con tope en `total`;
+/// - align ⇒ objetos cuyo inicio no cuadra con la alineación se descartan.
+pub fn resolve_objects(sigs: &[Signature], hits: &[Hit], total: u64) -> Vec<CarveObject> {
+    // (sig, inicio, fin) de cada objeto; los abiertos esperan pie o frontera
+    let mut recs: Vec<(usize, u64, u64)> = Vec::new();
+    let mut open: Vec<usize> = Vec::new();
+    for h in hits {
+        let s = match sigs.get(h.sig) {
+            Some(s) => s,
+            None => continue,
+        };
+        if h.head {
+            let start = h.offset.saturating_sub(s.head_offset);
+            if let Some(a) = s.align {
+                if start % a != 0 {
+                    continue; // inicio desalineado: no es un objeto real
+                }
+            }
+            // la cabecera nueva acota los objetos abiertos anteriores: el
+            // tallado no se traga los hits que vienen detrás
+            for &i in &open {
+                if start > recs[i].1 {
+                    recs[i].2 = recs[i].2.min(start);
+                }
+            }
+            let end0 = match s.max_len {
+                Some(m) => start.saturating_add(m).min(total),
+                None => total,
+            };
+            recs.push((h.sig, start, end0.max(start)));
+            open.push(recs.len() - 1);
+        } else {
+            // pie: cierra la cabecera abierta más reciente de su firma
+            for k in (0..open.len()).rev() {
+                let i = open[k];
+                if recs[i].0 != h.sig || h.offset < recs[i].1 {
+                    continue;
+                }
+                if let Some(t) = s.tail_offset {
+                    if h.offset < recs[i].1.saturating_add(t) {
+                        continue;
+                    }
+                }
+                let end = h.offset.saturating_add(h.pat_len);
+                if let Some(m) = s.max_len {
+                    if end > recs[i].1.saturating_add(m) {
+                        continue; // pie fuera del tope: no vale como cierre
+                    }
+                }
+                recs[i].2 = end.min(total).max(recs[i].1);
+                open.swap_remove(k);
+                break;
+            }
+        }
+    }
+    recs
+        .into_iter()
+        .filter(|(_, st, en)| *en > *st)
+        .map(|(sig, start, end)| CarveObject {
+            sig,
+            start,
+            len: end - start,
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -212,5 +490,105 @@ mod tests {
         assert_eq!(s.tail_offset, Some(8));
         assert_eq!(s.align, Some(512));
         assert_eq!(s.max_len, Some(1024 * 1024 * 1024));
+    }
+
+    // ---- T14: autómata Aho-Corasick + escáner determinista -------------------
+
+    /// Paja determinista con plantasknown: jpeg completo, png completo, mp4
+    /// (ftyp@4 crudo), jpeg sin pie (corta por max), y un hit huérfano que
+    /// recorta al anterior.
+    fn paja_plantada() -> Vec<u8> {
+        let mut data: Vec<u8> = (0..4096u32).map(|i| ((i * 7919 + 13) % 251) as u8).collect();
+        let put = |data: &mut Vec<u8>, at: usize, bytes: &[u8]| data[at..at + bytes.len()].copy_from_slice(bytes);
+        put(&mut data, 10, &[0xFF, 0xD8, 0xFF]); // jpeg head
+        put(&mut data, 300, &[0xFF, 0xD9]); // jpeg tail
+        put(&mut data, 500, &[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A]); // png head
+        put(&mut data, 700, &[0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82]); // png tail
+        put(&mut data, 904, b"ftyp"); // mp4 head @4 → objeto en 900
+        put(&mut data, 1500, &[0xFF, 0xD8, 0xFF]); // jpeg sin pie
+        put(&mut data, 1800, &[0x50, 0x4B, 0x03, 0x04]); // zip head: recorta el jpeg
+        data
+    }
+
+    fn read_of(data: &'static [u8]) -> impl Fn(u64, usize) -> Result<Vec<u8>, String> + Send + Sync {
+        move |start: u64, len: usize| -> Result<Vec<u8>, String> {
+            let s = start as usize;
+            if s >= data.len() {
+                return Ok(Vec::new());
+            }
+            let e = (s + len).min(data.len());
+            Ok(data[s..e].to_vec())
+        }
+    }
+
+    #[test]
+    fn hits_ordenados_y_estables_concuerdan_con_jobs_distintos() {
+        let data: &'static [u8] = Box::leak(paja_plantada().into_boxed_slice());
+        let sigs = baseline_sigs();
+        let auto = SigAutomaton::from_sigs(&sigs);
+        let read = read_of(data);
+        let h1 = scan_hits(&read, &auto, 0, data.len() as u64, 32 * 1024 * 1024, 1).unwrap();
+        let h4 = scan_hits(&read, &auto, 0, data.len() as u64, 64, 4).unwrap();
+        let h3 = scan_hits(&read, &auto, 0, data.len() as u64, 100, 3).unwrap();
+        assert_eq!(h1, h4, "jobs=4 cambió el resultado");
+        assert_eq!(h1, h3, "jobs=3 cambió el resultado");
+        assert!(h1.windows(2).all(|w| w[0].offset <= w[1].offset), "{h1:?}");
+        let offs: Vec<u64> = h1.iter().map(|h| h.offset).collect();
+        assert_eq!(offs, vec![10, 300, 500, 700, 904, 1500, 1800]);
+        // cada hit sabe qué firma es
+        let jpeg = sigs.iter().position(|s| s.name == "jpeg").unwrap();
+        let zip = sigs.iter().position(|s| s.name == "zip").unwrap();
+        assert_eq!(h1[0].sig, jpeg);
+        assert_eq!(h1[6].sig, zip);
+    }
+
+    #[test]
+    fn hit_que_cruza_la_frontera_de_bloque_no_se_duplica_ni_se_pierde() {
+        // El patrón cruza el límite de bloque de 16 bytes: offset 14 (longitud 3).
+        let mut buf = vec![0u8; 64];
+        buf[14..17].copy_from_slice(&[0xAA, 0xBB, 0xCC]);
+        let data = Box::leak(buf.into_boxed_slice());
+        let (sigs, _) = parse_sigs("x aabbcc");
+        let auto = SigAutomaton::from_sigs(&sigs);
+        let read = read_of(data);
+        let h = scan_hits(&read, &auto, 0, 64, 16, 4).unwrap();
+        assert_eq!(h.len(), 1);
+        assert_eq!(h[0].offset, 14);
+    }
+
+    #[test]
+    fn cierre_por_pie_max_y_siguiente_hit() {
+        let sigs = baseline_sigs();
+        let auto = SigAutomaton::from_sigs(&sigs);
+        let data = paja_plantada();
+        let read = read_of(Box::leak(data.clone().into_boxed_slice()));
+        let hits = scan_hits(&read, &auto, 0, data.len() as u64, 32 * 1024 * 1024, 1).unwrap();
+        let objs = resolve_objects(&sigs, &hits, data.len() as u64);
+        // jpeg(10): pie ffd9 en 300 (2 bytes) ⇒ termina en 302.
+        let o1 = &objs[0];
+        assert_eq!(o1.start, 10);
+        assert_eq!(o1.start + o1.len, 302);
+        // png(500): pie IEND en 700 ⇒ 708.
+        let o2 = &objs[1];
+        assert_eq!(o2.start, 500);
+        assert_eq!(o2.start + o2.len, 708);
+        // jpeg(1500): sin pie ⇒ lo recorta el siguiente hit (zip en 1800).
+        let j = objs.iter().find(|o| o.start == 1500).unwrap();
+        assert_eq!(j.start + j.len, 1800);
+        // mp4(904→objeto en 900): sin pie ni siguiente ⇒ hasta el tope del rango.
+        let mp4i = sigs.iter().position(|s| s.name == "mp4").unwrap();
+        let mp4 = objs.iter().find(|o| o.sig == mp4i).unwrap();
+        assert_eq!(mp4.start, 900); // head_offset 4 desplazado hacia atrás
+        assert!(mp4.len > 0);
+    }
+
+    #[test]
+    fn lectura_fallida_propaga_error_sin_panic() {
+        let (sigs, _) = parse_sigs("x aabbcc");
+        let auto = SigAutomaton::from_sigs(&sigs);
+        let read = |_: u64, _: usize| -> Result<Vec<u8>, String> { Err("medio herido".into()) };
+        let r = scan_hits(&read, &auto, 0, 1000, 16, 2);
+        assert!(r.is_err());
+        assert!(r.unwrap_err().contains("medio herido"));
     }
 }
