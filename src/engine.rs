@@ -137,6 +137,26 @@ pub fn resolve_compare(media: MediaKind, mode: RunMode, flag: Option<bool>) -> b
     }
 }
 
+/// Decisión de prescan: `scan` barre bulk por defecto (el barrido es su
+/// esencia; `--no-prescan` lo apaga). `repair`/`refresh` conservan el ciclo
+/// sector a sector por defecto — su valor está en la medida y la escritura
+/// dirigida — y el barrido es opt-in con `--prescan`. `regenerate`/`testwrite`
+/// jamás barrean (escriben todo / battery por sector). La pasada quirúrgica
+/// con tramos del mapa jamás barre: los tramos YA son la lista corta.
+pub fn resolve_prescan(mode: RunMode, flag_on: bool, flag_off: bool, surgical: bool) -> bool {
+    if surgical || matches!(mode, RunMode::Regenerate | RunMode::TestWrite) {
+        return false;
+    }
+    if flag_off {
+        return false;
+    }
+    match mode {
+        RunMode::Scan => true,
+        RunMode::Repair | RunMode::Refresh => flag_on,
+        _ => false,
+    }
+}
+
 /// Decisión de escritura tras comparar (RF-4). La comparación es byte a byte
 /// sobre el sector lógico: en 4Kn `write_sector` hace lectura-modificación-
 /// escritura del bloque físico completo, así que omitir cuando la ventana
@@ -2544,6 +2564,22 @@ mod tests {
         // el valor explícito manda sobre el default, en ambos sentidos
         assert!(resolve_compare(MediaKind::Hdd, RunMode::Repair, Some(true)));
         assert!(!resolve_compare(MediaKind::Ssd, RunMode::Refresh, Some(false)));
+    }
+
+    /// Regla de prescan: `scan` barre por defecto; `repair`/`refresh` son
+    /// opt-in; `--no-prescan` manda; bisturí y escritura masiva jamás barrean.
+    #[test]
+    fn resolve_prescan_reglas() {
+        assert!(resolve_prescan(RunMode::Scan, false, false, false));
+        assert!(!resolve_prescan(RunMode::Scan, false, true, false)); // --no-prescan
+        assert!(!resolve_prescan(RunMode::Scan, true, true, false)); // manda el off
+        assert!(!resolve_prescan(RunMode::Repair, false, false, false)); // opt-in
+        assert!(resolve_prescan(RunMode::Repair, true, false, false));
+        assert!(!resolve_prescan(RunMode::Refresh, false, false, false));
+        assert!(resolve_prescan(RunMode::Refresh, true, false, false));
+        assert!(!resolve_prescan(RunMode::Regenerate, true, false, false));
+        assert!(!resolve_prescan(RunMode::TestWrite, true, false, false));
+        assert!(!resolve_prescan(RunMode::Scan, false, false, true)); // tramos del mapa
     }
 
     #[test]

@@ -78,6 +78,7 @@ pub struct CommonOpts {
     pub allow_data_loss: bool,
     pub backup_dir: Option<PathBuf>,
     pub prescan: bool, // usar prescan bulk dentro de scan/repair
+    pub no_prescan: bool, // --no-prescan: apaga el barrido default en scan
     pub bulk: Option<usize>, // --bulk N: sectores por bloque de barrido bulk
     pub resume: bool,  // retomar desde DISKn.state
     pub max_temp: Option<u64>, // umbral °C para el monitor SMART
@@ -186,6 +187,8 @@ fn usage() -> ! {
          \x20                    o 1024 (def 1024 = 512 KiB); un bloque damnificado\n\
          \x20                    se degrada a sub-bloques de 128, que son los únicos\n\
          \x20                    aislados sector a sector\n\
+         \x20 --no-prescan       desactiva en scan el barrido bulk previo (por\n\
+         \x20                    defecto viene activado)\n\
          \x20 --verify           (prescan/speedtest) comprobar sectores sin transferir\n\
          \x20                    su contenido (lectura de verificación del firmware).\n\
          \x20                    Requiere nodo de disco ENTERO y soporte de la punta;\n\
@@ -475,6 +478,7 @@ pub(crate) fn parse_common(args: &[String]) -> CommonOpts {
         allow_data_loss: false,
         backup_dir: None,
         prescan: false,
+        no_prescan: false,
         bulk: None,
         resume: false,
         max_temp: None,
@@ -537,6 +541,7 @@ pub(crate) fn parse_common(args: &[String]) -> CommonOpts {
             "--merge" => o.merge = true,
             "--allow-data-loss" => o.allow_data_loss = true,
             "--prescan" => o.prescan = true,
+            "--no-prescan" => o.no_prescan = true,
             "--bulk" => {
                 let n = take_num(args, &mut i, "--bulk");
                 match bulk_value(n) {
@@ -2702,6 +2707,33 @@ fn write_chain(o: &CommonOpts, unit: u32, records: Vec<Record>, sectors: u64) {
 
 /// Ejecuta el motor y produce resumen + cadena de registros + checkpoint.
 /// Compartida por el CLI y el menú: una sola lógica motor+registros.
+/// Construye las opciones del motor a partir de las comunes, aplicando las
+/// reglas de decisión (prescan, sync, compare). El CLI y el menú usan el
+/// mismo constructor: una sola autoridad para estas reglas.
+pub(crate) fn build_opts(
+    o: &CommonOpts,
+    mode: RunMode,
+    start: u32,
+    end: u32,
+    media: MediaKind,
+    surgical: bool,
+) -> EngineOptions {
+    let mut opts = EngineOptions::new(mode, start, end);
+    opts.delay = Duration::from_millis(o.delay_ms);
+    opts.bands = o.bands;
+    opts.allow_data_loss = o.allow_data_loss;
+    opts.prescan = engine::resolve_prescan(mode, o.prescan, o.no_prescan, surgical);
+    opts.verify = o.verify;
+    opts.bulk = o.bulk;
+    opts.op_timeout = Duration::from_secs(o.timeout_secs);
+    // el default lo fija el modo; `--sync` explícito manda.
+    opts.sync = resolve_sync(mode, o.sync);
+    // --compare auto solo enciende en refresh/regenerate sobre
+    // medio sólido detectado.
+    opts.compare = resolve_compare(media, mode, o.compare);
+    opts
+}
+
 pub(crate) fn process_run(
     src: &mut dyn SectorSource,
     display: &str,
@@ -2716,18 +2748,7 @@ pub(crate) fn process_run(
     // Una interrupción pendiente de una pasada anterior (menú) no debe
     // abortar esta.
     tui::clear_interrupted();
-    let mut opts = EngineOptions::new(mode, start, end);
-    opts.delay = Duration::from_millis(o.delay_ms);
-    opts.bands = o.bands;
-    opts.allow_data_loss = o.allow_data_loss;
-    opts.prescan = o.prescan && mode != RunMode::Regenerate;
-    opts.verify = o.verify;
-    opts.op_timeout = Duration::from_secs(o.timeout_secs);
-    // el default lo fija el modo; `--sync` explícito manda.
-    opts.sync = resolve_sync(mode, o.sync);
-    // --compare auto solo enciende en refresh/regenerate sobre
-    // medio sólido detectado.
-    opts.compare = resolve_compare(src.media(), mode, o.compare);
+    let mut opts = build_opts(o, mode, start, end, src.media(), plan.is_some());
     // Panel honesto (RF-6): garantía efectivamente aplicada en este destino
     // (resultado de la sonda de laboratorio), nada más que eso.
     let dur_panel = format!(
@@ -3331,6 +3352,7 @@ mod tests {
             allow_data_loss: false,
             backup_dir: None,
             prescan: false,
+            no_prescan: false,
             bulk: None,
             resume: false,
             max_temp: None,
@@ -4108,5 +4130,45 @@ mod tests {
         assert_eq!(o.bulk, Some(512));
         let o = parse_common(&s(&["x.raw"]));
         assert_eq!(o.bulk, None, "sin --bulk manda el default del motor (1024)");
+    }
+
+    /// El escaneo barre por defecto (con bisturí jamás); `--no-prescan` lo
+    /// apaga; en repair/refresh el barrido sigue siendo opt-in.
+    #[test]
+    fn scan_escanea_con_prescan_por_defecto_y_no_prescan_lo_apaga() {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<String>>();
+        let eo = build_opts(
+            &parse_common(&s(&["x.raw"])),
+            RunMode::Scan,
+            0,
+            100,
+            MediaKind::Unknown,
+            false,
+        );
+        assert!(eo.prescan, "scan prescanea por defecto");
+        assert_eq!(eo.bulk, None);
+
+        let o = parse_common(&s(&["x.raw", "--no-prescan"]));
+        assert!(!build_opts(&o, RunMode::Scan, 0, 100, MediaKind::Unknown, false).prescan);
+
+        let o = parse_common(&s(&["x.raw"]));
+        assert!(
+            !build_opts(&o, RunMode::Repair, 0, 100, MediaKind::Unknown, false).prescan,
+            "repair conserva el sector a sector por defecto"
+        );
+        let o = parse_common(&s(&["x.raw", "--prescan"]));
+        assert!(build_opts(&o, RunMode::Repair, 0, 100, MediaKind::Unknown, false).prescan);
+        assert!(build_opts(&o, RunMode::Refresh, 0, 100, MediaKind::Unknown, false).prescan);
+        assert!(!build_opts(&o, RunMode::Regenerate, 0, 100, MediaKind::Unknown, false).prescan);
+        assert!(
+            !build_opts(&o, RunMode::Scan, 0, 100, MediaKind::Unknown, true).prescan,
+            "la pasada quirúrgica no barre"
+        );
+
+        let o = parse_common(&s(&["x.raw", "--bulk", "256"]));
+        assert_eq!(
+            build_opts(&o, RunMode::Scan, 0, 100, MediaKind::Unknown, false).bulk,
+            Some(256)
+        );
     }
 }
