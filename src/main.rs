@@ -81,6 +81,7 @@ pub struct CommonOpts {
     pub no_prescan: bool, // --no-prescan: apaga el barrido default en scan
     pub bulk: Option<usize>, // --bulk N: sectores por bloque de barrido bulk
     pub no_prefetch: bool, // --no-prefetch: barrido sin hebra anticipada
+    pub jobs: Option<usize>, // --jobs N: hebras del scan en sólido (None = decide el motor)
     pub resume: bool,  // retomar desde DISKn.state
     pub max_temp: Option<u64>, // umbral °C para el monitor SMART
     pub sync: Option<engine::SyncLevel>, // --sync; None = default del modo
@@ -194,6 +195,14 @@ fn usage() -> ! {
          \x20                    lee el bloque siguiente por su cuenta y cronometra\n\
          \x20                    cada lectura en el medio; con --verify queda\n\
          \x20                    desactivada siempre\n\
+         \x20 --jobs N           escaneo continuo en paralelo sobre medio SÓLIDO\n\
+         \x20                    detectado (SSD/NVMe): N hebras sobre tramos contiguos\n\
+         \x20                    alineados al bloque bulk (techo 4; sin flag el motor usa 2).\n\
+         \x20                    El checkpoint avanza solo por el prefijo común a todas las\n\
+         \x20                    hebras. En mecánico o medio sin confirmar se rechaza:\n\
+         \x20                    varias hebras solo disputan el cabezal. Fuera del escaneo\n\
+         \x20                    continuo (bisturí u otros modos) la pasada es mono-hilo\n\
+         \x20                    y se avisa\n\
          \x20 --verify           (prescan/speedtest) comprobar sectores sin transferir\n\
          \x20                    su contenido (lectura de verificación del firmware).\n\
          \x20                    Requiere nodo de disco ENTERO y soporte de la punta;\n\
@@ -485,6 +494,7 @@ pub(crate) fn parse_common(args: &[String]) -> CommonOpts {
         prescan: false,
         no_prescan: false,
         no_prefetch: false,
+        jobs: None,
         bulk: None,
         resume: false,
         max_temp: None,
@@ -561,6 +571,14 @@ pub(crate) fn parse_common(args: &[String]) -> CommonOpts {
                 }
             }
             "--no-prefetch" => o.no_prefetch = true,
+            "--jobs" => {
+                let n = take_num(args, &mut i, "--jobs");
+                if n == 0 {
+                    eprintln!("error: --jobs requiere N ≥ 1 (usa 1 para forzar mono-hilo)");
+                    std::process::exit(2);
+                }
+                o.jobs = Some(n.min(u32::MAX as u64) as usize);
+            }
             "--resume" => o.resume = true,
             "--ssd-wear-ok" => o.ssd_wear_ok = true,
             "--sync" => o.sync = Some(take_sync(args, &mut i)),
@@ -693,9 +711,34 @@ pub(crate) fn open_target(
     Err(("error: falta la imagen o --raw/--dev".into(), ExitCode::from(2)))
 }
 
+/// Fábrica de lectores independientes para el escaneo paralelo: reabre el
+/// mismo objetivo en solo lectura (imagen: `open_ro`; crudo: apertura de
+/// lectura — la del escaneo jamás escribe, así que no pide el acceso exclusivo
+/// que reserva `--raw` para las pasadas con escritura).
+fn parallel_opener(
+    o: &CommonOpts,
+) -> impl Fn() -> std::io::Result<Box<dyn SectorSource>> + Send + Sync + 'static {
+    let image = o.image.clone();
+    let raw = o.raw;
+    let dev = o.dev.clone();
+    move || {
+        if let Some(n) = raw {
+            let name = RawDisk::native_name(n);
+            return RawDisk::open(std::path::Path::new(&name), false)
+                .map(|s| Box::new(s) as Box<dyn SectorSource>);
+        }
+        if let Some(p) = &dev {
+            return RawDisk::open(p, false).map(|s| Box::new(s) as Box<dyn SectorSource>);
+        }
+        if let Some(p) = &image {
+            return FileImage::open_ro(p).map(|s| Box::new(s) as Box<dyn SectorSource>);
+        }
+        Err(std::io::Error::other("sin objetivo que escanear"))
+    }
+}
+
 /// Rango efectivo [start, end) validado contra el tamaño real.
-fn resolve_range(src: &dyn SectorSource, o: &CommonOpts) -> Result<(u32, u32), ExitCode> {
-    let total = src.sector_count();
+fn resolve_range(src: &dyn SectorSource, o: &CommonOpts) -> Result<(u32, u32), ExitCode> {    let total = src.sector_count();
     let total32 = total.min(u32::MAX as u64) as u32;
     let end = o.end.unwrap_or(total32).min(total32);
     if o.start >= end {
@@ -2743,6 +2786,41 @@ pub(crate) fn build_opts(
     opts
 }
 
+/// Hebras efectivas de la pasada (RF-5; decisión D3). Solo el `scan` continuo
+/// barre en paralelo y solo sobre medio SÓLIDO detectado: en mecánico o medio
+/// sin confirmar, `--jobs N>1` se rechaza (NF-3: varias hebras solo disputan
+/// el cabezal de un disco). El bisturí y los demás modos siguen mono-hilo a
+/// propósito (una pasada quirúrgica es medida, no barrido). `Err` = rechazo;
+/// `Ok((hebras, aviso opcional))`.
+pub(crate) fn jobs_decision(
+    requested: Option<usize>,
+    mode: RunMode,
+    surgical: bool,
+    media: MediaKind,
+) -> Result<(usize, Option<String>), String> {
+    let continuous_scan = mode == RunMode::Scan && !surgical;
+    match requested {
+        Some(n) if continuous_scan => {
+            let jobs = engine::resolve_jobs(media, Some(n))?;
+            let aviso = if jobs != n {
+                Some(format!(
+                    "aviso: --jobs {n} recortado a {jobs} (el techo de hebras es del motor)"
+                ))
+            } else {
+                None
+            };
+            Ok((jobs, aviso))
+        }
+        Some(n) if n > 1 => Ok((
+            1,
+            Some("aviso: --jobs solo rige el escaneo continuo; esta pasada es mono-hilo".to_string()),
+        )),
+        Some(_) => Ok((1, None)),
+        None if continuous_scan => Ok((engine::resolve_jobs(media, None).unwrap_or(1), None)),
+        None => Ok((1, None)),
+    }
+}
+
 pub(crate) fn process_run(
     src: &mut dyn SectorSource,
     display: &str,
@@ -2797,6 +2875,21 @@ pub(crate) fn process_run(
     let mut result: Option<(mapfile::MapFile, PathBuf, Option<PathBuf>)> = plan
         .as_mut()
         .and_then(|p| p.map.take().map(|m| (m, p.map_path.clone(), p.export_path.clone())));
+
+    // Escaneo paralelo (RF-5; decisión D3): la decisión es pura y testeable;
+    // aquí solo se convierte el rechazo en un exit 2 con motivo claro.
+    opts.jobs = match jobs_decision(o.jobs, mode, surgical, src.media()) {
+        Ok((jobs, aviso)) => {
+            if let Some(a) = aviso {
+                println!("{a}");
+            }
+            jobs
+        }
+        Err(msg) => {
+            eprintln!("error: {msg}");
+            return ExitCode::from(2);
+        }
+    };
 
     // Los mensajes largos se envuelven al ancho REAL de la terminal: el
     // envoltado automático mezclándose con las filas vivas desalinea el
@@ -3121,7 +3214,7 @@ pub(crate) fn process_run(
             // (Ctrl+C/kill limpios sin tty) y la línea de estado degradada.
             ui: Some(&mut ui),
         };
-        report = run(src, &opts, hooks, |cells: &[Cell; GRID_CELLS]| {
+        let draw_bar = |cells: &[Cell; GRID_CELLS]| {
             if live {
                 return; // la barra la pinta el panel vivo
             }
@@ -3131,7 +3224,18 @@ pub(crate) fn process_run(
                 let _ = write!(std::io::stdout(), "\r|{bar}|");
                 let _ = std::io::stdout().flush();
             }
-        });
+        };
+        if opts.jobs > 1 {
+            // El motor paralelo reabre el objetivo en lectura independiente por
+            // hebra; la fuente principal queda intacta para el after de la pasada.
+            say(format!(
+                "escaneo paralelo: {} hebras sobre tramos contiguos alineados al bloque bulk — el checkpoint avanza solo por el prefijo común",
+                opts.jobs
+            ));
+            report = engine::scan_parallel(parallel_opener(o), &opts, hooks, draw_bar);
+        } else {
+            report = run(src, &opts, hooks, draw_bar);
+        }
         // El RawGuard se suelta aquí: el resumen, la cadena de logs y los
         // hints posteriores se imprimen con el modo cooked restaurado.
     }
@@ -3363,6 +3467,7 @@ mod tests {
             prescan: false,
             no_prescan: false,
             no_prefetch: false,
+            jobs: None,
             bulk: None,
             resume: false,
             max_temp: None,
@@ -4196,6 +4301,108 @@ mod tests {
         assert!(
             !build_opts(&o, RunMode::Scan, 0, 100, MediaKind::Unknown, false).prefetch,
             "--no-prefetch lee en seco"
+        );
+    }
+
+    // ---- El flag `--jobs` y su puerta (RF-5; decisión D3) ----
+
+    #[test]
+    fn jobs_se_parsea_como_entero_opcional() {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<String>>();
+        assert_eq!(parse_common(&s(&["x.raw"])).jobs, None, "sin flag decide el motor");
+        assert_eq!(parse_common(&s(&["x.raw", "--jobs", "3"])).jobs, Some(3));
+    }
+
+    #[test]
+    fn jobs_rechaza_medio_sin_confirmar_y_no_toca_nada() {
+        let dir = tw_dir("jobs_reject");
+        let img = fixture_image(&dir, 64);
+        let before = fs::read(&img).unwrap();
+        let mut o = opts(&dir, 21, false);
+        o.image = Some(img.clone());
+        o.jobs = Some(2);
+        let mut src = FileImage::open_ro(&img).unwrap();
+        let code = process_run(&mut src, "img", None, &o, 0, 64, RunMode::Scan, None, None);
+        assert_eq!(
+            code,
+            ExitCode::from(2),
+            "sin medio sólido confirmado se rechaza: no se asume que es SSD"
+        );
+        assert_eq!(fs::read(&img).unwrap(), before, "rechazar no significa escanear igual");
+        assert!(
+            !state_path(&o.log_dir, o.id).exists(),
+            "un rechazo no deja checkpoint ni estado"
+        );
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn jobs_uno_hace_el_escaneo_de_siempre() {
+        let dir = tw_dir("jobs_one");
+        let img = fixture_image(&dir, 64);
+        let before = fs::read(&img).unwrap();
+        let mut o = opts(&dir, 22, false);
+        o.image = Some(img.clone());
+        o.jobs = Some(1);
+        let mut src = FileImage::open_ro(&img).unwrap();
+        let code = process_run(&mut src, "img", None, &o, 0, 64, RunMode::Scan, None, None);
+        assert_eq!(code, ExitCode::SUCCESS, "--jobs 1 es el escaneo mono-hilo");
+        assert_eq!(fs::read(&img).unwrap(), before, "scan no escribe");
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Fuera del escaneo continuo el flag no tiene sentido: se avisa y la
+    /// pasada sigue mono-hilo (el bisturí es quirúrgico, no un barrido).
+    #[test]
+    fn jobs_fuera_del_escaneo_avisa_y_sigue_mono_hilo() {
+        let dir = tw_dir("jobs_mode");
+        let img = fixture_image(&dir, 64);
+        let mut o = opts(&dir, 23, false);
+        o.image = Some(img.clone());
+        o.jobs = Some(2);
+        let mut src = FileImage::open_ro(&img).unwrap();
+        let code = process_run(&mut src, "img", None, &o, 0, 64, RunMode::Repair, None, None);
+        assert_eq!(code, ExitCode::SUCCESS, "otro modo: aviso y mono-hilo, no rechazo");
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    /// La decisión de hebras es pura: medio, modo y bisturí deciden; el techo es
+    /// del motor y fuera del sólido detectado se rechaza.
+    #[test]
+    fn jobs_decision_elige_por_medio_modo_y_bisturi() {
+        // Escaneo continuo: sólido 2 por defecto; mecánico o sin confirmar, 1.
+        assert_eq!(
+            jobs_decision(None, RunMode::Scan, false, MediaKind::Ssd),
+            Ok((2, None))
+        );
+        assert_eq!(
+            jobs_decision(None, RunMode::Scan, false, MediaKind::Hdd),
+            Ok((1, None))
+        );
+        assert_eq!(
+            jobs_decision(None, RunMode::Scan, false, MediaKind::Unknown),
+            Ok((1, None))
+        );
+        // El techo es del motor y se avisa; 1 hebra es el escaneo de siempre.
+        let (j, a) = jobs_decision(Some(9), RunMode::Scan, false, MediaKind::Ssd).unwrap();
+        assert_eq!(j, engine::MAX_JOBS);
+        assert!(a.unwrap().contains("recortado"), "el recorte se dice");
+        assert_eq!(
+            jobs_decision(Some(1), RunMode::Scan, false, MediaKind::Hdd),
+            Ok((1, None))
+        );
+        // Rechazo explícito cuando el medio no es sólido confirmado.
+        assert!(jobs_decision(Some(2), RunMode::Scan, false, MediaKind::Hdd).is_err());
+        assert!(jobs_decision(Some(2), RunMode::Scan, false, MediaKind::Unknown).is_err());
+        // Bisturí y otros modos: mono-hilo, con aviso si se pidió paralelizar.
+        let (j, a) = jobs_decision(Some(3), RunMode::Scan, true, MediaKind::Ssd).unwrap();
+        assert_eq!((j, a.is_some()), (1, true), "el bisturí es quirúrgico, no barrido");
+        let (j, a) = jobs_decision(Some(2), RunMode::Regenerate, false, MediaKind::Ssd).unwrap();
+        assert_eq!((j, a.is_some()), (1, true));
+        // Sin pedirlo, ningún aviso.
+        assert_eq!(
+            jobs_decision(None, RunMode::Regenerate, false, MediaKind::Ssd),
+            Ok((1, None))
         );
     }
 }

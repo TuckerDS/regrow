@@ -770,6 +770,7 @@ mod tests {
             prescan: false,
             no_prescan: false,
             no_prefetch: false,
+            jobs: None,
             bulk: None,
             resume: false,
             max_temp: None,
