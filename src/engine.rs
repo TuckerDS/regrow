@@ -46,6 +46,9 @@ pub const BULK_WRITE_SECTORS: usize = 256; // unidad de escritura bulk: 256 sect
 pub const BULK_WRITE_ALIGN: usize = 4096; // alineado que piden los nodos crudos (O_DIRECT)
 pub const POLL_SECTORS: u64 = 8192; // cadencia de poll del monitor de salud
 pub const UI_TICK: Duration = Duration::from_millis(100); // refresco del panel vivo
+/// Cadencia del journal de resistencia: cada cuántos records cerrados se vuelca
+/// (1024 records ≈ 24 KiB de append; el coste por vuelco está acotado).
+pub const JOURNAL_RECORDS: usize = 1024;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum RunMode {
@@ -461,6 +464,10 @@ pub trait HealthMonitor {
     fn poll(&mut self, info: &PollInfo) -> MonitorAction;
 }
 
+/// Hook del journal de resistencia: recibe los records ya cerrados de la pasada.
+/// Con nombre propio para que el tipo del campo no resulte ilegible.
+pub type JournalHook<'a> = &'a mut dyn FnMut(&[Record]);
+
 /// Hooks opcionales del pase (todos `'a` para tomarlos desde main).
 pub struct RunHooks<'a> {
     pub backup: Option<&'a mut dyn SectorBackup>,
@@ -473,6 +480,12 @@ pub struct RunHooks<'a> {
     /// `false` aborta el pase (pausa por ESC). El checkpoint del punto de
     /// pausa lo garantiza la llamada final de `progress`.
     pub ui: Option<&'a mut dyn FnMut(&[Cell; GRID_CELLS], &EngineStats, u32) -> bool>,
+    /// Cola de resistencia ante cortes duros: recibe los records ya CERRADOS de
+    /// la pasada para volcarlos fuera (el journal). Se llama cada
+    /// `JOURNAL_RECORDS` records y al cerrar la pasada. Solo entrega tramos
+    /// cerrados: uno abierto aún puede crecer y journalizarlo partiría su
+    /// recuento en dos registros que dirían menos de lo medido.
+    pub journal: Option<JournalHook<'a>>,
 }
 
 impl RunHooks<'_> {
@@ -482,6 +495,7 @@ impl RunHooks<'_> {
             monitor: None,
             progress: None,
             ui: None,
+            journal: None,
         }
     }
 }
@@ -968,6 +982,11 @@ pub fn run<S: SectorSource + ?Sized>(
     let mut cells = [Cell::Empty; GRID_CELLS];
     let mut stats = EngineStats::default();
     let mut records: Vec<Record> = Vec::new();
+    // Cola de resistencia: los records CERRADOS se vuelcan al journal por
+    // volumen (cada `JOURNAL_RECORDS`) y todo lo cerrado al cerrar la pasada.
+    // El hook sale de `hooks` para no pelear con los demás préstamos del pase.
+    let mut journal: Option<JournalHook<'_>> = hooks.journal.take();
+    let mut journaled = 0usize;
     let mut runs = RunBuilder::default();
     let mut buf = [0u8; SECTOR_SIZE];
     let mut last_bad: i64 = -1; // sector del último fallo (ventana de lote)
@@ -1019,6 +1038,7 @@ pub fn run<S: SectorSource + ?Sized>(
         }
         // Ruta corta: solo los problemáticos pasan por el ciclo.
         for (cur_u32, kind) in &pre.problems {
+            journal_tick(&mut journal, &runs, &mut journaled);
             if crate::tui::interrupted() {
                 aborted = true;
                 break;
@@ -1125,6 +1145,7 @@ pub fn run<S: SectorSource + ?Sized>(
             None => Box::new(opts.start..opts.end),
         };
         for cur_u32 in iter {
+            journal_tick(&mut journal, &runs, &mut journaled);
             if crate::tui::interrupted() {
                 aborted = true;
                 break;
@@ -1512,7 +1533,12 @@ pub fn run<S: SectorSource + ?Sized>(
         }
     }
 
-    records.extend(runs.finish());
+    // El cierre de la pasada vuelca AL journal antes de armar el reporte: si el
+    // corte duro cae entre aquí y la escritura del `.LOG`, nada se pierde —
+    // incluido el último tramo, que solo se cierra al terminar.
+    let closed = runs.finish();
+    journal_flush_all(&mut journal, &closed, &mut journaled);
+    records.extend(closed);
     if !aborted && run_error.is_none() {
         records.push(Record {
             sector: opts.end - 1,
@@ -2001,10 +2027,57 @@ impl RunBuilder {
         self.len = 0;
     }
 
-    pub fn finish(mut self) -> Vec<Record> {
+    /// Cierra el tramo en curso y devuelve TODO lo acumulado (la pasada terminó).
+    pub fn finish(&mut self) -> Vec<Record> {
         self.flush();
-        self.out
-    }}
+        std::mem::take(&mut self.out)
+    }
+
+    /// Records ya CERRADOS acumulados (el tramo en curso no cuenta: aún puede
+    /// crecer y partirlo diría menos de lo medido).
+    pub fn closed_len(&self) -> usize {
+        self.out.len()
+    }
+
+    /// Vista de los records cerrados desde `desde` (para el journal).
+    pub fn closed_from(&self, desde: usize) -> &[Record] {
+        &self.out[desde.min(self.out.len())..]
+    }
+}
+
+/// Vuelco del journal por cadencia: solo cuando ya hay `JOURNAL_RECORDS` records
+/// CERRADOS acumulados. El tramo en curso nunca viaja: aún puede crecer y
+/// partirlo dejaría dos registros que dicen menos de lo medido.
+fn journal_tick(journal: &mut Option<JournalHook<'_>>, runs: &RunBuilder, journaled: &mut usize) {
+    let Some(f) = journal.as_mut() else {
+        return;
+    };
+    let n = runs.closed_len();
+    if n - *journaled < JOURNAL_RECORDS {
+        return;
+    }
+    f(runs.closed_from(*journaled));
+    *journaled = n;
+}
+
+/// Vuelco final del journal: todo lo cerrado que aún no viajó, incluido el último
+/// tramo que el `RunBuilder` cierra al terminar la pasada. `cerrados` es la lista
+/// completa y en el mismo orden de lo ya enviado, así que el índice la corta justo
+/// donde la cadencia se detuvo.
+fn journal_flush_all(
+    journal: &mut Option<JournalHook<'_>>,
+    cerrados: &[Record],
+    journaled: &mut usize,
+) {
+    let Some(f) = journal.as_mut() else {
+        return;
+    };
+    if cerrados.len() <= *journaled {
+        return;
+    }
+    f(&cerrados[*journaled..]);
+    *journaled = cerrados.len();
+}
 
 fn paint(
     cells: &mut [Cell; GRID_CELLS],
@@ -2095,6 +2168,10 @@ enum WorkerMsg {
     /// La hebra murió sin llegar a reportar (un panic). Su tramo queda sin
     /// declarar: el prefijo común no lo cruza y el resume lo rehace.
     Died { id: usize, msg: String },
+    /// Records cerrados de una hebra que aún no están en ningún `.LOG`: el
+    /// hilo principal los vuelca al journal. Un solo escritor, cero
+    /// interferencias entre hebras sobre el mismo archivo.
+    Records { records: Vec<Record> },
 }
 
 /// Red de seguridad de cada hebra: si muere por un panic, su aviso llega igual
@@ -2184,6 +2261,8 @@ pub fn scan_parallel(
     let mut finals: Vec<Option<EngineReport>> = vec![None; n];
     let mut open_errs: Vec<Option<String>> = vec![None; n];
     let mut died: Vec<Option<String>> = vec![None; n];
+    // El journal de la pasada paralela lo escribe SOLO este hilo.
+    let mut main_journal: Option<JournalHook<'_>> = hooks.journal.take();
 
     std::thread::scope(|scope| {
         let mut handles = Vec::new();
@@ -2215,6 +2294,14 @@ pub fn scan_parallel(
                     let snap = *live_cells.borrow();
                     let _ = tx.send(WorkerMsg::Progress { id, last_done, stats: *stats, cells: snap });
                 };
+                // Los records de una hebra viajan al hilo principal por el
+                // mismo canal: él es el único que escribe el journal.
+                let tx_journal = tx.clone();
+                let mut journal = move |recs: &[Record]| {
+                    let _ = tx_journal.send(WorkerMsg::Records {
+                        records: recs.to_vec(),
+                    });
+                };
                 let mut flag_monitor = AbortFlagMonitor(&abort);
                 let mut ui = |_cells: &[Cell; GRID_CELLS], _stats: &EngineStats, _sector: u32| -> bool {
                     !abort.load(std::sync::atomic::Ordering::Relaxed)
@@ -2224,6 +2311,7 @@ pub fn scan_parallel(
                     monitor: Some(&mut flag_monitor as &mut dyn HealthMonitor),
                     progress: Some(&mut progress as &mut dyn FnMut(u32, &EngineStats)),
                     ui: Some(&mut ui as &mut dyn FnMut(&[Cell; GRID_CELLS], &EngineStats, u32) -> bool),
+                    journal: Some(&mut journal as &mut dyn FnMut(&[Record])),
                 };
                 let rep = run(&mut *src, &sopts, whooks, |cells: &[Cell; GRID_CELLS]| {
                     *live_cells.borrow_mut() = *cells;
@@ -2270,6 +2358,11 @@ pub fn scan_parallel(
                     WorkerMsg::Died { id, msg } => {
                         died[id] = Some(msg);
                         done_count += 1;
+                    }
+                    WorkerMsg::Records { records } => {
+                        if let Some(f) = main_journal.as_mut() {
+                            f(&records);
+                        }
                     }
                 }
                 continue; // drenar sin dormir: los refrescos llegan en ráfagas
@@ -2722,6 +2815,7 @@ mod tests {
             monitor: None,
             progress: None,
             ui: None,
+            journal: None,
         }
     }
 
@@ -2891,6 +2985,7 @@ mod tests {
             monitor: None,
             progress: None,
             ui: None,
+            journal: None,
         }
     }
 
@@ -3042,6 +3137,7 @@ mod tests {
             monitor: Some(&mut monitor as &mut dyn HealthMonitor),
             progress: None,
             ui: None,
+            journal: None,
         };
         let rep = prescan(&mut src, &opts, &mut hooks, collect());
         assert!(rep.aborted);
@@ -3307,6 +3403,7 @@ mod tests {
             monitor: Some(&mut monitor as &mut dyn HealthMonitor),
             progress: Some(&mut progress),
             ui: None,
+            journal: None,
         };
         let opts = fast_opts(RunMode::Scan, 0, total);
         let rep = run(&mut src, &opts, hooks, collect());
@@ -3331,6 +3428,7 @@ mod tests {
             monitor: None,
             progress: Some(&mut progress),
             ui: None,
+            journal: None,
         };
         let rep = run(&mut src, &fast_opts(RunMode::Scan, 0, 50), hooks, collect());
         assert!(!rep.aborted);
@@ -3358,6 +3456,7 @@ mod tests {
             monitor: None,
             progress: Some(&mut progress),
             ui: Some(&mut ui),
+            journal: None,
         };
         let rep = run(&mut src, &fast_opts(RunMode::Scan, 0, total), hooks, collect());
         assert!(rep.aborted);
@@ -3582,6 +3681,7 @@ mod tests {
             monitor: None,
             progress: Some(&mut prog),
             ui: None,
+            journal: None,
         };
         let rep = run(&mut src, &o, hooks, collect());
         assert!(!rep.aborted);
@@ -3607,6 +3707,7 @@ mod tests {
             monitor: None,
             progress: Some(&mut prog),
             ui: None,
+            journal: None,
         };
         let rep = run(&mut src, &o, hooks, collect());
         assert!(rep.aborted);
@@ -3632,6 +3733,7 @@ mod tests {
             monitor: None,
             progress: Some(&mut prog),
             ui: None,
+            journal: None,
         };
         let rep = run(&mut src, &o, hooks, collect());
         assert!(rep.aborted);
@@ -3976,6 +4078,7 @@ mod tests {
             monitor: Some(&mut monitor as &mut dyn HealthMonitor),
             progress: Some(&mut progress),
             ui: None,
+            journal: None,
         };
         let rep = run(&mut src, &fast_opts(RunMode::Regenerate, 0, total), hooks, collect());
         assert!(rep.aborted);
@@ -4196,6 +4299,7 @@ mod tests {
             monitor: None,
             progress: Some(&mut prog as &mut dyn FnMut(u32, &EngineStats)),
             ui: Some(&mut ui as &mut dyn FnMut(&[Cell; GRID_CELLS], &EngineStats, u32) -> bool),
+            journal: None,
         };
         let rep = scan_parallel(shared_factory(sh.clone()), &o, hooks, collect());
         assert!(rep.aborted, "el panel pidió parar y el escaneo debe abortar");
@@ -4247,6 +4351,7 @@ mod tests {
             monitor: None,
             progress: Some(&mut prog as &mut dyn FnMut(u32, &EngineStats)),
             ui: Some(&mut ui as &mut dyn FnMut(&[Cell; GRID_CELLS], &EngineStats, u32) -> bool),
+            journal: None,
         };
         let rep = scan_parallel(shared_factory(sh.clone()), &o, hooks, collect());
         assert!(rep.aborted);
@@ -4304,5 +4409,100 @@ mod tests {
         assert_eq!(dst[3], Cell::Band2, "una banda peor no puede bajar a T1");
         assert_eq!(dst[7], Cell::Bad, "'B' no se borra con un paso limpio");
         assert_eq!(dst[9], Cell::Delay);
+    }
+
+    // ------------------------------------------------ journal de resistencia --
+
+    fn body_of(records: &[Record]) -> Vec<(u32, char, u32)> {
+        let mut v: Vec<_> = records
+            .iter()
+            .filter(|r| r.flag != Flag::S && r.flag != Flag::L)
+            .map(|r| (r.sector, r.flag.char(), r.run))
+            .collect();
+        v.sort();
+        v
+    }
+
+    /// La cadencia del journal: con más de `JOURNAL_RECORDS` records cerrados la
+    /// pasada vuelca más de una vez, y lo journalizado es EXACTAMENTE el cuerpo
+    /// del reporte — ningún tramo quedó partido en dos registros que dirían menos
+    /// de lo medido, y ningún borde (`S`/`L`) viaja al journal.
+    #[test]
+    fn journal_vuelca_lo_cerrado_y_jamas_parte_un_tramo() {
+        let mut src = MockSource::new(3000);
+        for sec in (0..3000u64).step_by(2) {
+            src.broken.insert(sec);
+        }
+        let mut chunks: Vec<Vec<Record>> = Vec::new();
+        let mut journal = |recs: &[Record]| chunks.push(recs.to_vec());
+        let hooks = RunHooks {
+            backup: None,
+            monitor: None,
+            progress: None,
+            ui: None,
+            journal: Some(&mut journal as &mut dyn FnMut(&[Record])),
+        };
+        let rep = run(&mut src, &fast_opts(RunMode::Scan, 0, 3000), hooks, collect());
+        let total: usize = chunks.iter().map(|c| c.len()).sum();
+        assert!(
+            chunks.len() >= 2,
+            "con {total} records cerrados debe haber más de un vuelco (uno solo = todo en memoria)"
+        );
+        assert!(
+            chunks.iter().all(|c| !c.is_empty()),
+            "un vuelco vacío no cuesta nada pero tampoco significa nada"
+        );
+        assert!(
+            chunks.iter().all(|c| c.len() <= JOURNAL_RECORDS),
+            "un vuelco pasó la cadencia de {} records",
+            JOURNAL_RECORDS
+        );
+        assert!(
+            body_of(&rep.records).len() > JOURNAL_RECORDS,
+            "el fixture no produce suficientes records para probar la cadencia"
+        );
+        let mut journaled: Vec<(u32, char, u32)> = chunks
+            .iter()
+            .flatten()
+            .map(|r| (r.sector, r.flag.char(), r.run))
+            .collect();
+        journaled.sort();
+        assert_eq!(
+            journaled,
+            body_of(&rep.records),
+            "el journal perdió, duplicó o partió lo medido"
+        );
+    }
+
+    /// En el escaneo paralelo los records de cada hebra viajan al hilo principal
+    /// por el canal: un solo escritor del journal, cero interferencias sobre el
+    /// mismo archivo entre hebras.
+    #[test]
+    fn scan_parallel_journaliza_los_records_de_todas_las_hebras() {
+        let broken: Vec<u64> = (0..3000u64).step_by(2).collect();
+        let sh = shape(3000, &broken, []);
+        let o = scan_opts(3000, 3);
+        let mut journaled: Vec<(u32, char, u32)> = Vec::new();
+        let mut journal = |recs: &[Record]| {
+            for r in recs {
+                journaled.push((r.sector, r.flag.char(), r.run));
+            }
+        };
+        let hooks = RunHooks {
+            backup: None,
+            monitor: None,
+            progress: None,
+            ui: None,
+            journal: Some(&mut journal as &mut dyn FnMut(&[Record])),
+        };
+        let rep = scan_parallel(shared_factory(sh.clone()), &o, hooks, collect());
+        assert!(!rep.aborted);
+        journaled.sort();
+        assert_eq!(
+            journaled,
+            body_of(&rep.records),
+            "lo que el journal recibió no es lo que las hebras midieron"
+        );
+        assert!(journaled.len() > 100, "el fixture debe producir records reales");
     }
 }
