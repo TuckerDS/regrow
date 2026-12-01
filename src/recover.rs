@@ -76,8 +76,7 @@ fn extract_guided(
     ovs: &[crate::fsops::EntryOverlap],
     out: &Path,
 ) -> Result<(), String> {
-    let usados: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut usados = usados;
+    let mut usados: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut dirs = 0usize;
     let mut extraidos = 0usize;
     let mut completos = 0usize;
@@ -105,19 +104,26 @@ fn extract_guided(
             cand = out.join(&con_sufijo);
             usados.insert(con_sufijo.to_lowercase());
         }
+        let regla = if ov.resident { "residente" } else { "guiada" };
+        let anchor = ov.runs.iter().find(|r| !r.sparse).map_or(e.sector_start, |r| r.start);
+        let id = stable_id(regla, &rel.to_lowercase(), anchor);
+        let confianza = if e.source == "primario" { "alta" } else { "media" };
         if ov.state == "sin runs" || ov.state == "sin datos" {
             pospuestos += 1;
             if ov.state == "sin runs" {
                 let runs = vec![(0u64, e.real_size, "pending")];
-                manifest.push(manifest_line(
-                    &rel,
-                    "sin runs",
-                    e.source,
-                    e.real_size,
-                    1,
-                    &runs,
-                    &format!("la metadata promete {} B sin runlist $DATA localizable", e.real_size),
-                ));
+                manifest.push(manifest_line(&ObjRecord {
+                    id: &id,
+                    rel: &rel,
+                    estado: "sin runs",
+                    origen: e.source,
+                    regla,
+                    confianza,
+                    tamano: e.real_size,
+                    huecos: 1,
+                    runs: &runs,
+                    razon: &format!("la metadata promete {} B sin runlist $DATA localizable", e.real_size),
+                }));
             }
             continue;
         }
@@ -129,15 +135,18 @@ fn extract_guided(
                 pospuestos += 1;
                 if e.real_size > 0 {
                     let runs = vec![(0u64, e.real_size, "pending")];
-                    manifest.push(manifest_line(
-                        &rel,
-                        "parcial",
-                        e.source,
-                        e.real_size,
-                        1,
-                        &runs,
-                        "registro residente con sectores pendientes: el valor $DATA no es recuperable todavía",
-                    ));
+                    manifest.push(manifest_line(&ObjRecord {
+                        id: &id,
+                        rel: &rel,
+                        estado: "parcial",
+                        origen: e.source,
+                        regla,
+                        confianza,
+                        tamano: e.real_size,
+                        huecos: 1,
+                        runs: &runs,
+                        razon: "registro residente con sectores pendientes: el valor $DATA no es recuperable todavía",
+                    }));
                 }
             }
             continue;
@@ -189,7 +198,18 @@ fn extract_guided(
         } else {
             String::new()
         };
-        manifest.push(manifest_line(&rel, ov.state, e.source, tamano, nh, &runs, &razon));
+        manifest.push(manifest_line(&ObjRecord {
+            id: &id,
+            rel: &rel,
+            estado: ov.state,
+            origen: e.source,
+            regla,
+            confianza,
+            tamano,
+            huecos: nh,
+            runs: &runs,
+            razon: &razon,
+        }));
     }
     println!(
         "inventoriado: {} entradas · directorios creados: {} · ficheros extraídos: {} (completos: {}) · huecos declarados: {} · pospuestos: {}",
@@ -240,7 +260,20 @@ fn extract_resident(
         return false;
     }
     let runs = vec![(0u64, tamano, "good")];
-    manifest.push(manifest_line(rel, "completo", e.source, tamano, 0, &runs, ""));
+    let id = stable_id("residente", &rel.to_lowercase(), e.sector_start);
+    let confianza = if e.source == "primario" { "alta" } else { "media" };
+    manifest.push(manifest_line(&ObjRecord {
+        id: &id,
+        rel,
+        estado: "completo",
+        origen: e.source,
+        regla: "residente",
+        confianza,
+        tamano,
+        huecos: 0,
+        runs: &runs,
+        razon: "",
+    }));
     true
 }
 
@@ -308,24 +341,63 @@ fn push_run(runs: &mut Vec<(u64, u64, &'static str)>, off: u64, len: u64, kind: 
     runs.push((off, len, kind));
 }
 
-/// Una línea del manifiesto JSONL (RF-10): el ID estable y la regla de
-/// nombre llegan con su tarea; el esqueleto ya fija ruta/estado/byte_runs
-/// y la razón textual cuando el estado merece explicación. El estado
-/// HUERFANO queda reservado para los objetos tallados sin dueño (M-B).
-fn manifest_line(rel: &str, estado: &str, origen: &str, tamano: u64, huecos: usize, runs: &[(u64, u64, &str)], razon: &str) -> String {
-    let br = runs
+/// CRC32 (IEEE reflejado) puro y determinista, sin dependencias.
+fn crc32(data: &[u8]) -> u32 {
+    let mut crc = !0u32;
+    for &b in data {
+        let mut x = crc ^ (b as u32);
+        for _ in 0..8 {
+            x = if x & 1 == 1 { (x >> 1) ^ 0xEDB8_8320 } else { x >> 1 };
+        }
+        crc = x;
+    }
+    !crc
+}
+
+/// ID estable (RF-7): regla ∥ dueño ∥ sector inicial del primer tramo
+/// físico. Los runs evolucionan entre ejecuciones — el dueño y el anclaje
+/// no: el vínculo PARCIAL→COMPLETA se sostiene sobre el mismo ID.
+fn stable_id(rule: &str, owner: &str, anchor: u64) -> String {
+    format!("{:08x}", crc32(format!("{rule}|{owner}|{anchor}").as_bytes()))
+}
+
+/// Registro del manifiesto para un objeto (campos RF-10 del tramo guiado;
+/// firma/también_toca los añade el tallado).
+struct ObjRecord<'a> {
+    id: &'a str,
+    rel: &'a str,
+    estado: &'a str,
+    origen: &'a str,
+    regla: &'a str,
+    confianza: &'a str,
+    tamano: u64,
+    huecos: usize,
+    runs: &'a [(u64, u64, &'static str)],
+    razon: &'a str,
+}
+
+/// Una línea del manifiesto JSONL (RF-10): id estable, ruta, estado, origen
+/// de la metadata, regla de obtención, confianza, dueño, tamaño, huecos y
+/// byte_runs; la razón textual cuando el estado merece explicación. El
+/// estado HUERFANO queda reservado para los tallados sin dueño (M-B).
+fn manifest_line(o: &ObjRecord) -> String {
+    let br = o
+        .runs
         .iter()
-        .map(|(o, l, k)| format!("{{\"off\":{o},\"len\":{l},\"kind\":\"{k}\"}}"))
+        .map(|(off, len, k)| format!("{{\"off\":{off},\"len\":{len},\"kind\":\"{k}\"}}"))
         .collect::<Vec<_>>()
         .join(",");
-    let rz = if razon.is_empty() {
+    let rz = if o.razon.is_empty() {
         String::new()
     } else {
-        format!(",\"razon\":\"{}\"", crate::fsops::json_escape(razon))
+        format!(",\"razon\":\"{}\"", crate::fsops::json_escape(o.razon))
     };
+    let esc = crate::fsops::json_escape(o.rel);
     format!(
-        "{{\"ruta\":\"{}\",\"estado\":\"{estado}\",\"origen\":\"{origen}\",\"tamano\":{tamano},\"huecos\":{huecos},\"byte_runs\":[{br}]{rz}}}",
-        crate::fsops::json_escape(rel)
+        "{{\"id\":\"{}\",\"ruta\":\"{esc}\",\"estado\":\"{}\",\"origen\":\"{}\",\
+         \"regla\":\"{}\",\"confianza\":\"{}\",\"dono\":\"{esc}\",\"tamano\":{},\
+         \"huecos\":{},\"byte_runs\":[{br}]{rz}}}",
+        o.id, o.estado, o.origen, o.regla, o.confianza, o.tamano, o.huecos
     )
 }
 
@@ -608,7 +680,7 @@ mod tests {
     #[test]
     fn manifiesto_da_estado_y_razon_a_todo_lo_nombrado() {
         let dir = dir_tmp("razones");
-        let (mut mem, _) = mini_imagen();
+        let (mem, _) = mini_imagen();
         let img = dir.join("img.raw");
         std::fs::write(&img, &mem.data).unwrap();
         let map = mini_mapa();
@@ -706,5 +778,56 @@ mod tests {
         assert!(linea.contains("\"tamano\":5"));
         assert!(linea.contains("{\"off\":0,\"len\":5,\"kind\":\"pending\"}"));
         assert!(linea.contains("\"razon\""));
+    }
+
+    // ---- T8: IDs estables entre ejecuciones ---------------------------------
+
+    #[test]
+    fn ids_estables_aunque_el_mapa_evolucione() {
+        let dir = dir_tmp("ids");
+        let (mut mem, _) = mini_imagen();
+        for s in 80..112 {
+            mem.data[s * 512..s * 512 + 512].fill(0xA5);
+        }
+        let img = dir.join("img.raw");
+        std::fs::write(&img, &mem.data).unwrap();
+        let mp1 = dir.join("m1.map");
+        mini_mapa().save(&mp1).unwrap(); // hola pendiente
+        let mut map2 = mini_mapa();
+        map2.set(80, 32, MapStatus::Good, 0); // hola confirmado
+        let mp2 = dir.join("m2.map");
+        map2.save(&mp2).unwrap();
+        let run = |mp: &PathBuf, o: &str| {
+            let code = cli_recover(&[
+                img.to_string_lossy().into_owned(),
+                "--map".into(),
+                mp.to_string_lossy().into_owned(),
+                "--out".into(),
+                dir.join(o).to_string_lossy().into_owned(),
+            ]);
+            assert_eq!(code, ExitCode::SUCCESS);
+            std::fs::read_to_string(dir.join(o).join("MANIFIESTO.jsonl")).unwrap()
+        };
+        let man1 = run(&mp1, "out1");
+        let man2 = run(&mp2, "out2");
+        let linea = |man: &str, n: &str| {
+            man.lines().find(|l| l.contains(&format!("\"ruta\":\"{n}\""))).unwrap().to_string()
+        };
+        let id_de = |l: &str| -> String {
+            let i = l.find("\"id\":\"").unwrap() + 6;
+            l[i..].split('"').next().unwrap().to_string()
+        };
+        let l1 = linea(&man1, "hola.txt");
+        let l2 = linea(&man2, "hola.txt");
+        // El vínculo PARCIAL→COMPLETA se sostiene sobre el mismo ID.
+        assert_eq!(id_de(&l1), id_de(&l2));
+        assert!(id_de(&l1).len() == 8); // CRC32 hex
+        assert!(l1.contains("\"estado\":\"parcial\""));
+        assert!(l2.contains("\"estado\":\"completo\""));
+        // Campos del plan presentes en cada línea.
+        for campo in ["\"id\":", "\"ruta\":", "\"estado\":", "\"regla\":", "\"confianza\":", "\"tamano\":", "\"dono\":", "\"byte_runs\":["] {
+            assert!(l1.contains(campo), "faltaba {campo}");
+            assert!(l2.contains(campo), "faltaba {campo}");
+        }
     }
 }
