@@ -6,6 +6,8 @@ y el versionado sigue [Semantic Versioning](https://semver.org/lang/es/).
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-01
+
 ### Added
 
 - Orden nueva `recover`: reconstrucción forense guiada por metadatos

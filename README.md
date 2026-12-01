@@ -33,7 +33,8 @@ recuperación de un disco con sectores dañados:
    reintentando las zonas malas y reanudando donde se quedó, con mapa de
    progreso compatible con los mapfiles de texto de GNU ddrescue.
 4. **Recuperar los datos** — firmas de sistemas de archivos y particiones, y
-   posterior *file carving* (en camino).
+   *file carving* de último recurso en `recover` (con dueños y nombres del
+   propio objeto; el tallado pesado sigue delegado a PhotoRec).
 
 Está **inspirado en las utilidades clásicas de regeneración de sectores (HDD
 Regenerator, DRevitalize, Victoria, badblocks)** y en las herramientas libres de
@@ -60,16 +61,17 @@ utilidades distintas.
 
 ## Estado actual
 
-Versión **0.5.0** — en uso sobre operaciones de recuperación reales.
+Versión **0.6.0** — en uso sobre operaciones de recuperación reales.
 
 | Ya disponible | En camino |
 |---|---|
 | `scan` / `repair` / `refresh` / `regenerate` / `prescan` / `speedtest` / `smart` / `selftest` | panel TUI interactivo mejorado |
-| `rescue`: disco→imagen por fases (bloques directos, división binaria, rascado sector a sector, pasada inversa) con sidecar de respaldo previo | *file carving* |
-| Control de ritmo y reanudación del rescate: `--rate-limit`, `--min-read-rate`, `--max-error-rate`, `--requeue`, `--preview`, `--log-rates` | *file carving* simple con DFXML (el pesado, delegado a PhotoRec) |
+| `rescue`: disco→imagen por fases (bloques directos, división binaria, rascado sector a sector, pasada inversa) con sidecar de respaldo previo | |
+| Control de ritmo y reanudación del rescate: `--rate-limit`, `--min-read-rate`, `--max-error-rate`, `--requeue`, `--preview`, `--log-rates` | firmas de tallado ampliadas y más fabricantes en la escalera de nombres |
 | `rescue --generate-map` (herencias de `dd`: el mapa se deduce de la imagen) y `--skip-adaptive` (salto adaptativo tras bloques fallidos) | |
 | `maps`: operaciones entre mapfiles sin tocar discos — fusionar (`merge --mode or/and/xor`), contrastar (`diff`), resumen con áreas de daño (`status`), test de rescate completo (`done`), transformar (`invert`/`complete`/`retype`/`shift`), anotar como texto comentado e importable (`annotate`), evidencia forense DFXML (`dfxml`), importar/exportar listas badblocks, bitmaps y mapfiles de texto | |
 | `fs`: capa lógica de solo lectura — `status` (firmas y tablas MBR/GPT con CRC, geometría NTFS/FAT32 y estado de cada estructura según el mapa), `ls` (listado desde la `$MFT` sin montar, borrados marcados), `report` (JSONL de los metadatos que mueren en cada tramo pendiente); opción `f` en el menú | restauración de estructuras (GPT desde backup, sectores de arranque) |
+| `recover`: reconstrucción forense guiada por metadatos (NTFS/FAT32) sobre imagen+mapfile — escribe solo bajo `--out`, preserva tamaños, declara huecos, borrados sin renombrar, tallado por firmas de último recurso con dueños y nombres del propio objeto, manifiesto JSONL + DFXML con IDs estables; opción `r` en el menú | |
 | `clone --from PATH --raw N \| --dev PATH`: clonado sector a sector con las fases y el mapfile reanudable del rescate | |
 | `sanitize <modo>`: saneado completo del medio, delegado a las herramientas del sistema y con doble confirmación | |
 | Verificación directa del firmware (`--verify`, `--timeout`): comprueba bloques sin transferir su contenido; donde el medio no la expone, degrada a lecturas normales y lo dice | |
