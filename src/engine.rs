@@ -32,7 +32,7 @@ use std::time::{Duration, Instant};
 
 use crate::backup::SectorBackup;
 use crate::log::{Flag, Record};
-use crate::source::{MediaKind, SectorSource, SECTOR_SIZE};
+use crate::source::{ChunkReader, MediaKind, SectorSource, SECTOR_SIZE};
 
 pub const DEFAULT_DELAY_MS: u64 = 200; // umbral moderno de retardo (histórico: 500 ms)
 pub const PROGRESS_FLUSH_SECS: u64 = 60; // guardado forzado del checkpoint por tiempo
@@ -207,6 +207,11 @@ pub struct EngineOptions {
     /// `None` ⇒ `BULK_CHUNK_DEFAULT`; la degradación cerca del problema usa
     /// siempre sub-bloques de `PRESCAN_CHUNK`. El CLI lo valida en {128..1024}.
     pub bulk: Option<usize>,
+    /// Prefetch del barrido bulk: una hebra lectora anticipa el bloque
+    /// siguiente por un lector clonado (`SectorSource::reader_clone`) mientras
+    /// la pasada pinta y vigila el bloque actual. Default `true`; sin lector
+    /// clonado, o con `verify`, el barrido es el bucle secuencial de siempre.
+    pub prefetch: bool,
     /// Prescan/medición con verificación directa del firmware (ATA READ
     /// VERIFY, sin transferir contenido por el bus). Donde el medio no la
     /// expone, `SectorSource` degrada automáticamente a lecturas normales.
@@ -240,6 +245,7 @@ impl EngineOptions {
             allow_data_loss: false,
             prescan: false,
             bulk: None,
+            prefetch: true,
             verify: false,
             op_timeout: Duration::from_secs(30),
             ranges: None,
@@ -462,6 +468,110 @@ fn cell_idx_for(cur: u32, start: u32, cell_span: u64) -> usize {
 
 // ---------------------------------------------------------------- prescan ----
 
+/// Lectura anticipada de un bloque: `(resultado, tiempo-medido-en-el-medio)`.
+struct PreRes {
+    lba: u64,
+    res: std::io::Result<()>,
+    elapsed: Duration,
+}
+
+/// Hebra de prefetch del barrido bulk (decisión del plan: cronometrar EN el
+/// dispositivo). Mantiene UN solo bloque anticipado en vuelo: la pasada pide el
+/// bloque siguiente justo antes de pintar y vigilar el actual, y lo consume al
+/// llegar a él. El tiempo que decide si un bloque es lento es el de la hebra,
+/// no el de consumir el búfer.
+///
+/// Reglas duras: jamas se pide un bloque cuando la pasada esta en aislamiento
+/// sector a sector (ahi el prescan vuelve al bucle secuencial); al salir se
+/// cierra el canal y se une la hebra (cero hilos zombis), y una lectura ya
+/// lanzada sobre el medio no se puede cancelar: se espera y se descarta.
+/// Con `reader_clone() == None` no se crea hebra alguna: el prescan es
+/// exactamente el bucle de siempre.
+struct PrefetchPipe {
+    tx: Option<std::sync::mpsc::Sender<(u64, usize)>>,
+    rx: std::sync::mpsc::Receiver<PreRes>,
+    worker: Option<std::thread::JoinHandle<()>>,
+    /// Bloque pedido y todavía no consumido.
+    pending: Option<(u64, usize)>,
+}
+
+impl PrefetchPipe {
+    fn start(mut rd: Box<dyn ChunkReader>) -> Self {
+        let (tx, rx) = std::sync::mpsc::channel::<(u64, usize)>();
+        let (wtx, wrx) = std::sync::mpsc::channel::<PreRes>();
+        let worker = std::thread::spawn(move || {
+            let mut buf: Vec<u8> = Vec::new();
+            while let Ok((lba, n)) = rx.recv() {
+                buf.resize(n * SECTOR_SIZE, 0);
+                let t0 = Instant::now();
+                let res = rd.read_at(lba, &mut buf);
+                let elapsed = t0.elapsed();
+                if wtx.send(PreRes { lba, res, elapsed }).is_err() {
+                    break; // la pasada cerró el canal
+                }
+            }
+        });
+        Self {
+            tx: Some(tx),
+            rx: wrx,
+            worker: Some(worker),
+            pending: None,
+        }
+    }
+
+    /// Pide anticipar `[lba, lba+n)`. Silencioso si ya hay un bloque en vuelo.
+    fn request(&mut self, lba: u64, n: usize) {
+        if self.pending.is_some() {
+            return;
+        }
+        if let Some(tx) = self.tx.as_ref() {
+            if tx.send((lba, n)).is_ok() {
+                self.pending = Some((lba, n));
+            }
+        }
+    }
+
+    /// Resultado anticipado de `[lba, lba+n)` si fue pedido. `None` ⇒ la pasada
+    /// lee aquí, como sin prefetch.
+    fn take(&mut self, lba: u64, n: usize) -> Option<(std::io::Result<()>, Duration)> {
+        if self.pending != Some((lba, n)) {
+            return None;
+        }
+        self.pending = None;
+        match self.rx.recv() {
+            Ok(r) if r.lba == lba => Some((r.res, r.elapsed)),
+            _ => {
+                // La hebra murió o trajo otra cosa: se degrada al camino
+                // secuencial, jamas se inventa un veredicto.
+                self.tx = None;
+                None
+            }
+        }
+    }
+
+    /// Descarta lo anticipado (al abortar).
+    fn drain(&mut self) {
+        if self.pending.take().is_some() {
+            let _ = self.rx.recv();
+        }
+    }
+
+    /// Cierra el canal y une la hebra.
+    fn close(&mut self) {
+        self.tx = None;
+        self.drain();
+        if let Some(h) = self.worker.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+impl Drop for PrefetchPipe {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
 /// Intento bulk sobre `n` sectores contiguos, cronometrado EN la lectura de
 /// dispositivo (la misma lectura que clasifica; sirve al barrido y al
 /// sub-bloque).
@@ -590,6 +700,14 @@ pub fn prescan<S: SectorSource + ?Sized>(
     let mut cells = [Cell::Empty; GRID_CELLS];
     let chunk = opts.bulk.unwrap_or(BULK_CHUNK_DEFAULT).max(1);
     let mut chunk_buf = vec![0u8; chunk.max(PRESCAN_CHUNK) * SECTOR_SIZE];
+    // Hebra lectora anticipada: solo si el medio expone lectura por offset
+    // segura y no hay verificación directa pedida (ATA VERIFY es camino del
+    // medio, no de un lector aparte). Sin lector: bucle secuencial de siempre.
+    let mut pipe = if opts.prefetch && !opts.verify {
+        src.reader_clone().map(PrefetchPipe::start)
+    } else {
+        None
+    };
     let t_start = Instant::now();
     let mut since_poll: u64 = 0;
     let mut last_ui = Instant::now();
@@ -604,11 +722,24 @@ pub fn prescan<S: SectorSource + ?Sized>(
             break;
         }
         let n = chunk.min((end - cur) as usize);
-        let (bulk_res, bulk_el) = bulk_read(src, opts, &mut chunk_buf, cur as u64, n);
+        // Bloque anticipado por la hebra ⇒ su veredicto y su tiempo (medido en
+        // el medio); si no lo hay, se lee aquí con el búfer local.
+        let (bulk_res, bulk_el) = match pipe.as_mut().and_then(|p| p.take(cur as u64, n)) {
+            Some(v) => v,
+            None => bulk_read(src, opts, &mut chunk_buf, cur as u64, n),
+        };
         let bulk_slow = chunk_is_slow(bulk_el, n);
 
         if bulk_res.is_ok() && !bulk_slow {
             rep.bulk_chunks += 1;
+            // Anticipa el bloque siguiente ANTES de pintar y vigilar este: así
+            // la hebra lectora trabaja mientras la pasada trabaja el actual.
+            let next = cur + n as u32;
+            if next < end {
+                if let Some(p) = pipe.as_mut() {
+                    p.request(next as u64, chunk.min((end - next) as usize));
+                }
+            }
             for c in cur..cur + n as u32 {
                 paint_scan(&mut cells, cell_idx_for(c, start, cell_span), &mut on_cell);
             }
@@ -618,6 +749,9 @@ pub fn prescan<S: SectorSource + ?Sized>(
             // se aísla sector a sector. Un chunk ya pequeño se aísla directo,
             // sin reintentar el mismo intento fallido.
             rep.retried_chunks += 1;
+            if let Some(p) = pipe.as_mut() {
+                p.drain();
+            }
             let block_end = cur + n as u32;
             if n <= PRESCAN_CHUNK {
                 isolate_chunk(
@@ -713,6 +847,9 @@ pub fn prescan<S: SectorSource + ?Sized>(
             }
         }
         cur += n as u32;
+    }
+    if let Some(p) = pipe.as_mut() {
+        p.close(); // cero hilos zombis: se cierra el canal y se une la hebra
     }
     rep
 }
@@ -1549,6 +1686,45 @@ mod tests {
         phys: usize, // tamaño de bloque físico simulado (4Kn cuando 4096)
         dead_blocks: HashSet<u64>, // bloques físicos muertos: toda lectura suya falla
         dead_blk_reads: std::collections::HashMap<u64, u64>, // intentos de lectura sobre un bloque muerto
+        clone_shape: Option<std::sync::Arc<CloneShape>>, // si se habilita el lector clonado
+    }
+
+    /// Configuración compartida entre la fuente y su lector clonado: el lector
+    /// vive en otra hebra y debe fallar o demorar exactamente donde la fuente.
+    /// `reads` registra lo que el lector anticipado leyó de verdad.
+    struct CloneShape {
+        sectors: u64,
+        broken: HashSet<u64>,
+        degraded: HashSet<u64>,
+        slow: HashSet<u64>,
+        slow_ms: std::collections::HashMap<u64, u64>,
+        reads: std::sync::Mutex<Vec<(u64, usize)>>,
+    }
+
+    struct MockReader {
+        shape: std::sync::Arc<CloneShape>,
+    }
+
+    impl ChunkReader for MockReader {
+        fn read_at(&mut self, lba: u64, buf: &mut [u8]) -> io::Result<()> {
+            let count = buf.len() / SECTOR_SIZE;
+            self.shape.reads.lock().unwrap().push((lba, count));
+            if lba >= self.shape.sectors || lba + count as u64 > self.shape.sectors {
+                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "fuera de rango"));
+            }
+            for i in 0..count {
+                let s = lba + i as u64;
+                if self.shape.slow_ms.contains_key(&s) || self.shape.slow.contains(&s) {
+                    // El lector anticipado también demora en la zona lenta: así
+                    // el veredicto de latencia sale del dispositivo real.
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+                if self.shape.broken.contains(&s) || self.shape.degraded.contains(&s) {
+                    return Err(io::Error::other("sector roto (simulación)"));
+                }
+            }
+            Ok(())
+        }
     }
 
     impl MockSource {
@@ -1574,7 +1750,29 @@ mod tests {
                 phys: SECTOR_SIZE,
                 dead_blocks: HashSet::new(),
                 dead_blk_reads: std::collections::HashMap::new(),
+                clone_shape: None,
             }
+        }
+
+        /// Habilita el lector clonado (camino del prefetch) replicando la
+        /// configuración de fallos y demoras de la fuente.
+        fn enable_clone(&mut self) {
+            self.clone_shape = Some(std::sync::Arc::new(CloneShape {
+                sectors: self.sectors,
+                broken: self.broken.clone(),
+                degraded: self.degraded.clone(),
+                slow: self.slow.clone(),
+                slow_ms: self.slow_ms.clone(),
+                reads: std::sync::Mutex::new(Vec::new()),
+            }));
+        }
+
+        /// Lo que el lector anticipado leyó de verdad: (lba, sectores).
+        fn clone_reads(&self) -> Vec<(u64, usize)> {
+            self.clone_shape
+                .as_ref()
+                .map(|s| s.reads.lock().unwrap().clone())
+                .unwrap_or_default()
         }
     }
 
@@ -1585,6 +1783,13 @@ mod tests {
 
         fn phys_block(&self) -> usize {
             self.phys
+        }
+
+        /// Solo los mocks con `enable_clone()` exponen lector anticipado: los
+        /// demás prescanian por el bucle secuencial (tests deterministas).
+        fn reader_clone(&self) -> Option<Box<dyn ChunkReader>> {
+            let sh = self.clone_shape.as_ref()?;
+            Some(Box::new(MockReader { shape: sh.clone() }))
         }
 
         fn read_sector(&mut self, lba: u64, buf: &mut [u8; SECTOR_SIZE]) -> io::Result<()> {
@@ -1947,6 +2152,87 @@ mod tests {
             "relecturas del bloque muerto: {:?}",
             src.dead_blk_reads
         );
+    }
+
+    /// Prescan con hebra anticipada: las mismas lecturas bulk (repartidas entre
+    /// la fuente y su lector clonado) y el mismo report. La hebra además NO
+    /// anticipa dentro del aislamiento: el bloque que sigue a uno aislado lo lee
+    /// la pasada, no la hebra.
+    #[test]
+    fn prescan_con_prefetch_lee_los_mismos_bloques_y_degrada_igual() {
+        let build = || {
+            let mut m = MockSource::new(4096);
+            for s in 300..330 {
+                m.broken.insert(s); // cae dentro del bloque 256..512
+            }
+            m.enable_clone();
+            m
+        };
+        let mut opts = fast_opts(RunMode::Scan, 0, 4096);
+        opts.bulk = Some(256);
+
+        opts.prefetch = false;
+        let mut a = build();
+        let ra = prescan(&mut a, &opts, &mut hooks_empty(), collect());
+
+        opts.prefetch = true;
+        let mut b = build();
+        let rb = prescan(&mut b, &opts, &mut hooks_empty(), collect());
+
+        assert_eq!(rb.problems, ra.problems, "mismos problemas");
+        assert_eq!(rb.bulk_chunks, ra.bulk_chunks);
+        assert_eq!(rb.retried_chunks, ra.retried_chunks);
+        assert_eq!(rb.scanned, ra.scanned);
+
+        let mut seq_seq = a.chunk_calls.clone();
+        let mut seq_pre = b.chunk_calls.clone();
+        seq_pre.extend(b.clone_reads());
+        seq_seq.sort();
+        seq_pre.sort();
+        assert_eq!(seq_pre, seq_seq, "las mismas lecturas bulk, con o sin prefetch");
+
+        // La pasada lee el primer bloque (nada anticipado aún), los sub-bloques
+        // del bloque damnificado y el bloque que lo sigue; el resto lo anticipa
+        // la hebra lectora.
+        assert_eq!(
+            b.chunk_calls,
+            vec![(0, 256), (256, 128), (384, 128), (512, 256)]
+        );
+        let pre = b.clone_reads();
+        assert!(
+            pre.contains(&(256, 256)),
+            "la hebra anticipó el bloque damnificado: {pre:?}"
+        );
+        assert!(!pre.contains(&(512, 256)), "tras un aislamiento no se anticipa");
+        assert!(
+            pre.contains(&(768, 256)),
+            "el prefetch se reanuda al volver al barrido sano"
+        );
+    }
+
+    /// Aborto por monitor con hebra anticipada: el prescan une su hebra antes de
+    /// devolver (cero hilos zombis) y deja de anticipar en el punto de pausa.
+    #[test]
+    fn prescan_con_prefetch_aborta_sin_dejar_hilos_ni_lecturas_de_mas() {
+        let total = (POLL_SECTORS * 2 + 10) as u32;
+        let mut src = MockSource::new(total as u64);
+        src.enable_clone();
+        let mut opts = fast_opts(RunMode::Scan, 0, total);
+        opts.bulk = Some(256);
+        let mut monitor = AbortAfter { polls_left: 1 };
+        let mut hooks = RunHooks {
+            backup: None,
+            monitor: Some(&mut monitor as &mut dyn HealthMonitor),
+            progress: None,
+            ui: None,
+        };
+        let rep = prescan(&mut src, &opts, &mut hooks, collect());
+        assert!(rep.aborted);
+        assert_eq!(rep.last_sector, POLL_SECTORS as u32 - 1);
+        // Nada anticipado más allá del bloque en curso cuando abortó el monitor.
+        let pre = src.clone_reads();
+        let ultimo = pre.iter().map(|&(l, _)| l).max().unwrap_or(0);
+        assert!(ultimo < POLL_SECTORS + 256, "anticipaciones de más: {pre:?}");
     }
 
     #[test]

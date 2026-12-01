@@ -80,6 +80,7 @@ pub struct CommonOpts {
     pub prescan: bool, // usar prescan bulk dentro de scan/repair
     pub no_prescan: bool, // --no-prescan: apaga el barrido default en scan
     pub bulk: Option<usize>, // --bulk N: sectores por bloque de barrido bulk
+    pub no_prefetch: bool, // --no-prefetch: barrido sin hebra anticipada
     pub resume: bool,  // retomar desde DISKn.state
     pub max_temp: Option<u64>, // umbral °C para el monitor SMART
     pub sync: Option<engine::SyncLevel>, // --sync; None = default del modo
@@ -189,6 +190,10 @@ fn usage() -> ! {
          \x20                    aislados sector a sector\n\
          \x20 --no-prescan       desactiva en scan el barrido bulk previo (por\n\
          \x20                    defecto viene activado)\n\
+         \x20 --no-prefetch      barrido bulk sin hebra lectora anticipada. La hebra\n\
+         \x20                    lee el bloque siguiente por su cuenta y cronometra\n\
+         \x20                    cada lectura en el medio; con --verify queda\n\
+         \x20                    desactivada siempre\n\
          \x20 --verify           (prescan/speedtest) comprobar sectores sin transferir\n\
          \x20                    su contenido (lectura de verificación del firmware).\n\
          \x20                    Requiere nodo de disco ENTERO y soporte de la punta;\n\
@@ -479,6 +484,7 @@ pub(crate) fn parse_common(args: &[String]) -> CommonOpts {
         backup_dir: None,
         prescan: false,
         no_prescan: false,
+        no_prefetch: false,
         bulk: None,
         resume: false,
         max_temp: None,
@@ -554,6 +560,7 @@ pub(crate) fn parse_common(args: &[String]) -> CommonOpts {
                     }
                 }
             }
+            "--no-prefetch" => o.no_prefetch = true,
             "--resume" => o.resume = true,
             "--ssd-wear-ok" => o.ssd_wear_ok = true,
             "--sync" => o.sync = Some(take_sync(args, &mut i)),
@@ -2001,6 +2008,7 @@ fn cli_prescan(o: &CommonOpts) -> ExitCode {
     eo.set_bands(o.bands);
     eo.verify = o.verify;
     eo.bulk = o.bulk;
+    eo.prefetch = !o.no_prefetch;
     eo.op_timeout = Duration::from_secs(o.timeout_secs);
     eo.delay = Duration::from_millis(o.delay_ms);
     let pre = prescan(
@@ -2725,6 +2733,7 @@ pub(crate) fn build_opts(
     opts.prescan = engine::resolve_prescan(mode, o.prescan, o.no_prescan, surgical);
     opts.verify = o.verify;
     opts.bulk = o.bulk;
+    opts.prefetch = !o.no_prefetch; // el motor además lo apaga con --verify
     opts.op_timeout = Duration::from_secs(o.timeout_secs);
     // el default lo fija el modo; `--sync` explícito manda.
     opts.sync = resolve_sync(mode, o.sync);
@@ -3353,6 +3362,7 @@ mod tests {
             backup_dir: None,
             prescan: false,
             no_prescan: false,
+            no_prefetch: false,
             bulk: None,
             resume: false,
             max_temp: None,
@@ -4169,6 +4179,23 @@ mod tests {
         assert_eq!(
             build_opts(&o, RunMode::Scan, 0, 100, MediaKind::Unknown, false).bulk,
             Some(256)
+        );
+    }
+
+    /// El barrido anticipado viene activado por defecto; `--no-prefetch` lo
+    /// apaga (el motor lo apaga además siempre que hay `--verify`).
+    #[test]
+    fn prefetch_anticipado_por_defecto_y_no_prefetch_lo_apaga() {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<String>>();
+        let o = parse_common(&s(&["x.raw"]));
+        assert!(
+            build_opts(&o, RunMode::Scan, 0, 100, MediaKind::Unknown, false).prefetch,
+            "el barrido bulk anticipa por defecto"
+        );
+        let o = parse_common(&s(&["x.raw", "--no-prefetch"]));
+        assert!(
+            !build_opts(&o, RunMode::Scan, 0, 100, MediaKind::Unknown, false).prefetch,
+            "--no-prefetch lee en seco"
         );
     }
 }

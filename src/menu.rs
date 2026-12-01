@@ -769,6 +769,7 @@ mod tests {
             backup_dir: None,
             prescan: false,
             no_prescan: false,
+            no_prefetch: false,
             bulk: None,
             resume: false,
             max_temp: None,
