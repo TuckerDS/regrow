@@ -25,6 +25,13 @@ pub fn cli_recover(args: &[String]) -> ExitCode {
     if let Err(e) = guard_out(&a.out, &a.image, &a.map) {
         return rec_err(e);
     }
+    let man_path = a.manifest.clone().unwrap_or_else(|| a.out.join("MANIFIESTO.jsonl"));
+    let dfx_path = a.dfxml.clone().unwrap_or_else(|| a.out.join("MANIFIESTO.xml"));
+    for p in [&man_path, &dfx_path] {
+        if let Err(e) = deny_source(p, &a.image, &a.map) {
+            return rec_err(e);
+        }
+    }
     let map = match MapFile::load(&a.map) {
         Ok(m) => m,
         Err(e) => return rec_err(e),
@@ -53,9 +60,16 @@ pub fn cli_recover(args: &[String]) -> ExitCode {
     if let Err(e) = fs::create_dir_all(&a.out) {
         return rec_err(format!("no se puede crear --out {}: {e}", a.out.display()));
     }
-    match extract_guided(&mut view, &map, &w, &ovs, &a.out) {
-        Ok(()) => {}
-        Err(e) => return rec_err(e),
+    let mut objs: Vec<ObjRecord> = Vec::new();
+    if let Err(e) = extract_guided(&mut view, &map, &w, &ovs, &a.out, &mut objs) {
+        return rec_err(e);
+    }
+    // checkpoint: manifiesto y DFXML se comitan al cerrar (tmp+fsync+rename).
+    let jsonl = objs.iter().map(manifest_line).collect::<Vec<_>>().join("\n");
+    if let Err(e) = write_atomic(&man_path, jsonl.as_bytes())
+        .and_then(|()| write_atomic(&dfx_path, dfxml_recover(&a.image.to_string_lossy(), &objs).as_bytes()))
+    {
+        return rec_err(e);
     }
     // checkpoint: la estructura de --out queda duradera al cerrar.
     if let Ok(d) = fs::File::open(&a.out) {
@@ -75,6 +89,7 @@ fn extract_guided(
     w: &crate::fsops::MftWalk,
     ovs: &[crate::fsops::EntryOverlap],
     out: &Path,
+    objs: &mut Vec<ObjRecord>,
 ) -> Result<(), String> {
     let mut usados: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut dirs = 0usize;
@@ -82,7 +97,6 @@ fn extract_guided(
     let mut completos = 0usize;
     let mut pospuestos = 0usize;
     let mut huecos = 0usize;
-    let mut manifest = Vec::new();
     let mapa = SortedMap::new(map);
     for (ov, e) in ovs.iter().zip(w.entries.iter()) {
         let mut rel = path_of(w, ov.idx).trim_start_matches('/').to_string();
@@ -111,57 +125,55 @@ fn extract_guided(
         if ov.state == "sin runs" || ov.state == "sin datos" {
             pospuestos += 1;
             if ov.state == "sin runs" {
-                let runs = vec![(0u64, e.real_size, "pending")];
-                manifest.push(manifest_line(&ObjRecord {
-                    id: &id,
-                    rel: &rel,
+                objs.push(ObjRecord {
+                    id,
+                    rel,
                     estado: "sin runs",
                     origen: e.source,
                     regla,
                     confianza,
                     tamano: e.real_size,
                     huecos: 1,
-                    runs: &runs,
-                    razon: &format!("la metadata promete {} B sin runlist $DATA localizable", e.real_size),
-                }));
+                    runs: vec![(0, e.real_size, "pending", None)],
+                    razon: format!("la metadata promete {} B sin runlist $DATA localizable", e.real_size),
+                });
             }
             continue;
         }
         if ov.resident {
-            if extract_resident(src, e, ov, &cand, &rel, &mut manifest) {
+            if extract_resident(src, e, ov, &cand, &rel, objs) {
                 extraidos += 1;
                 completos += 1;
             } else {
                 pospuestos += 1;
                 if e.real_size > 0 {
-                    let runs = vec![(0u64, e.real_size, "pending")];
-                    manifest.push(manifest_line(&ObjRecord {
-                        id: &id,
-                        rel: &rel,
+                    objs.push(ObjRecord {
+                        id,
+                        rel,
                         estado: "parcial",
                         origen: e.source,
                         regla,
                         confianza,
                         tamano: e.real_size,
                         huecos: 1,
-                        runs: &runs,
-                        razon: "registro residente con sectores pendientes: el valor $DATA no es recuperable todavía",
-                    }));
+                        runs: vec![(0, e.real_size, "pending", None)],
+                        razon: "registro residente con sectores pendientes: el valor $DATA no es recuperable todavía".into(),
+                    });
                 }
             }
             continue;
         }
         let tamano = if e.real_size > 0 { e.real_size } else { ov.total.saturating_mul(512) };
         let mut bytes = vec![0u8; tamano as usize];
-        let mut runs: Vec<(u64, u64, &'static str)> = Vec::new();
+        let mut runs: Vec<(u64, u64, &'static str, Option<u64>)> = Vec::new();
         let mut off = 0u64;
         for r in &ov.runs {
             if r.sparse {
                 // hueco sparse del propio runlist: ceros conocidos, verdad
-                // de contenido; no hay nada que rescatar.
+                // de contenido; no hay nada que rescatar ni posición real.
                 let blen = r.len.saturating_mul(512);
                 if off < tamano {
-                    push_run(&mut runs, off, blen.min(tamano - off), "good");
+                    push_run(&mut runs, off, blen.min(tamano - off), "good", None);
                 }
                 off += blen;
                 continue;
@@ -169,7 +181,7 @@ fn extract_guided(
             for (cstart, clen, kind) in mapa.classify(r.start, r.len) {
                 let blen = clen.saturating_mul(512);
                 if off < tamano {
-                    push_run(&mut runs, off, blen.min(tamano - off), kind);
+                    push_run(&mut runs, off, blen.min(tamano - off), kind, Some(cstart));
                     if kind == "good" {
                         let need = (tamano - off).min(blen).div_ceil(512);
                         let mut buf = vec![0u8; (need as usize) * 512];
@@ -184,10 +196,10 @@ fn extract_guided(
         }
         if off < tamano {
             // la metadata promete más bytes de los que el runlist cubre
-            push_run(&mut runs, off, tamano - off, "pending");
+            push_run(&mut runs, off, tamano - off, "pending", None);
         }
         write_atomic(&cand, &bytes)?;
-        let nh = runs.iter().filter(|(_, _, k)| *k != "good").count();
+        let nh = runs.iter().filter(|(_, _, k, _)| *k != "good").count();
         huecos += nh;
         extraidos += 1;
         if ov.state == "completo" {
@@ -198,18 +210,18 @@ fn extract_guided(
         } else {
             String::new()
         };
-        manifest.push(manifest_line(&ObjRecord {
-            id: &id,
-            rel: &rel,
+        objs.push(ObjRecord {
+            id,
+            rel,
             estado: ov.state,
             origen: e.source,
             regla,
             confianza,
             tamano,
             huecos: nh,
-            runs: &runs,
-            razon: &razon,
-        }));
+            runs,
+            razon,
+        });
     }
     println!(
         "inventoriado: {} entradas · directorios creados: {} · ficheros extraídos: {} (completos: {}) · huecos declarados: {} · pospuestos: {}",
@@ -223,8 +235,6 @@ fn extract_guided(
     if w.truncated {
         eprintln!("aviso: recorrido truncado en {} entradas (--max-entries)", w.entries.len());
     }
-    // checkpoint: el manifiesto se comita al cerrar (tmp+fsync+rename).
-    write_atomic(&out.join("MANIFIESTO.jsonl"), manifest.join("\n").as_bytes())?;
     Ok(())
 }
 
@@ -237,7 +247,7 @@ fn extract_resident(
     ov: &crate::fsops::EntryOverlap,
     cand: &Path,
     rel: &str,
-    manifest: &mut Vec<String>,
+    objs: &mut Vec<ObjRecord>,
 ) -> bool {
     let tamano = if e.real_size > 0 { e.real_size } else { 0 };
     if tamano == 0 || ov.state != "completo" {
@@ -259,21 +269,21 @@ fn extract_resident(
     if write_atomic(cand, &valor).is_err() {
         return false;
     }
-    let runs = vec![(0u64, tamano, "good")];
+    let runs = vec![(0u64, tamano, "good", Some(e.sector_start))];
     let id = stable_id("residente", &rel.to_lowercase(), e.sector_start);
     let confianza = if e.source == "primario" { "alta" } else { "media" };
-    manifest.push(manifest_line(&ObjRecord {
-        id: &id,
-        rel,
+    objs.push(ObjRecord {
+        id,
+        rel: rel.to_string(),
         estado: "completo",
         origen: e.source,
         regla: "residente",
         confianza,
         tamano,
         huecos: 0,
-        runs: &runs,
-        razon: "",
-    }));
+        runs,
+        razon: String::new(),
+    });
     true
 }
 
@@ -292,9 +302,22 @@ impl SortedMap {
 
     /// [start, start+len) clasificado en good / pending / hole. Un hueco sin
     /// mapear es pendiente (misma semántica que `range_status`); agotado
-    /// (`Scraped`) es hueco sin esperanza de rescate.
+    /// (`Scraped`) es hueco sin esperanza de rescate. Devuelve tramos
+    /// físicos ordenados (sectores), fusionando vecinos del mismo estado.
     fn classify(&self, start: u64, len: u64) -> Vec<(u64, u64, &'static str)> {
-        let mut out = Vec::new();
+        fn push_tramo(v: &mut Vec<(u64, u64, &'static str)>, s: u64, l: u64, k: &'static str) {
+            if l == 0 {
+                return;
+            }
+            if let Some(last) = v.last_mut() {
+                if last.2 == k && last.0.saturating_add(last.1) == s {
+                    last.1 += l;
+                    return;
+                }
+            }
+            v.push((s, l, k));
+        }
+        let mut out: Vec<(u64, u64, &'static str)> = Vec::new();
         if len == 0 {
             return out;
         }
@@ -304,7 +327,7 @@ impl SortedMap {
         while i < self.ents.len() && self.ents[i].start < end {
             let en = self.ents[i];
             if en.start > cur {
-                push_run(&mut out, cur, en.start - cur, "pending");
+                push_tramo(&mut out, cur, en.start - cur, "pending");
                 cur = en.start;
             }
             let s = cur.max(en.start);
@@ -315,30 +338,37 @@ impl SortedMap {
                     MapStatus::Scraped => "hole",
                     MapStatus::Failed => "pending",
                 };
-                push_run(&mut out, s, e2 - s, kind);
+                push_tramo(&mut out, s, e2 - s, kind);
                 cur = e2;
             }
             i += 1;
         }
         if cur < end {
-            push_run(&mut out, cur, end - cur, "pending");
+            push_tramo(&mut out, cur, end - cur, "pending");
         }
         out
     }
 }
 
-/// Acumula un tramo fusionando vecinos del mismo kind (manifiesto compacto).
-fn push_run(runs: &mut Vec<(u64, u64, &'static str)>, off: u64, len: u64, kind: &'static str) {
+/// Acumula un tramo fusionando vecinos del mismo kind SOLO si también son
+/// contiguos en la imagen (dos runs físicos separados nunca se funden en un
+/// byte_run con una sola imageoffset).
+fn push_run(runs: &mut Vec<(u64, u64, &'static str, Option<u64>)>, off: u64, len: u64, kind: &'static str, phys: Option<u64>) {
     if len == 0 {
         return;
     }
     if let Some(last) = runs.last_mut() {
-        if last.2 == kind && last.0.saturating_add(last.1) == off {
+        let phys_contigua = match (last.3, phys) {
+            (Some(a), Some(b)) => a.saturating_add(last.1 / 512) == b,
+            (None, None) => true,
+            _ => false,
+        };
+        if last.2 == kind && last.0.saturating_add(last.1) == off && phys_contigua {
             last.1 += len;
             return;
         }
     }
-    runs.push((off, len, kind));
+    runs.push((off, len, kind, phys));
 }
 
 /// CRC32 (IEEE reflejado) puro y determinista, sin dependencias.
@@ -362,43 +392,83 @@ fn stable_id(rule: &str, owner: &str, anchor: u64) -> String {
 }
 
 /// Registro del manifiesto para un objeto (campos RF-10 del tramo guiado;
-/// firma/también_toca los añade el tallado).
-struct ObjRecord<'a> {
-    id: &'a str,
-    rel: &'a str,
-    estado: &'a str,
-    origen: &'a str,
-    regla: &'a str,
-    confianza: &'a str,
+/// firma/también_toca los añade el tallado). Cada byte_run lleva además el
+/// sector físico de origen (None si el tramo no tiene posición real: hueco
+/// sparse o promesa de metadata sin runlist).
+#[derive(Debug)]
+struct ObjRecord {
+    id: String,
+    rel: String,
+    estado: &'static str,
+    origen: &'static str,
+    regla: &'static str,
+    confianza: &'static str,
     tamano: u64,
     huecos: usize,
-    runs: &'a [(u64, u64, &'static str)],
-    razon: &'a str,
+    runs: Vec<(u64, u64, &'static str, Option<u64>)>,
+    razon: String,
 }
 
-/// Una línea del manifiesto JSONL (RF-10): id estable, ruta, estado, origen
-/// de la metadata, regla de obtención, confianza, dueño, tamaño, huecos y
-/// byte_runs; la razón textual cuando el estado merece explicación. El
-/// estado HUERFANO queda reservado para los tallados sin dueño (M-B).
+/// Una línea del manifiesto JSONL (RF-10). El estado HUERFANO queda
+/// reservado para los tallados sin dueño (M-B).
 fn manifest_line(o: &ObjRecord) -> String {
     let br = o
         .runs
         .iter()
-        .map(|(off, len, k)| format!("{{\"off\":{off},\"len\":{len},\"kind\":\"{k}\"}}"))
+        .map(|(off, len, k, _)| format!("{{\"off\":{off},\"len\":{len},\"kind\":\"{k}\"}}"))
         .collect::<Vec<_>>()
         .join(",");
     let rz = if o.razon.is_empty() {
         String::new()
     } else {
-        format!(",\"razon\":\"{}\"", crate::fsops::json_escape(o.razon))
+        format!(",\"razon\":\"{}\"", crate::fsops::json_escape(&o.razon))
     };
-    let esc = crate::fsops::json_escape(o.rel);
+    let esc = crate::fsops::json_escape(&o.rel);
     format!(
         "{{\"id\":\"{}\",\"ruta\":\"{esc}\",\"estado\":\"{}\",\"origen\":\"{}\",\
          \"regla\":\"{}\",\"confianza\":\"{}\",\"dono\":\"{esc}\",\"tamano\":{},\
          \"huecos\":{},\"byte_runs\":[{br}]{rz}}}",
         o.id, o.estado, o.origen, o.regla, o.confianza, o.tamano, o.huecos
     )
+}
+
+/// DFXML de recuperación (RF-10): un fileobject por objeto con su id,
+/// estado, regla y origen; byte_run en offsets del fichero recuperado con
+/// `imageoffset` cuando el tramo tiene posición real en la imagen. La
+/// gramática (finished/pending/exhausted) es la misma que `maps dfxml`.
+fn dfxml_recover(img_label: &str, objs: &[ObjRecord]) -> String {
+    fn esc(s: &str) -> String {
+        s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+    }
+    let mut out = String::new();
+    out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
+    out.push_str("<dfxml xmlns=\"https://www.dcilab.org/xmlns/dfxml\">\n");
+    for o in objs {
+        out.push_str("  <fileobject>\n");
+        out.push_str(&format!("    <filename>{}</filename>\n", esc(&o.rel)));
+        out.push_str(&format!("    <filesize>{}</filesize>\n", o.tamano));
+        out.push_str(&format!("    <id>{}</id>\n", o.id));
+        out.push_str(&format!("    <estado>{}</estado>\n", o.estado));
+        out.push_str(&format!("    <regla>{}</regla>\n", o.regla));
+        out.push_str(&format!("    <origen>{}</origen>\n", o.origen));
+        out.push_str("    <byte_runs>\n");
+        for (off, len, kind, phys) in &o.runs {
+            let status = match *kind {
+                "good" => "finished",
+                "hole" => "exhausted",
+                _ => "pending",
+            };
+            let img = phys.map(|s| format!(" imageoffset=\"{}\"", s.saturating_mul(512))).unwrap_or_default();
+            out.push_str(&format!("      <byte_run offset=\"{off}\" length=\"{len}\" status=\"{status}\"{img}/>\n"));
+        }
+        out.push_str("    </byte_runs>\n  </fileobject>\n");
+    }
+    out.push_str("  <processing>\n");
+    out.push_str(&format!("    <machine>regrow {}</machine>\n", env!("CARGO_PKG_VERSION")));
+    out.push_str(&format!("    <image>{}</image>\n", esc(img_label)));
+    out.push_str("    <sector_size>512</sector_size>\n");
+    out.push_str("  </processing>\n</dfxml>\n");
+    out
 }
 
 /// Escritura atómica: tmp en el mismo directorio + fsync + rename.
@@ -421,6 +491,22 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
         let _ = fs::remove_file(&tmp);
         format!("no se pudo publicar {}: {e}", path.display())
     })
+}
+
+/// Los informes jamás pueden caer encima de la imagen o del mapfile.
+fn deny_source(p: &Path, img: &Path, mp: &Path) -> Result<(), String> {
+    let canon = |x: &Path| x.canonicalize().unwrap_or_else(|_| x.to_path_buf());
+    let (pc, i, m) = (canon(p), canon(img), canon(mp));
+    if pc == i {
+        return Err(format!("no se puede escribir el informe sobre la imagen: {}", p.display()));
+    }
+    if pc == m {
+        return Err(format!("no se puede escribir el informe sobre el mapfile: {}", p.display()));
+    }
+    if p.is_dir() {
+        return Err(format!("la ruta de informe debe ser un fichero, no un directorio: {}", p.display()));
+    }
+    Ok(())
 }
 
 /// --out jamás puede ser la imagen, el mapfile, un fichero/dispositivo
@@ -447,6 +533,8 @@ struct RecoverArgs {
     image: PathBuf,
     map: PathBuf,
     out: PathBuf,
+    manifest: Option<PathBuf>,
+    dfxml: Option<PathBuf>,
     partition: Option<usize>,
     max_entries: usize,
 }
@@ -455,6 +543,8 @@ fn parse_recover_args(rest: &[String]) -> Result<RecoverArgs, String> {
     let mut image: Option<PathBuf> = None;
     let mut map: Option<PathBuf> = None;
     let mut out: Option<PathBuf> = None;
+    let mut manifest: Option<PathBuf> = None;
+    let mut dfxml: Option<PathBuf> = None;
     let mut partition: Option<usize> = None;
     let mut max_entries = 1_000_000usize;
     let mut i = 0usize;
@@ -471,6 +561,8 @@ fn parse_recover_args(rest: &[String]) -> Result<RecoverArgs, String> {
         match flag {
             "--map" => map = Some(PathBuf::from(next("--map")?)),
             "--out" => out = Some(PathBuf::from(next("--out")?)),
+            "--manifest" => manifest = Some(PathBuf::from(next("--manifest")?)),
+            "--dfxml" => dfxml = Some(PathBuf::from(next("--dfxml")?)),
             "--partition" => partition = Some(next("--partition")?.parse().map_err(|_| "--partition necesita un número".to_string())?),
             "--max-entries" => max_entries = next("--max-entries")?.parse().map_err(|_| "--max-entries necesita un número".to_string())?,
             _ if flag.starts_with('-') => return Err(format!("flag desconocido: {flag}")),
@@ -487,6 +579,8 @@ fn parse_recover_args(rest: &[String]) -> Result<RecoverArgs, String> {
         image: image.ok_or("falta la imagen")?,
         map: map.ok_or("recover necesita --map (la fuente de verdad del daño es el mapa)")?,
         out: out.ok_or("recover necesita --out DIR (donde escribir lo reconstruido)")?,
+        manifest,
+        dfxml,
         partition,
         max_entries,
     })
@@ -500,7 +594,9 @@ fn usage_recover() -> ExitCode {
          \n\
          opciones:\n\
          \x20 --partition N    trabajar sobre la partición N (1.ª, 2.ª…)\n\
-         \x20 --max-entries N  tope de entradas del recorrido (defecto 1.000.000)\n"
+         \x20 --max-entries N  tope de entradas del recorrido (defecto 1.000.000)\n\
+         \x20 --manifest F     manifiesto JSONL (defecto: <out>/MANIFIESTO.jsonl)\n\
+         \x20 --dfxml F        DFXML de recuperación (defecto: <out>/MANIFIESTO.xml)\n"
     );
     ExitCode::from(2)
 }
@@ -829,5 +925,56 @@ mod tests {
             assert!(l1.contains(campo), "faltaba {campo}");
             assert!(l2.contains(campo), "faltaba {campo}");
         }
+    }
+
+    // ---- T9: DFXML de recuperación -------------------------------------------
+
+    #[test]
+    fn recover_dfxml_round_trip_con_la_gramatica_de_maps() {
+        let dir = dir_tmp("dfxml");
+        let (mut mem, _) = mini_imagen();
+        for s in 80..112 {
+            mem.data[s * 512..s * 512 + 512].fill(0xA5);
+        }
+        let img = dir.join("img.raw");
+        std::fs::write(&img, &mem.data).unwrap();
+        let mut map = mini_mapa();
+        map.set(80, 3, MapStatus::Good, 0);
+        let mp = dir.join("m.map");
+        map.save(&mp).unwrap();
+        let out = dir.join("out");
+        let code = cli_recover(&[
+            img.to_string_lossy().into_owned(),
+            "--map".into(),
+            mp.to_string_lossy().into_owned(),
+            "--out".into(),
+            out.to_string_lossy().into_owned(),
+        ]);
+        assert_eq!(code, ExitCode::SUCCESS);
+        let xml = std::fs::read_to_string(out.join("MANIFIESTO.xml")).expect("DFXML por defecto");
+        assert!(xml.starts_with("<?xml"));
+        assert!(xml.contains("<dfxml xmlns=\"https://www.dcilab.org/xmlns/dfxml\">"));
+        assert!(xml.contains("<machine>regrow"));
+        // Round-trip con el parser de la gramática de maps: hola.txt.
+        let objs = crate::mapops::dfxml_parse_objects(&xml);
+        let h = objs.iter().find(|(f, _)| f == "hola.txt").expect("hola.txt en el DFXML");
+        assert_eq!(h.1, vec![(0, 1536, "finished"), (1536, 512, "pending")]);
+        // El buen tramo declara además su posición real en la imagen (80*512).
+        assert!(xml.contains("imageoffset=\"40960\""));
+        // --manifest con ruta propia también funciona.
+        let out2 = dir.join("out2");
+        let man2 = dir.join("man.jsonl");
+        let code = cli_recover(&[
+            img.to_string_lossy().into_owned(),
+            "--map".into(),
+            mp.to_string_lossy().into_owned(),
+            "--out".into(),
+            out2.to_string_lossy().into_owned(),
+            "--manifest".into(),
+            man2.to_string_lossy().into_owned(),
+        ]);
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(man2.is_file());
+        assert!(!out2.join("MANIFIESTO.jsonl").exists());
     }
 }

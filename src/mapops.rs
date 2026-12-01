@@ -745,6 +745,61 @@ fn dfxml_run(start: u64, len: u64, status: &str) -> String {
     )
 }
 
+/// Lector mínimo de la gramática DFXML que emite regrow: por cada
+/// fileobject devuelve su filename y sus triples (offset, length, status)
+/// en bytes. Suficiente para la auto-verificación round-trip de los
+/// documentos de recuperación; no es un XML genérico.
+#[cfg(test)]
+pub(crate) type DfxRun = (u64, u64, &'static str);
+#[cfg(test)]
+pub(crate) type DfxObject = (String, Vec<DfxRun>);
+
+#[cfg(test)]
+pub(crate) fn dfxml_parse_objects(xml: &str) -> Vec<DfxObject> {
+    fn attr(t: &str, name: &str) -> Option<u64> {
+        let pat = format!(" {name}=\"");
+        let i = t.find(&pat)? + pat.len();
+        let v: String = t[i..].chars().take_while(|c| *c != '"').collect();
+        v.parse().ok()
+    }
+    fn text_attr(t: &str, name: &str) -> Option<String> {
+        let pat = format!(" {name}=\"");
+        let i = t.find(&pat)? + pat.len();
+        Some(t[i..].chars().take_while(|c| *c != '"').collect())
+    }
+    fn unescape(s: &str) -> String {
+        s.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&amp;", "&")
+    }
+    let mut out: Vec<DfxObject> = Vec::new();
+    let mut cur: Option<DfxObject> = None;
+    for line in xml.lines() {
+        let t = line.trim();
+        if let Some(f) = t.strip_prefix("<filename>").and_then(|s| s.strip_suffix("</filename>")) {
+            if let Some(c) = cur.take() {
+                out.push(c);
+            }
+            cur = Some((unescape(f), Vec::new()));
+        } else if t.starts_with("<byte_run ") {
+            let status = match text_attr(t, "status").as_deref() {
+                Some("finished") => "finished",
+                Some("exhausted") => "exhausted",
+                _ => "pending",
+            };
+            if let (Some(o), Some(l), Some(c)) = (attr(t, "offset"), attr(t, "length"), &mut cur) {
+                c.1.push((o, l, status));
+            }
+        } else if t == "</fileobject>" {
+            if let Some(c) = cur.take() {
+                out.push(c);
+            }
+        }
+    }
+    if let Some(c) = cur {
+        out.push(c);
+    }
+    out
+}
+
 pub fn cli_maps(args: &[String]) -> ExitCode {
     let Some(op) = args.first() else { return maps_usage() };
     match op.as_str() {
