@@ -125,6 +125,32 @@ pub fn bulk_write_enabled(mode: RunMode, sync: SyncLevel) -> bool {
     mode == RunMode::Regenerate && sync != SyncLevel::Sector
 }
 
+/// Techo de hebras para el escaneo paralelo (decisión D3): por encima la
+/// ganancia colapsa en cualquier sólido rápido y el prefijo común del
+/// checkpoint se congela más a menudo.
+pub const MAX_JOBS: usize = 4;
+
+/// Resuelve las hebras del `scan` según el medio detectado (RF-5; decisión
+/// D3). Pura y testeable; el CLI convierte el `Err` en un rechazo explícito:
+/// - Sólido (SSD/NVMe): sin flag → 2; con flag → `min(flag, MAX_JOBS)`
+///   (el aviso por recorte lo emite el CLI, que ve el pedido original).
+/// - Mecánico o desconocido: mono-hilo SIEMPRE (NF-3: cabezales paralelos
+///   son ruido en un disco rotatorio); pedir más se rechaza con motivo claro.
+pub fn resolve_jobs(media: MediaKind, flag: Option<usize>) -> Result<usize, String> {
+    match flag {
+        None => Ok(if media == MediaKind::Ssd { 2 } else { 1 }),
+        Some(1) => Ok(1),
+        Some(0) => Err("--jobs 0 no tiene sentido (usa 1 para forzar mono-hilo)".into()),
+        Some(n) if media == MediaKind::Hdd => Err(format!(
+            "--jobs {n} no aplica a un disco mecánico: varias hebras solo disputarían el cabezal (usa --jobs 1)"
+        )),
+        Some(n) if media != MediaKind::Ssd => Err(format!(
+            "--jobs {n} exige medio sólido DETECTADO (SSD/NVMe); con el medio sin confirmar regrow no lo asume (usa --jobs 1)"
+        )),
+        Some(n) => Ok(n.min(MAX_JOBS)),
+    }
+}
+
 /// Modo de medio NO rotacional (donde reescribir datos idénticos desgasta sin
 /// beneficio y la comparación previa protege).
 pub fn media_is_solid(media: MediaKind) -> bool {
@@ -242,6 +268,15 @@ pub struct EngineOptions {
     /// escritura física y la unidad queda contabilizada como ya-buena.
     /// Default false; `main` lo enciende con `resolve_compare`.
     pub compare: bool,
+    /// Hebras del escaneo (RF-5; decisión D3). `run` trabaja siempre con 1; el
+    /// CLI decide con `resolve_jobs` y llama a `scan_parallel`. El motor es la
+    /// única autoridad sobre el techo (`MAX_JOBS`).
+    pub jobs: usize,
+    /// Geometría de celdas para una hebra que barre un sub-rango: `(start,
+    /// span de celda)` de la barra GLOBAL — la hebra pinta en la cuadrícula
+    /// del escaneo y el panel fusiona por severidad. `None` = la cuadrícula es
+    /// el propio rango de la pasada (comportamiento habitual de `run`).
+    pub grid_anchor: Option<(u32, u64)>,
 }
 
 impl EngineOptions {
@@ -261,6 +296,8 @@ impl EngineOptions {
             ranges: None,
             sync: resolve_sync(mode, None),
             compare: false,
+            jobs: 1,
+            grid_anchor: None,
         }
     }
 
@@ -360,6 +397,33 @@ pub struct EngineStats {
     pub already_good: u64, // unidades omitidas por comparar-antes-de-escribir (RF-4)
     pub sync_writes: u64,  // descargas forzosas realizadas (RF-2/RF-3)
     pub sync_ms: u64,      // ms acumulados en descargas: coste medido, no prometido (RF-6)
+}
+
+impl EngineStats {
+    /// Suma contador a contador: el reporte de un escaneo paralelo es la unión
+    /// de los reportes de sus hebras (todos los contadores cuentan sectores
+    /// disjuntos o intentos independientes).
+    pub fn merge(&self, other: &EngineStats) -> EngineStats {
+        EngineStats {
+            scanned: self.scanned + other.scanned,
+            bad: self.bad + other.bad,
+            recovered: self.recovered + other.recovered,
+            delays: self.delays + other.delays,
+            slow1: self.slow1 + other.slow1,
+            slow2: self.slow2 + other.slow2,
+            slow3: self.slow3 + other.slow3,
+            regenerated_ok: self.regenerated_ok + other.regenerated_ok,
+            data_lost: self.data_lost + other.data_lost,
+            backed_up: self.backed_up + other.backed_up,
+            healthy_skipped: self.healthy_skipped + other.healthy_skipped,
+            tested_ok: self.tested_ok + other.tested_ok,
+            marginal: self.marginal + other.marginal,
+            write_fail: self.write_fail + other.write_fail,
+            already_good: self.already_good + other.already_good,
+            sync_writes: self.sync_writes + other.sync_writes,
+            sync_ms: self.sync_ms + other.sync_ms,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -697,7 +761,12 @@ pub fn prescan<S: SectorSource + ?Sized>(
         }
     };
     let span = (end - start) as u64;
-    let cell_span = (span + GRID_CELLS as u64 - 1) / GRID_CELLS as u64;
+    // Geometría de celdas: con `grid_anchor` (hebra de un escaneo paralelo)
+    // se pinta en la cuadrícula GLOBAL; si no, la del propio barrido.
+    let (paint_start, cell_span) = match opts.grid_anchor {
+        Some((g, c)) => (g, c),
+        None => (start, (span + GRID_CELLS as u64 - 1) / GRID_CELLS as u64),
+    };
 
     let mut rep = PrescanReport {
         problems: Vec::new(),
@@ -751,7 +820,7 @@ pub fn prescan<S: SectorSource + ?Sized>(
                 }
             }
             for c in cur..cur + n as u32 {
-                paint_scan(&mut cells, cell_idx_for(c, start, cell_span), &mut on_cell);
+                paint_scan(&mut cells, cell_idx_for(c, paint_start, cell_span), &mut on_cell);
             }
         } else {
             // Degradación en dos niveles (D-b): el bloque grande se corta en
@@ -765,7 +834,7 @@ pub fn prescan<S: SectorSource + ?Sized>(
             let block_end = cur + n as u32;
             if n <= PRESCAN_CHUNK {
                 isolate_chunk(
-                    src, opts, &mut rep, &mut cells, &mut on_cell, cell_span, start, cur, block_end,
+                    src, opts, &mut rep, &mut cells, &mut on_cell, cell_span, paint_start, cur, block_end,
                 );
             } else {
                 let mut sub = cur;
@@ -780,7 +849,7 @@ pub fn prescan<S: SectorSource + ?Sized>(
                     if sres.is_ok() && !chunk_is_slow(sel, m) {
                         rep.bulk_chunks += 1;
                         for c in sub..sub + m as u32 {
-                            paint_scan(&mut cells, cell_idx_for(c, start, cell_span), &mut on_cell);
+                            paint_scan(&mut cells, cell_idx_for(c, paint_start, cell_span), &mut on_cell);
                         }
                     } else {
                         isolate_chunk(
@@ -790,7 +859,7 @@ pub fn prescan<S: SectorSource + ?Sized>(
                             &mut cells,
                             &mut on_cell,
                             cell_span,
-                            start,
+                            paint_start,
                             sub,
                             sub + m as u32,
                         );
@@ -889,7 +958,12 @@ pub fn run<S: SectorSource + ?Sized>(
         }
     }
     let span = (opts.end - opts.start) as u64;
-    let cell_span = (span + GRID_CELLS as u64 - 1) / GRID_CELLS as u64;
+    // Cuadrícula de celdas: por defecto el rango de la pasada; con
+    // `grid_anchor` (hebra de escaneo paralelo) se pinta en la barra GLOBAL.
+    let (grid_start, cell_span) = match opts.grid_anchor {
+        Some((g, c)) => (g, c),
+        None => (opts.start, (span + GRID_CELLS as u64 - 1) / GRID_CELLS as u64),
+    };
 
     let mut cells = [Cell::Empty; GRID_CELLS];
     let mut stats = EngineStats::default();
@@ -950,7 +1024,7 @@ pub fn run<S: SectorSource + ?Sized>(
                 break;
             }
             let cur_u32 = *cur_u32;
-            let cell_idx = cell_idx_for(cur_u32, opts.start, cell_span);
+            let cell_idx = cell_idx_for(cur_u32, grid_start, cell_span);
             match opts.mode {
                 RunMode::Scan => {
                     if matches!(kind, ProblemKind::Unreadable) {
@@ -1056,7 +1130,7 @@ pub fn run<S: SectorSource + ?Sized>(
                 break;
             }
             let cur = cur_u32 as u64;
-            let cell_idx = cell_idx_for(cur_u32, opts.start, cell_span);
+            let cell_idx = cell_idx_for(cur_u32, grid_start, cell_span);
             stats.scanned += 1;
 
             // 1) Lectura tolerante con medida de tiempo (banda incluida).
@@ -1645,11 +1719,12 @@ fn bulk_flush<S: SectorSource + ?Sized>(
         (Some(l0), n) if n > 0 => (l0, n),
         _ => return,
     };
+    let grid_start = opts.grid_anchor.map(|(g, _)| g).unwrap_or(opts.start);
     let data = bulk.bytes();
     if src.write_chunk(l0, n, data).is_ok() {
         for i in 0..n {
             let cur_u32 = (l0 + i as u64) as u32;
-            let cell_idx = cell_idx_for(cur_u32, opts.start, cell_span);
+            let cell_idx = cell_idx_for(cur_u32, grid_start, cell_span);
             let problematic = prob.get(i).copied().unwrap_or(false);
             if !problematic {
                 stats.regenerated_ok += 1;
@@ -1705,7 +1780,7 @@ fn bulk_flush<S: SectorSource + ?Sized>(
                 &dopts,
                 &mut sbuf,
                 cur_u32,
-                cell_idx_for(cur_u32, opts.start, cell_span),
+                cell_idx_for(cur_u32, grid_start, cell_span),
                 cells,
                 runs,
                 last_bad,
@@ -1950,6 +2025,401 @@ fn paint_scan(
         cells[idx] = Cell::Scan; // '█' solo si la celda aún está '░'
         on_cell(cells);
     }
+}
+
+// ------------------------------------------------ scan paralelo (RF-5/D3) ----
+
+/// Severidad de una celda para fusionar los paneles de varias hebras: lo peor
+/// manda. Una celda donde una hebra halló un sector malo no puede quedar
+/// pintada como "escaneada" porque otra pasó antes por ella sin hallar nada.
+fn cell_severity(c: Cell) -> u8 {
+    match c {
+        Cell::Empty => 0,
+        Cell::Scan => 1,
+        Cell::Rec => 2,
+        Cell::Band1 => 3,
+        Cell::Band2 => 4,
+        Cell::Band3 => 5,
+        Cell::Delay => 6,
+        Cell::Marginal => 7,
+        Cell::WriteFail => 8,
+        Cell::Bad => 9,
+    }
+}
+
+fn merge_cells(dst: &mut [Cell; GRID_CELLS], src: &[Cell; GRID_CELLS]) {
+    for k in 0..GRID_CELLS {
+        if cell_severity(src[k]) > cell_severity(dst[k]) {
+            dst[k] = src[k];
+        }
+    }
+}
+
+/// Monitor que solo consulta la bandera compartida de aborto: las hebras no
+/// sondean el monitor de salud real (ese lo gobierna el hilo principal, que
+/// es dueño de su estado); así el ESC y el Ctrl+C del panel siguen cortando
+/// también la fase prescan de cada hebra.
+struct AbortFlagMonitor<'a>(&'a std::sync::atomic::AtomicBool);
+
+impl HealthMonitor for AbortFlagMonitor<'_> {
+    fn poll(&mut self, _info: &PollInfo) -> MonitorAction {
+        if self.0.load(std::sync::atomic::Ordering::Relaxed) {
+            MonitorAction::Abort
+        } else {
+            MonitorAction::Continue
+        }
+    }
+}
+
+/// Mensajes de una hebra al hilo principal (canal std, NF-1: cero crates).
+enum WorkerMsg {
+    /// Refresco de avance desde el hook `progress` de la hebra: progreso
+    /// inclusivo, contadores acumulados y su barra (ya anclada a la
+    /// cuadrícula global).
+    Progress {
+        id: usize,
+        last_done: u32,
+        stats: EngineStats,
+        cells: [Cell; GRID_CELLS],
+    },
+    /// La hebra terminó (completa o abortada): reporte completo y su barra
+    /// final, para que el panel cierre fusionando lo que TODAS vieron.
+    Done {
+        id: usize,
+        rep: EngineReport,
+        cells: [Cell; GRID_CELLS],
+    },
+    /// La hebra no pudo abrir su fuente: su tramo queda sin escanear (el
+    /// reporte final declara el error y el resume rehace desde ahí).
+    OpenErr { id: usize, msg: String },
+    /// La hebra murió sin llegar a reportar (un panic). Su tramo queda sin
+    /// declarar: el prefijo común no lo cruza y el resume lo rehace.
+    Died { id: usize, msg: String },
+}
+
+/// Red de seguridad de cada hebra: si muere por un panic, su aviso llega igual
+/// al hilo principal. Sin esto el principal esperaría un `Done` que nunca
+/// llega y el escaneo se colgaría en vez de caerse con el panic.
+struct ReportGuard {
+    tx: std::sync::mpsc::Sender<WorkerMsg>,
+    id: usize,
+    reported: bool,
+}
+
+impl Drop for ReportGuard {
+    fn drop(&mut self) {
+        if !self.reported {
+            let _ = self.tx.send(WorkerMsg::Died {
+                id: self.id,
+                msg: "la hebra terminó sin reporte (fallo interno)".to_string(),
+            });
+            self.reported = true;
+        }
+    }
+}
+
+/// `scan` en paralelo sobre sólidos (RF-5; decisión D3; NF-3: el CLI solo lo
+/// invoca con medio sólido detectado). Parte `[start, end)` en tramos
+/// contiguos alineados al bloque bulk y cada hebra corre su propio `run` —
+/// el mismo motor secuencial, con su prescan, su prefetch y su aislamiento
+/// sector a sector — sobre una fuente independiente que la fábrica abre.
+/// Lo que cambia es quién manda sobre la consola y el estado, y es SIEMPRE
+/// el hilo principal:
+/// - fusiona la barra celda a celda por severidad máxima;
+/// - sondea `hooks.ui` (ESC/Ctrl+C) cada `UI_TICK` y `hooks.monitor` cada
+///   `POLL_SECTORS` sectores de avance, como la pasada secuencial;
+/// - comita el checkpoint solo en el prefijo común `min(last_done)`: una
+///   hebra veloz jamás declara como escaneado lo que una lenta aún no pasó;
+/// - fusiona los records: las hebras reportan los suyos (se filtran sus S/L
+///   de borde) y el par S/L global lo fija este hilo; `L` solo si TODAS
+///   completaron sin aborto;
+/// - une todas las hebras antes de devolver (cero hilos zombis).
+pub fn scan_parallel(
+    factory: impl Fn() -> std::io::Result<Box<dyn SectorSource>> + Send + Sync + 'static,
+    opts: &EngineOptions,
+    mut hooks: RunHooks<'_>,
+    mut on_cell: impl FnMut(&[Cell; GRID_CELLS]),
+) -> EngineReport {
+    assert_eq!(opts.mode, RunMode::Scan, "scan_parallel solo sirve a scan");
+    assert!(opts.ranges.is_none(), "el escaneo paralelo no usa tramos del mapa (es el bisturí: mono-hilo a propósito)");
+    let span = (opts.end - opts.start) as u64;
+    let chunk_cfg = opts.bulk.unwrap_or(BULK_CHUNK_DEFAULT) as u64;
+    let jobs = opts.jobs.clamp(1, MAX_JOBS);
+    // Tramos contiguos alineados al bloque bulk: cada hebra empieza su barrido
+    // justo donde lo habría empezado una pasada secuencial.
+    let chunk = (span.div_ceil(jobs as u64).div_ceil(chunk_cfg) * chunk_cfg)
+        .max(chunk_cfg)
+        .min(span);
+    let mut ranges: Vec<(u32, u32)> = Vec::new();
+    let mut s = opts.start;
+    while (s as u64) < opts.end as u64 {
+        let e = ((s as u64 + chunk).min(opts.end as u64)) as u32;
+        ranges.push((s, e));
+        s = e;
+    }
+    let n = ranges.len();
+    if n == 1 {
+        let mut src = match factory() {
+            Ok(v) => v,
+            Err(e) => {
+                return EngineReport {
+                    records: vec![Record { sector: opts.start, flag: Flag::S, run: 1 }],
+                    stats: EngineStats::default(),
+                    aborted: true,
+                    last_sector: opts.start,
+                    error: Some(format!("no se pudo abrir la fuente: {e}")),
+                };
+            }
+        };
+        return run(&mut *src, opts, hooks, &mut on_cell);
+    }
+
+    let cell_span = span.div_ceil(GRID_CELLS as u64);
+    let factory = std::sync::Arc::new(factory);
+    let (tx, rx) = std::sync::mpsc::channel::<WorkerMsg>();
+    let abort = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut w_stats = vec![EngineStats::default(); n];
+    let mut w_cells = vec![[Cell::Empty; GRID_CELLS]; n];
+    let mut w_last: Vec<Option<u32>> = vec![None; n];
+    let mut finals: Vec<Option<EngineReport>> = vec![None; n];
+    let mut open_errs: Vec<Option<String>> = vec![None; n];
+    let mut died: Vec<Option<String>> = vec![None; n];
+
+    std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for (id, &(ws, we)) in ranges.iter().enumerate() {
+            let mut sopts = opts.clone();
+            sopts.start = ws;
+            sopts.end = we;
+            sopts.grid_anchor = Some((opts.start, cell_span));
+            sopts.jobs = 1;
+            let tx = tx.clone();
+            let abort = abort.clone();
+            let factory = factory.clone();
+            handles.push(scope.spawn(move || {
+                let mut guard = ReportGuard {
+                    tx: tx.clone(),
+                    id,
+                    reported: false,
+                };
+                let mut src = match factory() {
+                    Ok(v) => v,
+                    Err(e) => {
+                        let _ = tx.send(WorkerMsg::OpenErr { id, msg: format!("{e}") });
+                        guard.reported = true;
+                        return;
+                    }
+                };
+                let live_cells = std::cell::RefCell::new([Cell::Empty; GRID_CELLS]);
+                let mut progress = |last_done: u32, stats: &EngineStats| {
+                    let snap = *live_cells.borrow();
+                    let _ = tx.send(WorkerMsg::Progress { id, last_done, stats: *stats, cells: snap });
+                };
+                let mut flag_monitor = AbortFlagMonitor(&abort);
+                let mut ui = |_cells: &[Cell; GRID_CELLS], _stats: &EngineStats, _sector: u32| -> bool {
+                    !abort.load(std::sync::atomic::Ordering::Relaxed)
+                };
+                let whooks = RunHooks {
+                    backup: None,
+                    monitor: Some(&mut flag_monitor as &mut dyn HealthMonitor),
+                    progress: Some(&mut progress as &mut dyn FnMut(u32, &EngineStats)),
+                    ui: Some(&mut ui as &mut dyn FnMut(&[Cell; GRID_CELLS], &EngineStats, u32) -> bool),
+                };
+                let rep = run(&mut *src, &sopts, whooks, |cells: &[Cell; GRID_CELLS]| {
+                    *live_cells.borrow_mut() = *cells;
+                });
+                let final_cells = *live_cells.borrow();
+                let _ = tx.send(WorkerMsg::Done {
+                    id,
+                    rep,
+                    cells: final_cells,
+                });
+                guard.reported = true;
+            }));
+        }
+        drop(tx);
+
+        let mut done_count = 0usize;
+
+        let t0 = Instant::now();
+        let mut last_ui = t0;
+        let mut last_flush = t0;
+        let mut last_commit: Option<u32> = None;
+        let mut last_monitor_head = opts.start;
+        let mut painted = [Cell::Empty; GRID_CELLS];
+
+        while done_count < n {
+            if let Ok(msg) = rx.try_recv() {
+                match msg {
+                    WorkerMsg::Progress { id, last_done, stats, cells } => {
+                        w_last[id] = Some(last_done.max(w_last[id].unwrap_or(ranges[id].0)));
+                        w_stats[id] = stats;
+                        w_cells[id] = cells;
+                    }
+                    WorkerMsg::Done { id, rep, cells } => {
+                        w_last[id] = Some(rep.last_sector.max(w_last[id].unwrap_or(ranges[id].0)));
+                        w_stats[id] = rep.stats;
+                        w_cells[id] = cells;
+                        finals[id] = Some(rep);
+                        done_count += 1;
+                    }
+                    WorkerMsg::OpenErr { id, msg } => {
+                        open_errs[id] = Some(msg);
+                        done_count += 1;
+                    }
+                    WorkerMsg::Died { id, msg } => {
+                        died[id] = Some(msg);
+                        done_count += 1;
+                    }
+                }
+                continue; // drenar sin dormir: los refrescos llegan en ráfagas
+            }
+
+            // Barra fusionada, contadores fusionados, prefijo comitable y
+            // cabeza de avance.
+            let mut merged_cells = [Cell::Empty; GRID_CELLS];
+            let mut merged = EngineStats::default();
+            let mut prefix: Option<u32> = Some(opts.end - 1);
+            let mut head = opts.start;
+            for i in 0..n {
+                merge_cells(&mut merged_cells, &w_cells[i]);
+                merged = merged.merge(&w_stats[i]);
+                let c = match w_last[i] {
+                    Some(x) => Some(x.min(ranges[i].1 - 1)),
+                    // Sin reporte aún: el prefijo no puede cruzar el inicio del tramo.
+                    None => ranges[i].0.checked_sub(1),
+                };
+                prefix = match (prefix, c) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    _ => None,
+                };
+                head = head.max(w_last[i].unwrap_or(opts.start));
+            }
+
+            let now = Instant::now();
+            // Checkpoint solo en el prefijo común, con la cadencia de la pasada
+            // secuencial (por sectores avanzados o por tiempo, lo que llegue antes).
+            if let Some(p) = prefix {
+                let advanced = match last_commit {
+                    None => true,
+                    Some(c) => (p as u64) >= (c as u64 + POLL_SECTORS),
+                };
+                let timed = now - last_flush >= Duration::from_secs(PROGRESS_FLUSH_SECS);
+                if last_commit != Some(p) && (advanced || timed) {
+                    if let Some(f) = hooks.progress.as_mut() {
+                        f(p, &merged);
+                    }
+                    last_commit = Some(p);
+                    last_flush = now;
+                }
+            }
+            // Panel vivo por tiempo (misma cadencia que `run`); su `false`
+            // (ESC en el panel) o el Ctrl+C global piden el aborto.
+            if now - last_ui >= UI_TICK {
+                last_ui = now;
+                if merged_cells != painted {
+                    on_cell(&merged_cells);
+                    painted = merged_cells;
+                }
+                let cont = match hooks.ui.as_mut() {
+                    Some(f) => f(&merged_cells, &merged, head),
+                    None => !crate::tui::interrupted(),
+                };
+                if !cont || crate::tui::interrupted() {
+                    abort.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+            // Monitor de salud: lo gobierna este hilo, con la cadencia de
+            // sectores de la pasada secuencial (sobre el avance de la cabeza).
+            if (head as u64 - last_monitor_head as u64) >= POLL_SECTORS {
+                last_monitor_head = head;
+                if let Some(m) = hooks.monitor.as_mut() {
+                    if matches!(
+                        m.poll(&PollInfo { sector: head, stats: merged, elapsed_ms: t0.elapsed().as_millis() as u64 }),
+                        MonitorAction::Abort
+                    ) {
+                        abort.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+            }
+            std::thread::sleep(std::cmp::min(UI_TICK, Duration::from_millis(10)));
+        }
+        for h in handles {
+            let _ = h.join();
+        }
+        // Cierre del panel: la barra final es la fusión de las barras finales
+        // de todas las hebras (lo peor manda en cada celda).
+        let mut final_cells = [Cell::Empty; GRID_CELLS];
+        for grid in &w_cells {
+            merge_cells(&mut final_cells, grid);
+        }
+        if final_cells != painted {
+            on_cell(&final_cells);
+        }
+    });
+
+    // Informe global: fusión de reportes. Los S/L de cada hebra se descartan;
+    // el par global lo fija este hilo, y `L` solo si todo completó limpio.
+    let mut stats = EngineStats::default();
+    let mut records: Vec<Record> = Vec::new();
+    let mut error: Option<String> = None;
+    let mut aborted = abort.load(std::sync::atomic::Ordering::Relaxed);
+    for (i, slot) in finals.into_iter().enumerate() {
+        if let Some(rep) = slot {
+            stats = stats.merge(&rep.stats);
+            aborted |= rep.aborted;
+            if error.is_none() {
+                error = rep.error;
+            }
+            records.extend(rep.records.into_iter().filter(|r| r.flag != Flag::S && r.flag != Flag::L));
+        }
+        if let Some(m) = open_errs[i].take() {
+            aborted = true;
+            if error.is_none() {
+                error = Some(format!("la hebra {}/{n} no pudo abrir su fuente: {m}", i + 1));
+            }
+        }
+        if let Some(m) = died[i].take() {
+            aborted = true;
+            if error.is_none() {
+                error = Some(format!("la hebra {}/{n} no terminó: {m}", i + 1));
+            }
+        }
+    }
+    // Prefijo final exacto (con todos los Done, `last_done` es el real).
+    let mut prefix: Option<u32> = Some(opts.end - 1);
+    for i in 0..n {
+        let c = match w_last[i] {
+            Some(x) => Some(x.min(ranges[i].1 - 1)),
+            None => ranges[i].0.checked_sub(1),
+        };
+        prefix = match (prefix, c) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            _ => None,
+        };
+    }
+    let completed = !aborted && error.is_none();
+    let last_sector = if completed { opts.end - 1 } else { prefix.unwrap_or(opts.start) };
+
+    let mut records = crate::log::DiskLog::merge_runs(records);
+    records.insert(0, Record { sector: opts.start, flag: Flag::S, run: 1 });
+    if completed {
+        records.push(Record { sector: opts.end - 1, flag: Flag::L, run: 1 });
+    }
+    // Mismo orden canónico que `run`: por sector y bandera (el log y el panel
+    // ven exactamente la misma secuencia que en la pasada mono-hilo).
+    records.sort_by_key(|r| (r.sector, r.flag.char()));
+
+    // Commit final espejo de `run`: con caída de infraestructura no se comita;
+    // con hebras abortadas solo comita el prefijo volcado.
+    if error.is_none() {
+        let fin = if completed { Some(opts.end - 1) } else { prefix };
+        if let (Some(p), Some(f)) = (fin, hooks.progress.as_mut()) {
+            f(p, &stats);
+        }
+    }
+
+    EngineReport { records, stats, aborted, last_sector, error }
 }
 
 #[cfg(test)]
@@ -3589,5 +4059,250 @@ mod tests {
         let bytes = std::fs::read(&path).unwrap();
         assert!(bytes.iter().all(|&b| b == 0xAB));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ------------------------------------------------- escaneo paralelo (RF-5) --
+
+    /// Forma compartida por las fuentes del escaneo paralelo: `scan` no escribe,
+    /// así que cada hebra abre su propia fuente sobre la misma información
+    /// (cero mutación compartida: `Arc` de datos inmutables).
+    struct Shape {
+        sectors: u64,
+        broken: HashSet<u64>,
+        slow_ms: std::collections::HashMap<u64, u64>,
+    }
+
+    struct SharedMock {
+        shape: std::sync::Arc<Shape>,
+    }
+
+    fn shape(
+        sectors: u64,
+        broken: &[u64],
+        slow: impl IntoIterator<Item = (u64, u64)>,
+    ) -> std::sync::Arc<Shape> {
+        std::sync::Arc::new(Shape {
+            sectors,
+            broken: broken.iter().copied().collect(),
+            slow_ms: slow.into_iter().collect(),
+        })
+    }
+
+    /// Fábrica de fuentes independientes: cada hebra reabre la misma forma.
+    fn shared_factory(
+        sh: std::sync::Arc<Shape>,
+    ) -> impl Fn() -> io::Result<Box<dyn SectorSource>> + Send + Sync + 'static {
+        move || Ok(Box::new(SharedMock { shape: sh.clone() }) as Box<dyn SectorSource>)
+    }
+
+    impl SectorSource for SharedMock {
+        fn sector_count(&self) -> u64 {
+            self.shape.sectors
+        }
+        fn media(&self) -> MediaKind {
+            MediaKind::Ssd
+        }
+        fn read_sector(&mut self, lba: u64, buf: &mut [u8; SECTOR_SIZE]) -> io::Result<()> {
+            if lba >= self.shape.sectors {
+                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "fuera de rango"));
+            }
+            if let Some(ms) = self.shape.slow_ms.get(&lba) {
+                std::thread::sleep(Duration::from_millis(*ms));
+            }
+            if self.shape.broken.contains(&lba) {
+                return Err(io::Error::other("sector roto (simulación)"));
+            }
+            for b in buf.iter_mut() {
+                *b = 0;
+            }
+            Ok(())
+        }
+        fn write_sector(&mut self, _lba: u64, _buf: &[u8; SECTOR_SIZE]) -> io::Result<()> {
+            Err(io::Error::other("fuente de solo lectura: scan no escribe"))
+        }
+    }
+
+    /// Opciones del escaneo continuo real: barrido bulk previo activado + hebras.
+    fn scan_opts(end: u32, jobs: usize) -> EngineOptions {
+        let mut o = fast_opts(RunMode::Scan, 0, end);
+        o.prescan = true;
+        o.jobs = jobs;
+        o
+    }
+
+    fn runs_of(rep: &EngineReport) -> Vec<(u32, char, u32)> {
+        rep.records
+            .iter()
+            .map(|r| (r.sector, r.flag.char(), r.run))
+            .collect()
+    }
+
+    #[test]
+    fn resolve_jobs_elige_por_medio_y_respeta_el_techo() {
+        assert_eq!(MAX_JOBS, 4);
+        // Sólido: 2 hebras por defecto; con flag, lo pedido hasta el techo.
+        assert_eq!(resolve_jobs(MediaKind::Ssd, None).unwrap(), 2);
+        assert_eq!(resolve_jobs(MediaKind::Ssd, Some(3)).unwrap(), 3);
+        assert_eq!(resolve_jobs(MediaKind::Ssd, Some(9)).unwrap(), MAX_JOBS);
+        // Mecánico o sin confirmar: mono-hilo SIEMPRE; pedir más se rechaza.
+        assert_eq!(resolve_jobs(MediaKind::Hdd, None).unwrap(), 1);
+        assert_eq!(resolve_jobs(MediaKind::Unknown, None).unwrap(), 1);
+        assert_eq!(resolve_jobs(MediaKind::Hdd, Some(1)).unwrap(), 1);
+        assert!(resolve_jobs(MediaKind::Hdd, Some(2)).is_err(), "mecánico jamás paralelo");
+        assert!(
+            resolve_jobs(MediaKind::Unknown, Some(4)).is_err(),
+            "medio sin confirmar no se asume sólido"
+        );
+        assert!(resolve_jobs(MediaKind::Ssd, Some(0)).is_err(), "0 hebras no tiene sentido");
+    }
+
+    /// El escaneo paralelo es equivalente al secuencial registro a registro y
+    /// contador a contador: mismos tramos B, mismos contadores, mismo borde L.
+    #[test]
+    fn scan_parallel_equivale_al_secuencial_registro_a_registro() {
+        let sh = shape(3000, &[7, 1500, 2999], []);
+        let opts = scan_opts(3000, 1);
+        let mut solo = SharedMock { shape: sh.clone() };
+        let seq = run(&mut solo, &opts, hooks_empty(), collect());
+        assert!(!seq.aborted);
+
+        for jobs in [1usize, 2, 3] {
+            let o = scan_opts(3000, jobs);
+            let rep = scan_parallel(shared_factory(sh.clone()), &o, hooks_empty(), collect());
+            assert_eq!(runs_of(&rep), runs_of(&seq), "jobs={jobs} cambió los registros");
+            assert_eq!(rep.stats, seq.stats, "jobs={jobs} cambió los contadores");
+            assert!(!rep.aborted, "jobs={jobs} abortó sin motivo");
+            assert_eq!(rep.last_sector, 2999);
+            assert_eq!(rep.error, None);
+        }
+    }
+
+    /// ESC/Ctrl+C a mitad de un escaneo paralelo: aborto limpio, records
+    /// parciales válidos, sin `L`, y checkpoint guardado en el prefijo común.
+    #[test]
+    fn scan_parallel_abortado_deja_checkpoint_parcial_y_sin_l() {
+        let slow: Vec<(u64, u64)> = (0..60_000u64).step_by(50).map(|s| (s, 3)).collect();
+        let sh = shape(60_000, &[], slow);
+        let o = scan_opts(60_000, 2);
+        let mut commits: Vec<u32> = Vec::new();
+        let mut ticks = 0usize;
+        let mut prog = |last: u32, _s: &EngineStats| commits.push(last);
+        let mut ui = |_c: &[Cell; GRID_CELLS], _s: &EngineStats, _sec: u32| -> bool {
+            ticks += 1;
+            ticks < 3 // el panel pide parar a los ~300 ms
+        };
+        let hooks = RunHooks {
+            backup: None,
+            monitor: None,
+            progress: Some(&mut prog as &mut dyn FnMut(u32, &EngineStats)),
+            ui: Some(&mut ui as &mut dyn FnMut(&[Cell; GRID_CELLS], &EngineStats, u32) -> bool),
+        };
+        let rep = scan_parallel(shared_factory(sh.clone()), &o, hooks, collect());
+        assert!(rep.aborted, "el panel pidió parar y el escaneo debe abortar");
+        assert_eq!(rep.error, None);
+        assert_eq!(rep.records[0].flag.char(), 'S', "el histórico empieza igual");
+        assert!(
+            !rep.records.iter().any(|r| r.flag == Flag::L),
+            "un pase abortado no declara borde final"
+        );
+        assert!(rep.stats.scanned > 0, "no quedó lo realmente escaneado");
+        assert!(
+            rep.stats.scanned < 60_000,
+            "abortó tarde: {} sectores",
+            rep.stats.scanned
+        );
+        assert!(rep.last_sector < 59_999);
+        assert!(!commits.is_empty(), "el progreso parcial debe quedar guardado");
+        assert!(
+            commits.windows(2).all(|w| w[1] >= w[0]),
+            "el checkpoint retrocedió: {:?}",
+            commits
+        );
+        assert_eq!(
+            *commits.last().unwrap(),
+            rep.last_sector,
+            "el reanudado arranca donde el reporte declara"
+        );
+    }
+
+    /// Prefijo honesto: una hebra veloz jamás hace que el checkpoint declare
+    /// como escaneado lo que la hebra lenta todavía no pasó.
+    #[test]
+    fn scan_parallel_comita_solo_el_prefijo_comun() {
+        // 24 000 sectores en 2 hebras → tramos [0,12 288) y [12 288,24 000).
+        // La hebra del tramo bajo se vuelve lenta a partir de 8192; la del alto
+        // barre velocísimo y halla un malo en 13 000.
+        let slow: Vec<(u64, u64)> = (8192u64..12_288).step_by(64).map(|s| (s, 40)).collect();
+        let sh = shape(24_000, &[13_000], slow);
+        let o = scan_opts(24_000, 2);
+        let mut commits: Vec<u32> = Vec::new();
+        let mut ticks = 0usize;
+        let mut prog = |last: u32, _s: &EngineStats| commits.push(last);
+        let mut ui = |_c: &[Cell; GRID_CELLS], _s: &EngineStats, _sec: u32| -> bool {
+            ticks += 1;
+            ticks < 3
+        };
+        let hooks = RunHooks {
+            backup: None,
+            monitor: None,
+            progress: Some(&mut prog as &mut dyn FnMut(u32, &EngineStats)),
+            ui: Some(&mut ui as &mut dyn FnMut(&[Cell; GRID_CELLS], &EngineStats, u32) -> bool),
+        };
+        let rep = scan_parallel(shared_factory(sh.clone()), &o, hooks, collect());
+        assert!(rep.aborted);
+        // La hebra veloz escaneó 13 000 y su registro es válido y se conserva…
+        assert!(
+            rep.records.iter().any(|r| r.sector == 13_000 && r.flag == Flag::B),
+            "se perdió el malo hallado por la hebra veloz"
+        );
+        // …pero el checkpoint no cruzó a su tramo: la otra hebra no lo barrido.
+        assert!(!commits.is_empty());
+        assert!(
+            commits.iter().all(|&c| c < 12_288),
+            "el checkpoint cruzó el prefijo común: {:?}",
+            commits
+        );
+        assert!(rep.last_sector < 12_288);
+        assert_eq!(*commits.last().unwrap(), rep.last_sector);
+        assert!(!rep.records.iter().any(|r| r.flag == Flag::L));
+    }
+
+    /// La barra final es la fusión por severidad de las barras de todas las
+    /// hebras: lo malo manda sobre el avance ('█' no borra una 'B').
+    #[test]
+    fn scan_parallel_fusiona_la_barra_por_severidad() {
+        let sh = shape(3000, &[1500], []);
+        let o = scan_opts(3000, 2);
+        let last = std::cell::RefCell::new([Cell::Empty; GRID_CELLS]);
+        let rep = scan_parallel(shared_factory(sh.clone()), &o, hooks_empty(), |cells: &[Cell; GRID_CELLS]| {
+            *last.borrow_mut() = *cells;
+        });
+        assert!(!rep.aborted);
+        let grid = *last.borrow();
+        // Celda global 25 = sectores 1500..1560 (span = 3000/50 = 60).
+        assert_eq!(grid[25], Cell::Bad);
+        assert_eq!(grid.iter().filter(|c| **c == Cell::Bad).count(), 1);
+        assert!(
+            grid.iter().all(|c| *c != Cell::Empty),
+            "un escaneo completo no deja celdas en '░'"
+        );
+        assert_eq!(rep.stats.bad, 1);
+    }
+
+    #[test]
+    fn merge_cells_conserva_lo_peor_en_cada_celda() {
+        let mut dst = [Cell::Scan; GRID_CELLS];
+        dst[3] = Cell::Band2;
+        dst[7] = Cell::Bad;
+        let mut src = [Cell::Empty; GRID_CELLS];
+        src[0] = Cell::Scan;
+        src[3] = Cell::Band1; // otra hebra la vio solo T1: no puede bajarla
+        src[7] = Cell::Scan; // pasó después sin hallar nada: no borra la 'B'
+        src[9] = Cell::Delay;
+        merge_cells(&mut dst, &src);
+        assert_eq!(dst[0], Cell::Scan);
+        assert_eq!(dst[3], Cell::Band2, "una banda peor no puede bajar a T1");
+        assert_eq!(dst[7], Cell::Bad, "'B' no se borra con un paso limpio");
+        assert_eq!(dst[9], Cell::Delay);
     }
 }
