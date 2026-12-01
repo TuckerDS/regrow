@@ -976,6 +976,13 @@ fn rec_sectors(layout: &NtfsBpb) -> usize {
     (layout.mft_record_size / SECTOR_SIZE).max(1)
 }
 
+/// Marca aditiva: un nombre que arranca con U+00E5 es la señal de borrado
+/// que dejan ciertos borradores (convención 0xE5). Se marca, jamás se le
+/// toca el nombre al fichero (candado de nombrado).
+fn e5_marked(name: &str) -> bool {
+    name.starts_with('\u{E5}')
+}
+
 /// Extensión física (sectores) descrita por una runlist de clusters.
 fn extent_from_runs(runs: &[Run], spc: u64) -> Option<(u64, u64)> {
     let mut lo = u64::MAX;
@@ -1079,12 +1086,13 @@ pub fn walk_mft(
                         }
                         None => "sin dato",
                     };
+                    let deleted = rec.deleted || e5_marked(&name);
                     w.entries.push(MftEntry {
                         number: rec_no,
                         name,
                         parent: rec.parent,
                         is_directory: rec.is_directory,
-                        deleted: rec.deleted,
+                        deleted,
                         real_size: rec.real_size,
                         sector_start: rec_sector,
                         sectors: rs as u64,
@@ -1156,12 +1164,14 @@ pub fn walk_mft_merged(
             }
             None => "sin dato",
         };
+        let name = rec.name.unwrap();
+        let deleted = rec.deleted || e5_marked(&name);
         w.entries.push(MftEntry {
             number,
-            name: rec.name.unwrap(),
+            name,
             parent: rec.parent,
             is_directory: rec.is_directory,
-            deleted: rec.deleted,
+            deleted,
             real_size: rec.real_size,
             sector_start: rec_sector,
             sectors: rs as u64,
@@ -1908,7 +1918,7 @@ fn cmd_ls(a: &FsArgs) -> ExitCode {
         Ok(l) => l,
         Err(e) => return fs_err(e),
     };
-    let w = match walk_mft(&mut view, map.as_ref(), &layout, a.max_entries) {
+    let w = match walk_mft_merged(&mut view, map.as_ref(), &layout, a.max_entries) {
         Ok(w) => w,
         Err(e) => return fs_err(e),
     };
@@ -3019,6 +3029,130 @@ mod tests {
         assert_eq!(w.mirror_limit, 4); // límite estructural declarado aunque esté vacío
         assert_eq!(w.entries.iter().filter(|e| e.source == "espejo").count(), 0);
         assert_eq!(w.entries.len(), 5); // el walk primario queda intacto
+    }
+
+    // ---- Spec 004 T4: rutas reconstruidas robustas --------------------------
+
+    #[test]
+    fn merged_rutas_funcionan_con_padres_del_espejo() {
+        let (mut mem, layout) = mini_imagen();
+        mem.data[16 * 512..18 * 512].fill(0xEE);
+        let rec0 = rec_bytes(
+            1,
+            &[fn_attr("$MFT", 0, false, 0), data_attr(&[0x11, 0x04, 0x02, 0x00], 16_384), bitmap_attr()],
+        );
+        mem.data[48 * 512..48 * 512 + 1024].copy_from_slice(&rec0);
+        let map = mini_mapa();
+        let w = walk_mft_merged(&mut mem, Some(&map), &layout, 100_000).unwrap();
+        let idx = |n: &str| w.entries.iter().position(|e| e.name == n).unwrap();
+        // La entrada rescatada del espejo conserva su ruta canónica.
+        assert_eq!(path_of(&w, idx("$MFT")), "/$MFT");
+        assert_eq!(path_of(&w, idx("hola.txt")), "/hola.txt");
+        assert_eq!(path_of(&w, idx("datos")), "/datos");
+        let ch = children_map(&w);
+        let root = root_index(&w).expect("raíz presente");
+        assert_eq!(resolve_path(&w, &ch, root, "/datos"), Some(idx("datos")));
+        // El borrado se resuelve pero queda marcado, no desaparece.
+        assert!(w.entries[idx("borrado.txt")].deleted);
+        assert_eq!(path_of(&w, idx("borrado.txt")), "/borrado.txt");
+    }
+
+    #[test]
+    fn ruta_orfa_es_parcial_y_no_inventa_padres() {
+        let w = MftWalk {
+            entries: vec![
+                MftEntry {
+                    number: 5,
+                    name: ".".into(),
+                    parent: Some(5),
+                    is_directory: true,
+                    deleted: false,
+                    real_size: 0,
+                    sector_start: 26,
+                    sectors: 2,
+                    map_status: "pendiente",
+                    fixups_ok: true,
+                    data_runs: vec![],
+                    resident: false,
+                    source: "primario",
+                },
+                MftEntry {
+                    number: 9,
+                    name: "frag".into(),
+                    parent: Some(999), // padre que jamás apareció en el walk
+                    is_directory: false,
+                    deleted: false,
+                    real_size: 10,
+                    sector_start: 40,
+                    sectors: 2,
+                    map_status: "pendiente",
+                    fixups_ok: true,
+                    data_runs: vec![],
+                    resident: false,
+                    source: "superviviente",
+                },
+            ],
+            mft_start: 16,
+            mft_sectors: 32,
+            records_scanned: 16,
+            records_bad: 14,
+            window_reads_failed: 0,
+            truncated: false,
+            mirror_limit: 0,
+        };
+        let idx = w.entries.iter().position(|e| e.name == "frag").unwrap();
+        assert_eq!(path_of(&w, idx), "/frag"); // mejor esfuerzo, sin inventar el 999
+        let ch = children_map(&w);
+        let root = root_index(&w).unwrap();
+        assert_eq!(resolve_path(&w, &ch, root, "/frag"), None); // inalcanzable desde la raíz
+    }
+
+    #[test]
+    fn ruta_anti_ciclo_termina_siempre() {
+        // Cadena A↔B con ciclo: el guard de vistos debe cortarla.
+        let mut entries = Vec::new();
+        for n in 0..40u64 {
+            entries.push(MftEntry {
+                number: n,
+                name: format!("n{n}"),
+                parent: Some((n + 1) % 40), // ciclo de 40 nodos
+                is_directory: false,
+                deleted: false,
+                real_size: 1,
+                sector_start: 16 + n * 2,
+                sectors: 2,
+                map_status: "terminado",
+                fixups_ok: true,
+                data_runs: vec![],
+                resident: false,
+                source: "primario",
+            });
+        }
+        let w = MftWalk {
+            entries,
+            mft_start: 16,
+            mft_sectors: 80,
+            records_scanned: 40,
+            records_bad: 0,
+            window_reads_failed: 0,
+            truncated: false,
+            mirror_limit: 0,
+        };
+        let p = path_of(&w, 0); // no debe colgar ni desbordar
+        assert!(p.split('/').filter(|s| !s.is_empty()).count() <= 32);
+    }
+
+    #[test]
+    fn nombre_marcado_e5_se_registra_como_borrado_sin_renombrar() {
+        let (mut mem, layout) = mini_imagen();
+        // Slot 10: nombre con marca de borrado estilo 0xE5 (nombre intacto).
+        let rec = rec_bytes(1, &[fn_attr("\u{E5}caida.txt", 5, false, 7)]);
+        mem.data[(16 + 10 * 2) * 512..(16 + 10 * 2) * 512 + 1024].copy_from_slice(&rec);
+        let map = mini_mapa();
+        let w = walk_mft_merged(&mut mem, Some(&map), &layout, 100_000).unwrap();
+        let e = w.entries.iter().find(|e| e.name == "\u{E5}caida.txt").expect("entrada presente");
+        assert!(e.deleted); // marcada como borrada…
+        assert_eq!(e.name, "\u{E5}caida.txt"); // …sin tocarle el nombre
     }
 
     #[test]
