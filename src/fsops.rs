@@ -952,6 +952,9 @@ pub struct MftEntry {
     /// $DATA residente: los datos del fichero son los bytes del propio
     /// registro (su solape con el mapfile es el sector del registro).
     pub resident: bool,
+    /// De dónde salió el registro: "primario" ($MFT sana), "espejo"
+    /// (rellenado desde $MFTMirr) o "superviviente" (fixups dudosos).
+    pub source: &'static str,
 }
 
 #[derive(Debug)]
@@ -963,6 +966,10 @@ pub struct MftWalk {
     pub records_bad: u64,
     pub window_reads_failed: u64,
     pub truncated: bool,
+    /// Nº máximo de registros que $MFTMirr puede cubrir (un clúster ÷
+    /// tamaño de registro; 4 en el formato estándar). Se declara aunque el
+    /// espejo esté ilegible: el informe no debe simular cobertura mayor.
+    pub mirror_limit: usize,
 }
 
 fn rec_sectors(layout: &NtfsBpb) -> usize {
@@ -1032,6 +1039,7 @@ pub fn walk_mft(
         records_bad: 0,
         window_reads_failed: 0,
         truncated: false,
+        mirror_limit: 0,
     };
     let mut n = 0u64;
     let mut sec = 0u64;
@@ -1084,6 +1092,7 @@ pub fn walk_mft(
                         fixups_ok: rec.fixups_ok,
                         data_runs: rec.data_runs,
                         resident: rec.resident_data,
+                        source: if rec.fixups_ok { "primario" } else { "superviviente" },
                     });
                     if w.entries.len() >= max_entries {
                         w.truncated = true;
@@ -1095,6 +1104,73 @@ pub fn walk_mft(
         }
         n += recs as u64;
         sec += wlen as u64;
+    }
+    Ok(w)
+}
+
+/// Recorrido con jerarquía de fuentes (RF-2): primario + relleno desde
+/// $MFTMirr para los registros que la $MFT perdió. El espejo solo cubre su
+/// clúster (`mirror_limit` registros, 4 en el formato estándar): se declara,
+/// nunca se simula cobertura mayor. Cada registro con fixups dudosos queda
+/// marcado como "superviviente", salga del sitio que salga.
+pub fn walk_mft_merged(
+    src: &mut dyn SectorSource,
+    map: Option<&MapFile>,
+    layout: &NtfsBpb,
+    max_entries: usize,
+) -> Result<MftWalk, String> {
+    let mut w = walk_mft(src, map, layout, max_entries)?;
+    w.mirror_limit = layout.cluster_size / layout.mft_record_size;
+    if w.mirror_limit == 0 || w.truncated {
+        return Ok(w);
+    }
+    let rs = rec_sectors(layout);
+    let mut buf = vec![0u8; layout.cluster_size];
+    if layout.mftmirr_sector >= src.sector_count()
+        || src
+            .read_chunk(layout.mftmirr_sector, layout.cluster_size / SECTOR_SIZE, &mut buf)
+            .is_err()
+    {
+        return Ok(w); // espejo ilegible: el límite se declara igualmente
+    }
+    let have: std::collections::HashSet<u64> = w.entries.iter().map(|e| e.number).collect();
+    for k in 0..w.mirror_limit {
+        let number = k as u64;
+        if have.contains(&number) {
+            continue; // la $MFT lo conservó
+        }
+        let off = k * layout.mft_record_size;
+        let Some(rec) = parse_mft_record(number, &buf[off..off + layout.mft_record_size]) else {
+            continue;
+        };
+        if rec.name.as_deref().is_none_or(|n| n.is_empty()) {
+            continue;
+        }
+        // La posición física evaluada es la del registro primario perdido:
+        // forensemente importa dónde TOCABA, no de dónde salió la copia.
+        let rec_sector = w.mft_start + number * rs as u64;
+        let st = match map {
+            Some(m) => {
+                let (g, f, s) = range_status(m, rec_sector, rs as u64);
+                status_label(g, f, s)
+            }
+            None => "sin dato",
+        };
+        w.entries.push(MftEntry {
+            number,
+            name: rec.name.unwrap(),
+            parent: rec.parent,
+            is_directory: rec.is_directory,
+            deleted: rec.deleted,
+            real_size: rec.real_size,
+            sector_start: rec_sector,
+            sectors: rs as u64,
+            map_status: st,
+            fixups_ok: rec.fixups_ok,
+            data_runs: rec.data_runs,
+            resident: rec.resident_data,
+            source: if rec.fixups_ok { "espejo" } else { "superviviente" },
+        });
     }
     Ok(w)
 }
@@ -1439,7 +1515,8 @@ pub fn write_report_runs(w: &MftWalk, layout: &NtfsBpb, map: &MapFile, out: &mut
     writeln!(
         out,
         "{{\"resumen_runs\":{{\"entradas\":{},\"completas\":{},\"parciales\":{},\"sin_runs\":{},\
-         \"sin_datos\":{},\"directorios\":{},\"registros_escaneados\":{},\"registros_no_parseables\":{}}}}}",
+         \"sin_datos\":{},\"directorios\":{},\"registros_escaneados\":{},\"registros_no_parseables\":{},\
+         \"espejo_max\":{}}}}}",
         ovs.len(),
         completas,
         parciales,
@@ -1447,7 +1524,8 @@ pub fn write_report_runs(w: &MftWalk, layout: &NtfsBpb, map: &MapFile, out: &mut
         sin_datos,
         directorios,
         w.records_scanned,
-        w.records_bad
+        w.records_bad,
+        w.mirror_limit
     )?;
     Ok(())
 }
@@ -1931,7 +2009,7 @@ fn cmd_report(a: &FsArgs) -> ExitCode {
         Ok(l) => l,
         Err(e) => return fs_err(e),
     };
-    let w = match walk_mft(&mut view, Some(&map), &layout, a.max_entries) {
+    let w = match walk_mft_merged(&mut view, Some(&map), &layout, a.max_entries) {
         Ok(w) => w,
         Err(e) => return fs_err(e),
     };
@@ -2716,6 +2794,7 @@ mod tests {
                 fixups_ok: true,
                 data_runs: vec![],
                 resident: true,
+                source: "primario",
             }],
             mft_start: 16,
             mft_sectors: 2,
@@ -2723,6 +2802,7 @@ mod tests {
             records_bad: 0,
             window_reads_failed: 0,
             truncated: false,
+            mirror_limit: 0,
         };
         let ov = entry_overlap(&w, &layout, &map);
         assert!(ov[0].resident);
@@ -2773,6 +2853,7 @@ mod tests {
                     Run { clusters: 1, lcn: -3, hole: false }, // LCN negativo: basura
                 ],
                 resident: false,
+                source: "primario",
             }],
             mft_start: 16,
             mft_sectors: 2,
@@ -2780,6 +2861,7 @@ mod tests {
             records_bad: 0,
             window_reads_failed: 0,
             truncated: false,
+            mirror_limit: 0,
         };
         let ov = entry_overlap(&w, &layout, &map);
         assert_eq!(ov[0].runs.len(), 2); // el malformado no entra como run
@@ -2860,6 +2942,7 @@ mod tests {
                     Run { clusters: 1, lcn: -3, hole: false },
                 ],
                 resident: false,
+                source: "primario",
             }],
             mft_start: 16,
             mft_sectors: 2,
@@ -2867,6 +2950,7 @@ mod tests {
             records_bad: 0,
             window_reads_failed: 0,
             truncated: false,
+            mirror_limit: 0,
         };
         let mut out = Vec::new();
         write_report_runs(&w, &layout, &map, &mut out).unwrap();
@@ -2884,6 +2968,57 @@ mod tests {
         let b = parse_fs_args(&["img.raw".into()]).unwrap();
         assert!(!b.runs);
         assert!(parse_fs_args(&["img.raw".into(), "--run".into()]).is_err());
+    }
+
+    // ---- Spec 004 T3: jerarquía con espejo ----------------------------------
+
+    #[test]
+    fn merged_recupera_registro_herido_desde_el_espejo() {
+        let (mut mem, layout) = mini_imagen();
+        assert_eq!(layout.mftmirr_sector, 48);
+        // Destruimos el registro primario 0 ($MFT) y colocamos su copia en el espejo.
+        // El espejo queda fuera del span con un run de 4 clusters (16..47): así el
+        // walk plano no lo reescanea como slot primario.
+        mem.data[16 * 512..18 * 512].fill(0xEE);
+        let rec0 = rec_bytes(
+            1,
+            &[fn_attr("$MFT", 0, false, 0), data_attr(&[0x11, 0x04, 0x02, 0x00], 16_384), bitmap_attr()],
+        );
+        mem.data[48 * 512..48 * 512 + 1024].copy_from_slice(&rec0);
+        let map = mini_mapa();
+        let w = walk_mft_merged(&mut mem, Some(&map), &layout, 100_000).unwrap();
+        // El espejo cubre un clúster: 4 registros de 1024 (límite declarado).
+        assert_eq!(w.mirror_limit, 4);
+        let e = w.entries.iter().find(|e| e.name == "$MFT").expect("$MFT recuperada del espejo");
+        assert_eq!(e.number, 0);
+        assert_eq!(e.source, "espejo");
+        // El resto sigue siendo primario.
+        assert_eq!(w.entries.iter().filter(|e| e.source == "espejo").count(), 1);
+        assert_eq!(w.entries.iter().filter(|e| e.source == "primario").count(), 4);
+    }
+
+    #[test]
+    fn merged_marca_supervivientes_con_fixups_dudosos() {
+        let (mut mem, layout) = mini_imagen();
+        // Registro 2 (hola.txt) con cola de arreglo USA dudosa: parseable pero marcado.
+        let at = (16 + 2 * 2) * 512;
+        mem.data[at + 510..at + 512].copy_from_slice(&0x2222u16.to_le_bytes());
+        let map = mini_mapa();
+        let w = walk_mft_merged(&mut mem, Some(&map), &layout, 100_000).unwrap();
+        let e = w.entries.iter().find(|e| e.name == "hola.txt").unwrap();
+        assert!(!e.fixups_ok);
+        assert_eq!(e.source, "superviviente");
+        assert_eq!(w.entries.iter().filter(|e| e.source == "superviviente").count(), 1);
+    }
+
+    #[test]
+    fn merged_sin_espejo_legible_no_inventa_nada() {
+        let (mut mem, layout) = mini_imagen(); // espejo lleno de ceros
+        let map = mini_mapa();
+        let w = walk_mft_merged(&mut mem, Some(&map), &layout, 100_000).unwrap();
+        assert_eq!(w.mirror_limit, 4); // límite estructural declarado aunque esté vacío
+        assert_eq!(w.entries.iter().filter(|e| e.source == "espejo").count(), 0);
+        assert_eq!(w.entries.len(), 5); // el walk primario queda intacto
     }
 
     #[test]
