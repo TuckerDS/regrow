@@ -78,6 +78,7 @@ pub struct CommonOpts {
     pub allow_data_loss: bool,
     pub backup_dir: Option<PathBuf>,
     pub prescan: bool, // usar prescan bulk dentro de scan/repair
+    pub bulk: Option<usize>, // --bulk N: sectores por bloque de barrido bulk
     pub resume: bool,  // retomar desde DISKn.state
     pub max_temp: Option<u64>, // umbral °C para el monitor SMART
     pub sync: Option<engine::SyncLevel>, // --sync; None = default del modo
@@ -179,7 +180,12 @@ fn usage() -> ! {
          \x20                    sectores problemáticos antes de reescribirlos\n\
          \x20 --allow-data-loss  escribir ceros sobre ilegibles para forzar su\n\
          \x20                    reasignación por el firmware (destructivo; por defecto NO)\n\
-         \x20 --prescan          barrido bulk previo dentro de scan/repair\n\
+         \x20 --prescan          habilitar explícitamente el barrido bulk previo\n\
+         \x20                    en repair/refresh (en scan viene activado por defecto)\n\
+         \x20 --bulk N           sectores por bloque de barrido bulk: 128, 256, 512\n\
+         \x20                    o 1024 (def 1024 = 512 KiB); un bloque damnificado\n\
+         \x20                    se degrada a sub-bloques de 128, que son los únicos\n\
+         \x20                    aislados sector a sector\n\
          \x20 --verify           (prescan/speedtest) comprobar sectores sin transferir\n\
          \x20                    su contenido (lectura de verificación del firmware).\n\
          \x20                    Requiere nodo de disco ENTERO y soporte de la punta;\n\
@@ -375,6 +381,15 @@ fn latency_error(v: &str) -> ! {
 
 /// Valor de `--sync`: `--sync VAL` en forma espaciada; la unida
 /// `--sync=VAL` se resuelve directo en el match.
+/// Tamaños de barrido bulk admitidos por `--bulk` (valores cerrados:
+/// 64 KiB..512 KiB de lectura por syscall). None ⇒ default del motor.
+fn bulk_value(n: u64) -> Option<usize> {
+    match n {
+        128 | 256 | 512 | 1024 => Some(n as usize),
+        _ => None,
+    }
+}
+
 fn take_sync(args: &[String], i: &mut usize) -> SyncLevel {
     *i += 1;
     if *i >= args.len() {
@@ -460,6 +475,7 @@ pub(crate) fn parse_common(args: &[String]) -> CommonOpts {
         allow_data_loss: false,
         backup_dir: None,
         prescan: false,
+        bulk: None,
         resume: false,
         max_temp: None,
         sync: None,
@@ -521,6 +537,18 @@ pub(crate) fn parse_common(args: &[String]) -> CommonOpts {
             "--merge" => o.merge = true,
             "--allow-data-loss" => o.allow_data_loss = true,
             "--prescan" => o.prescan = true,
+            "--bulk" => {
+                let n = take_num(args, &mut i, "--bulk");
+                match bulk_value(n) {
+                    Some(v) => o.bulk = Some(v),
+                    None => {
+                        eprintln!(
+                            "error: --bulk admite 128, 256, 512 o 1024 sectores (no {n}); el aislamiento junto al problema usa siempre 128"
+                        );
+                        std::process::exit(2);
+                    }
+                }
+            }
             "--resume" => o.resume = true,
             "--ssd-wear-ok" => o.ssd_wear_ok = true,
             "--sync" => o.sync = Some(take_sync(args, &mut i)),
@@ -1967,6 +1995,7 @@ fn cli_prescan(o: &CommonOpts) -> ExitCode {
     let mut eo = EngineOptions::new(RunMode::Scan, start, end);
     eo.set_bands(o.bands);
     eo.verify = o.verify;
+    eo.bulk = o.bulk;
     eo.op_timeout = Duration::from_secs(o.timeout_secs);
     eo.delay = Duration::from_millis(o.delay_ms);
     let pre = prescan(
@@ -3302,6 +3331,7 @@ mod tests {
             allow_data_loss: false,
             backup_dir: None,
             prescan: false,
+            bulk: None,
             resume: false,
             max_temp: None,
             sync: None,
@@ -4059,5 +4089,24 @@ mod tests {
         assert_eq!(fs::read(&exists).unwrap(), vec![0u8; 4096]);
         assert!(!dir.join("herencia.raw.map").exists());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// `--bulk` solo admite tamaños de barrido válidos (presupuesto de flags:
+    /// un solo ajuste, valores cerrados).
+    #[test]
+    fn bulk_flag_valida_valores_cerrados() {
+        assert_eq!(bulk_value(128), Some(128));
+        assert_eq!(bulk_value(256), Some(256));
+        assert_eq!(bulk_value(512), Some(512));
+        assert_eq!(bulk_value(1024), Some(1024));
+        assert_eq!(bulk_value(100), None);
+        assert_eq!(bulk_value(2048), None);
+        assert_eq!(bulk_value(0), None);
+
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<String>>();
+        let o = parse_common(&s(&["x.raw", "--bulk", "512"]));
+        assert_eq!(o.bulk, Some(512));
+        let o = parse_common(&s(&["x.raw"]));
+        assert_eq!(o.bulk, None, "sin --bulk manda el default del motor (1024)");
     }
 }
