@@ -1275,17 +1275,29 @@ pub fn cli_maps(args: &[String]) -> ExitCode {
         }
         "export" => {
             let Some(path) = args.get(1) else { return maps_usage() };
-            let Some(out) = args.get(2) else { return maps_usage() };
+            // la salida se acepta con la forma documentada (--out F) o como
+            // segundo posicional; un flag suelto jamás debe volverse fichero
+            let mut out: Option<PathBuf> = None;
+            let mut i = 2usize;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--out" => out = take_out(args, &mut i),
+                    _ if out.is_none() && !args[i].starts_with("--") => out = Some(PathBuf::from(&args[i])),
+                    _ => return err(format!("opción no reconocida '{}'", args[i])),
+                }
+                i += 1;
+            }
+            let Some(out) = out else { return maps_usage() };
             let m = match MapFile::load(&PathBuf::from(path)) {
                 Ok(m) => m,
                 Err(e) => return err(e),
             };
-            match m.export_text(&PathBuf::from(out)) {
+            match m.export_text(&out) {
                 Ok(()) => {
-                    println!("exportado {} (formato de texto ddrescue) a {}", path, out);
+                    println!("exportado {} (formato de texto ddrescue) a {}", path, out.display());
                     ExitCode::SUCCESS
                 }
-                Err(e) => err(format!("no se puede escribir {out}: {e}")),
+                Err(e) => err(format!("no se puede escribir {}: {e}", out.display())),
             }
         }
         _ => maps_usage(),
@@ -1661,6 +1673,51 @@ mod tests {
         assert!(text.contains("áreas de daño"), "{text}");
         let back = MapFile::import_text(&outp, 50).unwrap();
         assert_eq!(back.stats().0, m.stats().0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn export_cli_acepta_out_y_posicional_sin_fantasma_out() {
+        let dir = tmpdir("export_cli");
+        let mut m = MapFile::new(50);
+        m.set(10, 5, MapStatus::Good, 0);
+        m.set(20, 3, MapStatus::Scraped, 2);
+        let inp = dir.join("maestro.map");
+        m.save(&inp).unwrap();
+
+        // Forma documentada: --out <archivo>. Jamás debe crearse un fichero
+        // literal llamado «--out» (bug histórico anotado en su día).
+        let outp = dir.join("exportado.txt");
+        let code = cli_maps(&[
+            "export".into(),
+            inp.display().to_string(),
+            "--out".into(),
+            outp.display().to_string(),
+        ]);
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(outp.is_file(), "falta la salida de --out");
+        assert!(!dir.join("--out").exists(), "se creó el fichero fantasma «--out»");
+        // re-importable
+        let back = MapFile::import_text(&outp, 50).unwrap();
+        assert_eq!(back.stats().0, m.stats().0);
+
+        // Forma posicional histórica, conservada.
+        let pos = dir.join("posicional.txt");
+        let code = cli_maps(&["export".into(), inp.display().to_string(), pos.display().to_string()]);
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(pos.is_file());
+
+        // Sin salida ⇒ usage, y sin opciones desconocidas.
+        assert_ne!(cli_maps(&["export".into(), inp.display().to_string()]), ExitCode::SUCCESS);
+        assert_ne!(
+            cli_maps(&[
+                "export".into(),
+                inp.display().to_string(),
+                "--fuera".into(),
+                "x.txt".into()
+            ]),
+            ExitCode::SUCCESS
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 

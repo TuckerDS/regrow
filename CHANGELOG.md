@@ -6,6 +6,12 @@ y el versionado sigue [Semantic Versioning](https://semver.org/lang/es/).
 
 ## [Unreleased]
 
+### Fixed
+
+- `maps export` acepta la salida con `--out <archivo>` (la forma ya
+  documentada) o como segundo posicional; antes `--out F` creaba un
+  fichero literal llamado `--out` e ignoraba la ruta pedida.
+
 ## [0.6.0] - 2026-12-01
 
 ### Added
