@@ -155,6 +155,12 @@ fn usage() -> ! {
          \x20                    montar, e informe JSONL de los metadatos que mueren en cada\n\
          \x20                    tramo pendiente. Nunca escribe en medios ni imágenes.\n\
          \x20                    `regrow fs` a secas describe cada orden.\n\
+         \x20 regrow recover <imagen> --map M --out DIR [--partition N] [--manifest F] [--dfxml F]\n\
+         \x20                    reconstrucción forense guiada por metadatos: lee imagen y\n\
+         \x20                    mapa; escribe SOLO bajo --out, con tamaño preservado, huecos\n\
+         \x20                    declarados, manifiesto JSONL y DFXML con IDs estables por\n\
+         \x20                    objeto. Jamás escribe en la imagen ni en el mapa; abortable\n\
+         \x20                    limpio y reanudable. `regrow recover` a secas describe la orden.\n\
          \x20 regrow menu [imagen|--raw N|--dev PATH] [opciones]\n\
          \x20 --start N          primer sector (def 0)\n\
          \x20 --end N            último sector exclusivo (def: total)\n\

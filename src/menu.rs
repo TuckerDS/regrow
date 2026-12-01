@@ -295,6 +295,7 @@ fn run_with(reader: &mut dyn BufRead, o: &CommonOpts) -> ExitCode {
         println!("6. Ver estadísticas");
         println!("7. Salir");
         println!("f. Ver capa lógica sin montar (fs status: firmas, layout y estado según el mapa; solo lectura)");
+        println!("r. Recuperar desde la imagen (recover guiado por metadatos: escribe solo en un directorio de salida; la imagen queda intacta)");
         let choice = match ask(reader, "Elige [1-7]: ") {
             Some(c) => c,
             None => break,
@@ -328,10 +329,36 @@ fn run_with(reader: &mut dyn BufRead, o: &CommonOpts) -> ExitCode {
                 let _ = crate::fsops::cli_fs(&args);
                 continue;
             }
+            "r" | "R" => {
+                // recuperación guiada sobre la imagen activa del menú.
+                let Some(p) = &o.image else {
+                    println!("recover trabaja sobre una imagen .raw; el menú apunta a un medio crudo");
+                    continue;
+                };
+                let Some(m) = &o.map_path else {
+                    println!("recover necesita el mapfile de la pasada (--map): sin mapa no hay reconstrucción honesta");
+                    continue;
+                };
+                let Some(out) = ask(reader, "directorio de salida para lo recuperado: ") else {
+                    continue;
+                };
+                let out = out.trim();
+                if out.is_empty() {
+                    continue;
+                }
+                let _ = crate::recover::cli_recover(&[
+                    p.display().to_string(),
+                    "--map".into(),
+                    m.display().to_string(),
+                    "--out".into(),
+                    out.to_string(),
+                ]);
+                continue;
+            }
             // Línea vacía: repite el menú sin ruido de error.
             "" => continue,
             _ => {
-                println!("opción inválida (usa 1-7 o f)");
+                println!("opción inválida (usa 1-7, f o r)");
                 continue;
             }
         };

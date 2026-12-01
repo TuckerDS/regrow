@@ -102,6 +102,14 @@ sudo regrow repair --raw 2 --backup /tmp/respaldo
 # entiende los mapfiles de texto de ddrescue)
 sudo regrow rescue imagen.raw --raw 2 --export-map imagen.map.log
 
+# Informe forense por fichero a partir de la imagen y su mapa (solo lectura):
+# qué metadatos mueren en cada tramo pendiente y cuánto daño tiene cada uno
+regrow fs report imagen.raw --map imagen.map.log --runs
+
+# Reconstrucción forense guiada por metadatos: escribe solo bajo --out,
+# preserva tamaños, declara los huecos y deja manifiesto JSONL + DFXML
+regrow recover imagen.raw --map imagen.map.log --out recuperado
+
 # Pasada quirúrgica: solo los tramos que un mapa ajeno dejó pendientes
 sudo regrow testwrite --raw 2 --import-map imagen.map.log --backup /tmp/respaldo
 

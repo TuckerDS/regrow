@@ -6,6 +6,27 @@ y el versionado sigue [Semantic Versioning](https://semver.org/lang/es/).
 
 ## [Unreleased]
 
+### Added
+
+- Orden nueva `recover`: reconstrucción forense guiada por metadatos
+  NTFS sobre una imagen (`regrow recover <imagen> --map M --out DIR`,
+  con `--partition`, `--max-entries`, `--manifest`, `--dfxml`). Lee
+  imagen y mapa de solo lectura y escribe SOLO bajo `--out`, de forma
+  atómica (tmp+fsync+rename): ficheros con su tamaño real preservado,
+  tramos confirmados leídos de la imagen, huecos en ceros y declarados,
+  borrados bajo `_borrados/` sin renombrar, manifiesto JSONL y DFXML
+  (`MANIFIESTO.jsonl` / `MANIFIESTO.xml`) con IDs estables por objeto
+  que enlazan las pasadas sucesivas (un objeto parcial se completa al
+  completar su tramo en el mapa, manteniendo su ID), `byte_run` con
+  ancla física y origen del metadato (primario/espejo/superviviente).
+  Interrupción limpia: el objeto en curso se termina y se comita solo
+  lo realmente escrito, con aviso de parcialidad reanudable.
+- `fs report … --runs`: vista JSONL por entrada de la `$MFT` con sus
+  tramos de datos (buenos/pendientes/agotados) y daño porcentual.
+- `fs ls` y `fs report` rellenan desde `$MFTMirr` los primeros registros
+  que la `$MFT` perdió y etiquetan el origen de cada entrada; el límite
+  real del espejo se declara en el informe.
+
 ## [0.5.0] - 2026-12-01
 
 ### Added
