@@ -42,6 +42,8 @@ pub const EXTRA_VERIFY_PASSES: u32 = 3; // pasadas extrañas post-escritura
 pub const GRID_CELLS: usize = 50; // barra de estado CLI
 pub const PRESCAN_CHUNK: usize = 128; // sub-bloque de aislamiento cerca del problema (64 KiB)
 pub const BULK_CHUNK_DEFAULT: usize = 1024; // barrido bulk por defecto (512 KiB)
+pub const BULK_WRITE_SECTORS: usize = 256; // unidad de escritura bulk: 256 sectores = 128 KiB
+pub const BULK_WRITE_ALIGN: usize = 4096; // alineado que piden los nodos crudos (O_DIRECT)
 pub const POLL_SECTORS: u64 = 8192; // cadencia de poll del monitor de salud
 pub const UI_TICK: Duration = Duration::from_millis(100); // refresco del panel vivo
 
@@ -113,6 +115,14 @@ pub fn resolve_sync(mode: RunMode, flag: Option<SyncLevel>) -> SyncLevel {
         }
         RunMode::Scan => SyncLevel::Off,
     })
+}
+
+/// ¿Acumular la escritura en bloques? Solo `regenerate`: los modos quirúrgicos
+/// siguen sector a sector porque su valor está en la medida. Y jamás con
+/// `--sync sector`: ahí la unidad natural es el sector físico, como declara
+/// `SyncLevel`.
+pub fn bulk_write_enabled(mode: RunMode, sync: SyncLevel) -> bool {
+    mode == RunMode::Regenerate && sync != SyncLevel::Sector
 }
 
 /// Modo de medio NO rotacional (donde reescribir datos idénticos desgasta sin
@@ -1595,6 +1605,97 @@ fn poll_and_progress<S: SectorSource + ?Sized>(
     }
 }
 
+/// Acumula escrituras de sectores contiguos para volcarlas en bloque. Puro:
+/// no escribe, no sincroniza, no decide. `push` devuelve false cuando el
+/// sector no cabe (corrida cortada o bloque lleno): el motor vuelca entonces
+/// lo pendiente (`start`/`len`/`bytes` con `write_chunk`) y llama a `clear`
+/// para reintentar el push. El búfer queda alineado a 4096 — lo que piden
+/// los nodos crudos con O_DIRECT (el slab lleva holgura y `head` marca la
+/// ventana alineada).
+#[derive(Debug)]
+pub struct BulkWriter {
+    slab: Vec<u8>,
+    head: usize,
+    n: usize,
+    lba0: Option<u64>,
+}
+
+impl BulkWriter {
+    pub fn new() -> Self {
+        let slab = vec![0u8; BULK_WRITE_SECTORS * SECTOR_SIZE + BULK_WRITE_ALIGN];
+        let misaligned = slab.as_ptr() as usize % BULK_WRITE_ALIGN;
+        let head = (BULK_WRITE_ALIGN - misaligned) % BULK_WRITE_ALIGN;
+        Self {
+            slab,
+            head,
+            n: 0,
+            lba0: None,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.n
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.n == 0
+    }
+
+    /// Primer lba de la corrida pendiente.
+    pub fn start(&self) -> Option<u64> {
+        self.lba0
+    }
+
+    /// Vista de los bytes pendientes, alineada a 4096.
+    pub fn bytes(&self) -> &[u8] {
+        &self.slab[self.head..self.head + self.n * SECTOR_SIZE]
+    }
+
+    /// Encola un sector. `false` = hay que volcar lo pendiente antes de este
+    /// sector (corrida cortada por salto de lba o bloque lleno).
+    pub fn push(&mut self, lba: u64, bytes: &[u8; SECTOR_SIZE]) -> bool {
+        let fits = match self.lba0 {
+            None => true,
+            Some(l0) => l0 + self.n as u64 == lba,
+        } && self.n < BULK_WRITE_SECTORS;
+        if !fits {
+            return false;
+        }
+        let off = self.head + self.n * SECTOR_SIZE;
+        self.slab[off..off + SECTOR_SIZE].copy_from_slice(bytes);
+        self.n += 1;
+        if self.lba0.is_none() {
+            self.lba0 = Some(lba);
+        }
+        true
+    }
+
+    /// Vacía la corrida tras el volcado.
+    pub fn clear(&mut self) {
+        self.n = 0;
+        self.lba0 = None;
+    }
+}
+
+impl Default for BulkWriter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Frontera comitable del checkpoint con el escritor bulk delante: el último
+/// sector ya volcado y verificado. Una corrida pendiente [l0..l0+n) congela la
+/// frontera en l0−1 (el `--resume` arranca en l0). Si la corrida alcanza el
+/// sector 0 aún no hay prefijo comitable: `None` — ningún checkpoint puede
+/// declarar lo que no está volcado (`last_done` es inclusivo).
+pub fn bulk_commit_boundary(bulk: &BulkWriter, cur: u32) -> Option<u32> {
+    match bulk.start() {
+        Some(0) => None,
+        Some(l0) => Some((l0 - 1) as u32),
+        None => Some(cur),
+    }
+}
+
 /// Acumulador de corridas (gramática run-length).
 #[derive(Debug, Default)]
 pub struct RunBuilder {
@@ -2939,6 +3040,111 @@ mod tests {
         assert!(!resolve_prescan(RunMode::Regenerate, true, false, false));
         assert!(!resolve_prescan(RunMode::TestWrite, true, false, false));
         assert!(!resolve_prescan(RunMode::Scan, false, false, true)); // tramos del mapa
+    }
+
+    // ---- BulkWriter puro (escritura bulk en `regenerate`) ----
+
+    #[test]
+    fn bulk_writer_contiguo_llena_hasta_el_cap_y_fuerza_flush() {
+        let mut w = BulkWriter::new();
+        for i in 0..BULK_WRITE_SECTORS as u64 {
+            let sector = [i as u8; SECTOR_SIZE];
+            assert!(w.push(i, &sector), "sector {i} cabía en la corrida");
+        }
+        assert_eq!(w.len(), BULK_WRITE_SECTORS);
+        assert!(!w.is_empty());
+        assert_eq!(w.start(), Some(0));
+        // El 257º contiguo ya no cabe: hay que volcar primero.
+        assert!(!w.push(BULK_WRITE_SECTORS as u64, &[9; SECTOR_SIZE]));
+        assert_eq!(w.len(), BULK_WRITE_SECTORS);
+        // El contenido queda fiel: el sector primero encolado abre la ventana.
+        assert_eq!(&w.bytes()[..SECTOR_SIZE], &[0u8; SECTOR_SIZE][..]);
+        w.clear();
+        assert!(w.push(BULK_WRITE_SECTORS as u64, &[9; SECTOR_SIZE]));
+        assert_eq!(w.start(), Some(BULK_WRITE_SECTORS as u64));
+        assert_eq!(w.len(), 1);
+    }
+
+    #[test]
+    fn bulk_writer_salto_de_lba_fuerza_flush_primero() {
+        let mut w = BulkWriter::new();
+        for i in 10..15u64 {
+            assert!(w.push(i, &[i as u8; SECTOR_SIZE]));
+        }
+        assert!(
+            !w.push(17, &[17; SECTOR_SIZE]),
+            "lba 17 corta la corrida 10..15: hay que volcar primero"
+        );
+        assert_eq!(w.start(), Some(10));
+        assert_eq!(w.len(), 5);
+        assert_eq!(w.bytes().len(), 5 * SECTOR_SIZE);
+        assert_eq!(
+            &w.bytes()[4 * SECTOR_SIZE..5 * SECTOR_SIZE],
+            &[14u8; SECTOR_SIZE]
+        );
+        w.clear();
+        assert!(w.push(17, &[17; SECTOR_SIZE]));
+        assert_eq!(w.start(), Some(17));
+    }
+
+    #[test]
+    fn bulk_writer_buffer_alineado_a_4096() {
+        let mut w = BulkWriter::new();
+        assert_eq!(
+            w.bytes().as_ptr() as usize % BULK_WRITE_ALIGN,
+            0,
+            "búfer vacío alineado"
+        );
+        for i in 0..300u64 {
+            if !w.push(i, &[i as u8; SECTOR_SIZE]) {
+                w.clear();
+            }
+        }
+        assert_eq!(
+            w.bytes().as_ptr() as usize % BULK_WRITE_ALIGN,
+            0,
+            "la ventana de volcado mantiene el alineado a 4096"
+        );
+        assert_eq!(w.bytes().len() % SECTOR_SIZE, 0);
+    }
+
+    #[test]
+    fn bulk_write_enabled_regla_regenerate_sin_sync_sector() {
+        assert!(bulk_write_enabled(RunMode::Regenerate, SyncLevel::Off));
+        assert!(bulk_write_enabled(RunMode::Regenerate, SyncLevel::Checkpoint));
+        assert!(bulk_write_enabled(RunMode::Regenerate, SyncLevel::Every));
+        // Sector: la unidad natural es el sector físico (presión remapeante).
+        assert!(!bulk_write_enabled(RunMode::Regenerate, SyncLevel::Sector));
+        // Los modos quirúrgicos y el scan no se bulkifican: su valor está en
+        // la medida sector a sector.
+        for m in [
+            RunMode::Scan,
+            RunMode::Repair,
+            RunMode::Refresh,
+            RunMode::TestWrite,
+        ] {
+            assert!(!bulk_write_enabled(m, SyncLevel::Every));
+        }
+    }
+
+    #[test]
+    fn bulk_commit_congela_la_frontera_mientras_hay_bloque_sin_volcar() {
+        let mut w = BulkWriter::new();
+        assert_eq!(bulk_commit_boundary(&w, 7), Some(7)); // nada pendiente: frontera normal
+        for i in 10..15u64 {
+            w.push(i, &[i as u8; SECTOR_SIZE]);
+        }
+        // La corrida pendiente 10..15 congela la frontera en 9: el resume
+        // reharía 10..15, jamás se los salta.
+        assert_eq!(bulk_commit_boundary(&w, 14), Some(9));
+        assert_eq!(bulk_commit_boundary(&w, 20), Some(9));
+        w.clear();
+        assert_eq!(bulk_commit_boundary(&w, 20), Some(20));
+        // Corrida pendiente que arranca en el 0: no hay prefijo comitable.
+        for i in 0..3u64 {
+            w.push(i, &[0u8; SECTOR_SIZE]);
+        }
+        assert_eq!(bulk_commit_boundary(&w, 2), None);
     }
 
     #[test]
