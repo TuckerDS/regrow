@@ -107,6 +107,18 @@ fn extract_guided(
         }
         if ov.state == "sin runs" || ov.state == "sin datos" {
             pospuestos += 1;
+            if ov.state == "sin runs" {
+                let runs = vec![(0u64, e.real_size, "pending")];
+                manifest.push(manifest_line(
+                    &rel,
+                    "sin runs",
+                    e.source,
+                    e.real_size,
+                    1,
+                    &runs,
+                    &format!("la metadata promete {} B sin runlist $DATA localizable", e.real_size),
+                ));
+            }
             continue;
         }
         if ov.resident {
@@ -115,6 +127,18 @@ fn extract_guided(
                 completos += 1;
             } else {
                 pospuestos += 1;
+                if e.real_size > 0 {
+                    let runs = vec![(0u64, e.real_size, "pending")];
+                    manifest.push(manifest_line(
+                        &rel,
+                        "parcial",
+                        e.source,
+                        e.real_size,
+                        1,
+                        &runs,
+                        "registro residente con sectores pendientes: el valor $DATA no es recuperable todavía",
+                    ));
+                }
             }
             continue;
         }
@@ -160,7 +184,12 @@ fn extract_guided(
         if ov.state == "completo" {
             completos += 1;
         }
-        manifest.push(manifest_line(&rel, ov.state, e.source, tamano, nh, &runs));
+        let razon = if ov.state == "parcial" {
+            format!("{} sectores pendientes y {} agotados de {} en el runlist", ov.pending, ov.exhausted, ov.total)
+        } else {
+            String::new()
+        };
+        manifest.push(manifest_line(&rel, ov.state, e.source, tamano, nh, &runs, &razon));
     }
     println!(
         "inventoriado: {} entradas · directorios creados: {} · ficheros extraídos: {} (completos: {}) · huecos declarados: {} · pospuestos: {}",
@@ -211,7 +240,7 @@ fn extract_resident(
         return false;
     }
     let runs = vec![(0u64, tamano, "good")];
-    manifest.push(manifest_line(rel, "completo", e.source, tamano, 0, &runs));
+    manifest.push(manifest_line(rel, "completo", e.source, tamano, 0, &runs, ""));
     true
 }
 
@@ -280,15 +309,22 @@ fn push_run(runs: &mut Vec<(u64, u64, &'static str)>, off: u64, len: u64, kind: 
 }
 
 /// Una línea del manifiesto JSONL (RF-10): el ID estable y la regla de
-/// nombre llegan con su tarea; el esqueleto ya fija ruta/estado/byte_runs.
-fn manifest_line(rel: &str, estado: &str, origen: &str, tamano: u64, huecos: usize, runs: &[(u64, u64, &str)]) -> String {
+/// nombre llegan con su tarea; el esqueleto ya fija ruta/estado/byte_runs
+/// y la razón textual cuando el estado merece explicación. El estado
+/// HUERFANO queda reservado para los objetos tallados sin dueño (M-B).
+fn manifest_line(rel: &str, estado: &str, origen: &str, tamano: u64, huecos: usize, runs: &[(u64, u64, &str)], razon: &str) -> String {
     let br = runs
         .iter()
         .map(|(o, l, k)| format!("{{\"off\":{o},\"len\":{l},\"kind\":\"{k}\"}}"))
         .collect::<Vec<_>>()
         .join(",");
+    let rz = if razon.is_empty() {
+        String::new()
+    } else {
+        format!(",\"razon\":\"{}\"", crate::fsops::json_escape(razon))
+    };
     format!(
-        "{{\"ruta\":\"{}\",\"estado\":\"{estado}\",\"origen\":\"{origen}\",\"tamano\":{tamano},\"huecos\":{huecos},\"byte_runs\":[{br}]}}",
+        "{{\"ruta\":\"{}\",\"estado\":\"{estado}\",\"origen\":\"{origen}\",\"tamano\":{tamano},\"huecos\":{huecos},\"byte_runs\":[{br}]{rz}}}",
         crate::fsops::json_escape(rel)
     )
 }
@@ -565,5 +601,110 @@ mod tests {
         let linea = man.lines().find(|l| l.contains("\"ruta\":\"mini.txt\"")).unwrap();
         assert!(linea.contains("\"estado\":\"completo\""));
         assert!(linea.contains("{\"off\":0,\"len\":5,\"kind\":\"good\"}"));
+    }
+
+    // ---- T7: estados y razones por objeto; fronteras ------------------------
+
+    #[test]
+    fn manifiesto_da_estado_y_razon_a_todo_lo_nombrado() {
+        let dir = dir_tmp("razones");
+        let (mut mem, _) = mini_imagen();
+        let img = dir.join("img.raw");
+        std::fs::write(&img, &mem.data).unwrap();
+        let map = mini_mapa();
+        let mp = dir.join("m.map");
+        map.save(&mp).unwrap();
+        let out = dir.join("out");
+        let code = cli_recover(&[
+            img.to_string_lossy().into_owned(),
+            "--map".into(),
+            mp.to_string_lossy().into_owned(),
+            "--out".into(),
+            out.to_string_lossy().into_owned(),
+        ]);
+        assert_eq!(code, ExitCode::SUCCESS);
+        let man = std::fs::read_to_string(out.join("MANIFIESTO.jsonl")).unwrap();
+        let linea = |n: &str| {
+            man.lines()
+                .find(|l| l.contains(&format!("\"ruta\":\"{n}\"")))
+                .unwrap_or_else(|| panic!("{n} sin estado en el manifiesto"))
+                .to_string()
+        };
+        // borrado.txt: tamaño prometido sin runlist ⇒ estado y razón textual.
+        let b = linea("_borrados/borrado.txt");
+        assert!(b.contains("\"estado\":\"sin runs\""));
+        assert!(b.contains("\"tamano\":99"));
+        assert!(b.contains("\"razon\""));
+        assert!(b.contains("99 B"));
+        // $MFT: parcial con tramos mordidos; razón numérica honesta.
+        let m = linea("$MFT");
+        assert!(m.contains("\"estado\":\"parcial\""));
+        assert!(m.contains("pendiente"));
+        assert!(m.contains("agotado"));
+    }
+
+    #[test]
+    fn frontera_run_a_caballo_de_herida_no_mancha_el_fichero() {
+        let dir = dir_tmp("caballo");
+        let (mut mem, _) = mini_imagen();
+        for s in 80..112 {
+            mem.data[s * 512..s * 512 + 512].fill(0xA5);
+        }
+        let img = dir.join("img.raw");
+        std::fs::write(&img, &mem.data).unwrap();
+        let mut map = mini_mapa();
+        map.set(80, 15, MapStatus::Good, 0); // 80..95 confirmado
+        map.set(95, 2, MapStatus::Failed, 0); // la herida cae dentro del run
+        let mp = dir.join("m.map");
+        map.save(&mp).unwrap();
+        let out = dir.join("out");
+        let code = cli_recover(&[
+            img.to_string_lossy().into_owned(),
+            "--map".into(),
+            mp.to_string_lossy().into_owned(),
+            "--out".into(),
+            out.to_string_lossy().into_owned(),
+        ]);
+        assert_eq!(code, ExitCode::SUCCESS);
+        // El tamaño real (2048 B) está cubierto por tramo confirmado: fichero íntegro.
+        let bytes = std::fs::read(out.join("hola.txt")).unwrap();
+        assert!(bytes.iter().all(|b| *b == 0xA5));
+        let man = std::fs::read_to_string(out.join("MANIFIESTO.jsonl")).unwrap();
+        let linea = man.lines().find(|l| l.contains("\"ruta\":\"hola.txt\"")).unwrap();
+        assert!(linea.contains("\"estado\":\"parcial\"")); // el runlist sigue herido…
+        assert!(linea.contains("{\"off\":0,\"len\":2048,\"kind\":\"good\"}")); // …pero el fichero no
+        assert!(linea.contains("\"huecos\":0"));
+    }
+
+    #[test]
+    fn frontera_residente_sin_run_legible_queda_pendiente_con_razon() {
+        use crate::fsops::tests::{fn_attr, rec_bytes, resident_data_attr};
+        let dir = dir_tmp("residente-herido");
+        let (mut mem, _) = mini_imagen();
+        let rec = rec_bytes(1, &[fn_attr("mini.txt", 5, false, 5), resident_data_attr(b"hola!")]);
+        mem.data[(16 + 10 * 2) * 512..(16 + 10 * 2) * 512 + 1024].copy_from_slice(&rec);
+        let img = dir.join("img.raw");
+        std::fs::write(&img, &mem.data).unwrap();
+        let mut map = MapFile::new(4096);
+        map.set(0, 4096, MapStatus::Good, 0);
+        map.set(37, 1, MapStatus::Failed, 0); // el propio registro del residente, herido
+        let mp = dir.join("m.map");
+        map.save(&mp).unwrap();
+        let out = dir.join("out");
+        let code = cli_recover(&[
+            img.to_string_lossy().into_owned(),
+            "--map".into(),
+            mp.to_string_lossy().into_owned(),
+            "--out".into(),
+            out.to_string_lossy().into_owned(),
+        ]);
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(!out.join("mini.txt").exists()); // no se inventa contenido
+        let man = std::fs::read_to_string(out.join("MANIFIESTO.jsonl")).unwrap();
+        let linea = man.lines().find(|l| l.contains("\"ruta\":\"mini.txt\"")).expect("mini.txt declarado");
+        assert!(linea.contains("\"estado\":\"parcial\""));
+        assert!(linea.contains("\"tamano\":5"));
+        assert!(linea.contains("{\"off\":0,\"len\":5,\"kind\":\"pending\"}"));
+        assert!(linea.contains("\"razon\""));
     }
 }
