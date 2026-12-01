@@ -744,6 +744,7 @@ mod tests {
             resume: false,
             max_temp: None,
             sync: None,
+            compare: None,
             ssd_wear_ok: false,
             block: crate::rescue::RESCUE_BLOCK_DEFAULT,
             retries: crate::rescue::RESCUE_RETRIES_DEFAULT,

@@ -47,8 +47,8 @@ use std::time::{Duration, Instant, SystemTime};
 use backup::{FileBackup, SectorBackup};
 use config::{format_disk_line, update_disklist};
 use engine::{
-    band_flag, prescan, resolve_sync, run, Cell, EngineOptions, EngineStats, ProblemKind, RunBuilder,
-    RunHooks, RunMode, SyncLevel, GRID_CELLS,
+    band_flag, prescan, resolve_compare, resolve_sync, run, Cell, EngineOptions, EngineStats,
+    ProblemKind, RunBuilder, RunHooks, RunMode, SyncLevel, GRID_CELLS,
 };
 use log::{format_asctime, format_hms, merge_logs, rotate_log_chain, write_log, DiskLog, Flag, Record};
 use smart::{print_status, query as smart_query, TemperatureGuard};
@@ -79,6 +79,7 @@ pub struct CommonOpts {
     pub resume: bool,  // retomar desde DISKn.state
     pub max_temp: Option<u64>, // umbral °C para el monitor SMART
     pub sync: Option<engine::SyncLevel>, // --sync; None = default del modo
+    pub compare: Option<bool>, // --compare on|off|auto; None = auto por medio
     pub ssd_wear_ok: bool,     // desbloquea regenerate en SSD 
     // Rescate (rescue): la ruta posicional pasa a ser la IMAGEN DESTINO.
     pub block: usize,                // sectores por bloque de la fase directa
@@ -192,6 +193,10 @@ fn usage() -> ! {
          \x20                    repair/refresh/regenerate/testwrite sobre medio;\n\
          \x20                    checkpoint en rescue (descarga SIEMPRE antes de\n\
          \x20                    comitar el mapfile)\n\
+         \x20 --compare L        comparar antes de escribir: off | on | auto.\n\
+         \x20                    Auto (default): ON solo en refresh/regenerate\n\
+         \x20                    sobre medio sólido detectado; OFF en repair\n\
+         \x20                    (escribir es el objetivo) y en la battery\n\
          \x20 testwrite          battery multi-patrón (00/AA/55/FF + restauración verificada):\n\
          \x20                    quirúrgica con --import-map (exige --backup o --allow-data-loss);\n\
          \x20                    en rango completo exige --backup o --allow-data-loss; nunca sobre\n\
@@ -379,6 +384,29 @@ fn sync_value(raw: &str) -> SyncLevel {
     }
 }
 
+/// Valor de `--compare`: on|off|auto. `auto` devuelve None para
+/// que el default lo resuelva `resolve_compare` según medio y modo.
+fn take_compare(args: &[String], i: &mut usize) -> Option<bool> {
+    *i += 1;
+    if *i >= args.len() {
+        eprintln!("error: --compare necesita valor (off|on|auto)");
+        std::process::exit(2);
+    }
+    compare_value(&args[*i])
+}
+
+fn compare_value(raw: &str) -> Option<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "on" => Some(true),
+        "off" => Some(false),
+        "auto" => None,
+        _ => {
+            eprintln!("error: valor inválido para --compare: {raw} (off|on|auto)");
+            std::process::exit(2);
+        }
+    }
+}
+
 fn take_latency(args: &[String], i: &mut usize) -> Option<[u64; 4]> {
     *i += 1;
     if *i >= args.len() {
@@ -425,6 +453,7 @@ pub(crate) fn parse_common(args: &[String]) -> CommonOpts {
         resume: false,
         max_temp: None,
         sync: None,
+        compare: None,
         ssd_wear_ok: false,
         block: rescue::RESCUE_BLOCK_DEFAULT,
         retries: rescue::RESCUE_RETRIES_DEFAULT,
@@ -486,6 +515,8 @@ pub(crate) fn parse_common(args: &[String]) -> CommonOpts {
             "--ssd-wear-ok" => o.ssd_wear_ok = true,
             "--sync" => o.sync = Some(take_sync(args, &mut i)),
             arg if arg.starts_with("--sync=") => o.sync = Some(sync_value(&arg[7..])),
+            "--compare" => o.compare = take_compare(args, &mut i),
+            arg if arg.starts_with("--compare=") => o.compare = compare_value(&arg[10..]),
             "--block" => o.block = take_num(args, &mut i, "--block").clamp(1, 65536) as usize,
             "--retry" => o.retries = take_num(args, &mut i, "--retry").clamp(1, 255) as u8,
             "--retry-wait" => o.retry_wait = take_num(args, &mut i, "--retry-wait").clamp(0, 3600),
@@ -2642,6 +2673,9 @@ pub(crate) fn process_run(
     opts.op_timeout = Duration::from_secs(o.timeout_secs);
     // el default lo fija el modo; `--sync` explícito manda.
     opts.sync = resolve_sync(mode, o.sync);
+    // --compare auto solo enciende en refresh/regenerate sobre
+    // medio sólido detectado.
+    opts.compare = resolve_compare(src.media(), mode, o.compare);
 
     // Red de seguridad: una pasada quirúrgica interrumpida NO se reanuda como
     // barrido continuo (el menú no trae plan). Barrer el rango volvería a leer
@@ -3110,6 +3144,12 @@ pub(crate) fn process_run(
             "{} unidades ya buenas (destino idéntico: se omitió la escritura física)",
             totals.already_good
         ));
+        if mode == RunMode::Repair {
+            // RF-9: honestidad por diseño — en repair omitir la
+            // escritura es contraproducente: no reescribir un sector pendiente
+            // no fuerza su remapeo.
+            say("aviso: en repair, escribir es el objetivo — la comparación previa saltó escrituras que el firmware debía recibir (no reescribir un sector pendiente NO fuerza su remapeo)".to_string());
+        }
     }
     if totals.sync_writes > 0 {
         // RF-6: coste REAL medido de las descargas en esta pasada.
@@ -3214,6 +3254,7 @@ mod tests {
             resume: false,
             max_temp: None,
             sync: None,
+            compare: None,
             ssd_wear_ok: false,
             block: rescue::RESCUE_BLOCK_DEFAULT,
             retries: rescue::RESCUE_RETRIES_DEFAULT,
@@ -3391,6 +3432,20 @@ mod tests {
         assert_eq!(o.sync, Some(engine::SyncLevel::Sector));
         let o = parse_common(&s(&["scan"]));
         assert_eq!(o.sync, None); // sin flag: el default lo resuelve el modo
+    }
+
+    #[test]
+    fn parse_compare_flag_auto_no_es_on() {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<String>>();
+        let o = parse_common(&s(&["refresh", "--compare", "on"]));
+        assert_eq!(o.compare, Some(true));
+        let o = parse_common(&s(&["refresh", "--compare=off"]));
+        assert_eq!(o.compare, Some(false));
+        // auto == no pedir nada: el default lo resuelve resolve_compare
+        let o = parse_common(&s(&["refresh", "--compare", "auto"]));
+        assert_eq!(o.compare, None);
+        let o = parse_common(&s(&["refresh"]));
+        assert_eq!(o.compare, None);
     }
 
     /// el id de registros sigue al número de unidad crudo

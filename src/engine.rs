@@ -116,7 +116,6 @@ pub fn resolve_sync(mode: RunMode, flag: Option<SyncLevel>) -> SyncLevel {
 
 /// Modo de medio NO rotacional (donde reescribir datos idénticos desgasta sin
 /// beneficio y la comparación previa protege).
-#[allow(dead_code)]
 pub fn media_is_solid(media: MediaKind) -> bool {
     matches!(media, MediaKind::Ssd)
 }
@@ -129,7 +128,7 @@ pub fn media_is_solid(media: MediaKind) -> bool {
 #[allow(dead_code)]
 pub fn resolve_compare(media: MediaKind, mode: RunMode, flag: Option<bool>) -> bool {
     if let Some(f) = flag {
-        return f;
+        return f; // un valor explícito manda siempre
     }
     match mode {
         RunMode::Refresh | RunMode::Regenerate => media_is_solid(media),
@@ -2388,6 +2387,26 @@ mod tests {
         assert_eq!(rep.stats.tested_ok, 1);
         assert_eq!(src.writes.len(), 5, "4 patrones + restauración, comparación no los toca");
         assert_eq!(rep.stats.already_good, 0);
+    }
+
+    // ---- matriz auto auto de --compare ----
+
+    #[test]
+    fn compare_auto_solo_en_solido_y_refresh_regenerate() {
+        // auto: ON solo en refresh/regenerate sobre medio sólido confirmado
+        assert!(resolve_compare(MediaKind::Ssd, RunMode::Refresh, None));
+        assert!(resolve_compare(MediaKind::Ssd, RunMode::Regenerate, None));
+        // rotacional o desconocido: OFF (honestidad: auto no supone)
+        assert!(!resolve_compare(MediaKind::Hdd, RunMode::Refresh, None));
+        assert!(!resolve_compare(MediaKind::Unknown, RunMode::Refresh, None));
+        assert!(!resolve_compare(MediaKind::Unknown, RunMode::Regenerate, None));
+        // repair: escribir es el objetivo; battery y scan: fuera
+        assert!(!resolve_compare(MediaKind::Ssd, RunMode::Repair, None));
+        assert!(!resolve_compare(MediaKind::Ssd, RunMode::TestWrite, None));
+        assert!(!resolve_compare(MediaKind::Ssd, RunMode::Scan, None));
+        // el valor explícito manda sobre el default, en ambos sentidos
+        assert!(resolve_compare(MediaKind::Hdd, RunMode::Repair, Some(true)));
+        assert!(!resolve_compare(MediaKind::Ssd, RunMode::Refresh, Some(false)));
     }
 
     #[test]
