@@ -2247,6 +2247,83 @@ pub(crate) fn fat32_layout_for(src: &mut dyn SectorSource) -> Result<Fat32Bpb, S
     parse_fat32_bpb(&sec0).ok_or("no hay BPB FAT32 válido en esta base".into())
 }
 
+// --------------------------------------------- $Bitmap y tramos reclamados --
+
+/// Sectores asignados según `$Bitmap` del volumen (bit = clúster en uso),
+/// residente o no residente. `None` si el volumen no tiene `$Bitmap` o sus
+/// datos no pueden leerse: el alcance de tallado se reduce entonces a
+/// pendientes ∪ `--where`, sin inventar un bitmap.
+// Consumido por el alcance de tallado en la tarea de cableo; mientras, la
+// gramática está completa pero sin uso en el build normal.
+#[allow(dead_code)]
+pub fn bitmap_alloc(
+    src: &mut dyn SectorSource,
+    layout: &NtfsBpb,
+    w: &MftWalk,
+) -> Option<Vec<(u64, u64)>> {
+    let e = w.entries.iter().find(|e| e.name == "$Bitmap")?;
+    let spc = layout.sectors_per_cluster.max(1) as u64;
+    let mut valor: Vec<u8> = Vec::new();
+    if e.resident {
+        let n = e.sectors.max(1) as usize;
+        let mut raw = vec![0u8; n * 512];
+        src.read_chunk(e.sector_start, n, &mut raw).ok()?;
+        let rec = parse_mft_record(e.number, &raw)?;
+        valor = rec.resident_bytes;
+    } else {
+        // lectura íntegra de sus runlists (lectura de oportunidad: solo
+        // alimenta el alcance del tallado, nunca la extracción guiada)
+        for r in &e.data_runs {
+            if r.hole || r.lcn < 0 {
+                return None; // $Bitmap sparse: no hay bitmap fiable
+            }
+            let len = (r.clusters * spc) as usize;
+            let mut buf = vec![0u8; len];
+            src.read_chunk(r.lcn as u64 * spc, len, &mut buf).ok()?;
+            valor.extend_from_slice(&buf);
+        }
+    }
+    if valor.is_empty() {
+        return None;
+    }
+    let mut out: Vec<(u64, u64)> = Vec::new();
+    for bit in 0..(valor.len() as u64) * 8 {
+        if valor[(bit / 8) as usize] & (1u8 << (bit % 8)) == 0 {
+            continue;
+        }
+        let sec = bit.checked_mul(spc)?;
+        if let Some(last) = out.last_mut() {
+            if last.0.saturating_add(last.1) == sec {
+                last.1 += spc;
+                continue;
+            }
+        }
+        out.push((sec, spc));
+    }
+    Some(out)
+}
+
+/// Sectores que el recorrido ya reclama (registros y runlists de cada
+/// entrada), fusionados y ordenados: lo que la guía «tiene con dueño» y el
+/// tallado automático no debe pisar.
+#[allow(dead_code)]
+pub fn claimed_runs(w: &MftWalk, layout: &NtfsBpb) -> Vec<(u64, u64)> {
+    let spc = layout.sectors_per_cluster.max(1) as u64;
+    let mut ranges: Vec<(u64, u64)> = Vec::new();
+    for e in &w.entries {
+        if e.sectors > 0 {
+            ranges.push((e.sector_start, e.sectors));
+        }
+        for r in &e.data_runs {
+            if r.hole || r.lcn < 0 {
+                continue; // un hueco sparse no reclama sectores
+            }
+            ranges.push((r.lcn as u64 * spc, r.clusters * spc));
+        }
+    }
+    crate::carve::merge_ranges(ranges)
+}
+
 fn cmd_ls(a: &FsArgs) -> ExitCode {
     let (label, mut src) = match open_ro(a) {
         Ok(v) => v,
@@ -3672,6 +3749,94 @@ pub(crate) mod tests {
         let idx = |n: &str| w.entries.iter().position(|e| e.name == n).unwrap();
         assert_eq!(w.entries[idx("HOLA.TXT")].map_status, "pendiente");
         assert_eq!(w.entries[idx("LEEME.TXT")].map_status, "terminado");
+    }
+
+    // ---- Spec 004 T15: $Bitmap y tramos reclamados ----------------------------
+
+    fn walk_de(entries: Vec<MftEntry>) -> MftWalk {
+        MftWalk {
+            entries,
+            mft_start: 16,
+            mft_sectors: 12,
+            records_scanned: 6,
+            records_bad: 0,
+            window_reads_failed: 0,
+            truncated: false,
+            mirror_limit: 4,
+        }
+    }
+
+    #[test]
+    fn bitmap_alloc_decode_asigna_tramos_sin_inventar() {
+        let (mem, layout) = mini_imagen(); // spc = 8 en el fixture
+        let mut data = mem.data;
+        let rec = rec_bytes(1, &[resident_data_attr(&[0x9C, 0x04])]);
+        data[100 * 512..100 * 512 + 1024].copy_from_slice(&rec);
+        let mut src = Mem { data };
+        let w = walk_de(vec![MftEntry {
+            number: 64,
+            name: "$Bitmap".into(),
+            parent: None,
+            is_directory: false,
+            deleted: false,
+            real_size: 2,
+            sector_start: 100,
+            sectors: 2,
+            map_status: "terminado",
+            fixups_ok: true,
+            data_runs: Vec::new(),
+            resident: true,
+            source: "primario",
+        }]);
+        // bits 2,3,4,7,10 con spc 8 ⇒ tramos de sectores fusionados.
+        let got = bitmap_alloc(&mut src, &layout, &w).expect("$Bitmap residente legible");
+        assert_eq!(got, vec![(16, 24), (56, 8), (80, 8)]);
+        // sin $Bitmap no hay bitmap: None, nada se inventa.
+        let w2 = walk_de(Vec::new());
+        assert!(bitmap_alloc(&mut src, &layout, &w2).is_none());
+    }
+
+    #[test]
+    fn claimed_runs_cubre_registros_y_runlists() {
+        let (_, layout) = mini_imagen(); // spc = 8
+        let w = walk_de(vec![
+            MftEntry {
+                number: 64,
+                name: "a".into(),
+                parent: None,
+                is_directory: false,
+                deleted: false,
+                real_size: 0,
+                sector_start: 100,
+                sectors: 2,
+                map_status: "terminado",
+                fixups_ok: true,
+                data_runs: vec![
+                    Run { clusters: 3, lcn: 20, hole: false },
+                    Run { clusters: 1, lcn: 8, hole: false },
+                    Run { clusters: 1, lcn: -1, hole: true },
+                ],
+                resident: false,
+                source: "primario",
+            },
+            MftEntry {
+                number: 65,
+                name: "b".into(),
+                parent: None,
+                is_directory: false,
+                deleted: false,
+                real_size: 0,
+                sector_start: 101,
+                sectors: 2,
+                map_status: "terminado",
+                fixups_ok: true,
+                data_runs: vec![Run { clusters: 1, lcn: 30, hole: false }],
+                resident: false,
+                source: "primario",
+            },
+        ]);
+        // registros 100..103 fusionados; runs lcn*8; el hueco sparse no reclama.
+        assert_eq!(claimed_runs(&w, &layout), vec![(64, 8), (100, 3), (160, 24), (240, 8)]);
     }
 }
 

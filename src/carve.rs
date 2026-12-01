@@ -365,6 +365,136 @@ pub struct CarveObject {
 /// Resultado de escaneo de un chunk: (índice de chunk, hits o error).
 type ChunkResult = (u64, Result<Vec<Hit>, String>);
 
+// ------------------------------------------------ alcance del tallado -------
+
+/// Fusiona tramos (ordenados por inicio): solapes y contiguos se unen.
+pub fn merge_ranges(mut rs: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    rs.sort_unstable();
+    let mut out: Vec<(u64, u64)> = Vec::new();
+    for (s, l) in rs {
+        if l == 0 {
+            continue;
+        }
+        if let Some(last) = out.last_mut() {
+            if s <= last.0.saturating_add(last.1) {
+                last.1 = last.1.max(s + l - last.0);
+                continue;
+            }
+        }
+        out.push((s, l));
+    }
+    out
+}
+
+/// Quita `cuts` de `rs` (ambas fusionadas y ordenadas).
+fn subtract(rs: &[(u64, u64)], cuts: &[(u64, u64)]) -> Vec<(u64, u64)> {
+    let mut out: Vec<(u64, u64)> = Vec::new();
+    for &(s, l) in rs {
+        let (mut cur, end) = (s, s.saturating_add(l));
+        for &(cs, cl) in cuts {
+            let ce = cs.saturating_add(cl);
+            if ce <= cur {
+                continue;
+            }
+            if cs >= end {
+                break;
+            }
+            if cs > cur {
+                out.push((cur, cs - cur));
+            }
+            cur = ce;
+            if cur >= end {
+                break;
+            }
+        }
+        if cur < end {
+            out.push((cur, end - cur));
+        }
+    }
+    out
+}
+
+/// Sectores pendientes del mapfile: fallidos, agotados y sin mapear,
+/// recortados al dominio y fusionados.
+pub fn pending_ranges(map: &crate::mapfile::MapFile) -> Vec<(u64, u64)> {
+    let mut out: Vec<(u64, u64)> = Vec::new();
+    let mut pos = 0u64;
+    for e in map.entries() {
+        let end = e.start.saturating_add(e.len).min(map.sector_count);
+        if e.start > pos {
+            out.push((pos, e.start - pos)); // hueco sin mapear
+        }
+        if e.status != crate::mapfile::MapStatus::Good && end > pos {
+            out.push((pos.max(e.start), end - pos.max(e.start)));
+        }
+        pos = pos.max(end);
+    }
+    if pos < map.sector_count {
+        out.push((pos, map.sector_count - pos));
+    }
+    merge_ranges(out)
+}
+
+/// Alcance `--carve auto`: asignado-sin-dueño (bitmap menos tramos
+/// reclamados) ∪ pendientes del mapfile ∪ `--where`.
+pub fn scope_auto(
+    map: &crate::mapfile::MapFile,
+    bitmap: &[(u64, u64)],
+    claimed: &[(u64, u64)],
+    where_: &[(u64, u64)],
+) -> Vec<(u64, u64)> {
+    let mut rs = subtract(&merge_ranges(bitmap.to_vec()), &merge_ranges(claimed.to_vec()));
+    rs.extend(pending_ranges(map));
+    let total = map.sector_count;
+    for &(s, l) in where_ {
+        let s = s.min(total);
+        if s < total {
+            rs.push((s, (s.saturating_add(l)).min(total) - s));
+        }
+    }
+    merge_ranges(rs)
+}
+
+/// Modo de tallado (`--carve off|auto|full`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CarveMode {
+    Off,
+    Auto,
+    Full,
+}
+
+impl CarveMode {
+    pub fn parse(s: &str) -> Option<CarveMode> {
+        match s {
+            "off" => Some(CarveMode::Off),
+            "auto" => Some(CarveMode::Auto),
+            "full" => Some(CarveMode::Full),
+            _ => None,
+        }
+    }
+}
+
+/// Tramos a tallar según el modo: nada, el autoalcance o la imagen entera.
+pub fn carve_scope(
+    mode: CarveMode,
+    map: &crate::mapfile::MapFile,
+    bitmap: &[(u64, u64)],
+    claimed: &[(u64, u64)],
+    where_: &[(u64, u64)],
+) -> Vec<(u64, u64)> {
+    match mode {
+        CarveMode::Off => Vec::new(),
+        CarveMode::Full => {
+            if map.sector_count > 0 {
+                vec![(0, map.sector_count)]
+            } else {
+                Vec::new()
+            }
+        }
+        CarveMode::Auto => scope_auto(map, bitmap, claimed, where_),
+    }
+}
+
 /// Convierte hits en objetos sin solaparse entre sí:
 /// - pie propio (misma firma) ⇒ cierra en el fin del pie, si cae dentro de max;
 /// - si no hay pie, cierra en el siguiente hit (cualquier firma) o en
@@ -590,5 +720,34 @@ mod tests {
         let r = scan_hits(&read, &auto, 0, 1000, 16, 2);
         assert!(r.is_err());
         assert!(r.unwrap_err().contains("medio herido"));
+    }
+
+    // ---- T15: alcance --carve auto -------------------------------------------
+
+    #[test]
+    fn scope_auto_suma_asignado_sin_dueno_pendientes_y_where() {
+        use crate::mapfile::{MapFile, MapStatus};
+        let mut map = MapFile::new(100);
+        map.set(0, 40, MapStatus::Good, 0);
+        map.set(40, 5, MapStatus::Failed, 0);
+        map.set(50, 2, MapStatus::Scraped, 0);
+        map.set(52, 48, MapStatus::Good, 0); // hueco 45..50: sin mapear
+        let bitmap = vec![(10, 10), (60, 10)];
+        let claimed = vec![(0, 40)];
+        let where_ = vec![(95, 10)];
+        // (10,10) está reclamado por la guía; pendientes 40..52 (fallido +
+        // hueco + agotado, fusionados); (60,10) asignado sin dueño; --where
+        // recortado al dominio.
+        let got = scope_auto(&map, &bitmap, &claimed, &where_);
+        assert_eq!(got, vec![(40, 12), (60, 10), (95, 5)]);
+        // off y full respetados de oficio.
+        assert!(carve_scope(CarveMode::Off, &map, &bitmap, &claimed, &where_).is_empty());
+        assert_eq!(
+            carve_scope(CarveMode::Full, &map, &bitmap, &claimed, &where_),
+            vec![(0, 100)]
+        );
+        // auto con bitmap vacío (p. ej. FAT32): pendientes ∪ --where, sin inventar.
+        let got2 = scope_auto(&map, &[], &claimed, &where_);
+        assert_eq!(got2, vec![(40, 12), (95, 5)]);
     }
 }
