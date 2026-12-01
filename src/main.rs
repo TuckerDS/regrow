@@ -3103,6 +3103,21 @@ pub(crate) fn process_run(
             totals.healthy_skipped
         ));
     }
+    if totals.already_good > 0 {
+        // RF-4: escrituras omitidas porque el destino ya contenía
+        // exactos esos bytes — sin fingir escritura ni registro.
+        say(format!(
+            "{} unidades ya buenas (destino idéntico: se omitió la escritura física)",
+            totals.already_good
+        ));
+    }
+    if totals.sync_writes > 0 {
+        // RF-6: coste REAL medido de las descargas en esta pasada.
+        say(format!(
+            "durabilidad: {} descargas ({} ms de coste medido)",
+            totals.sync_writes, totals.sync_ms
+        ));
+    }
     if totals.backed_up > 0 {
         say(format!(
             "{} sectores respaldados antes de reescribir",

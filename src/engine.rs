@@ -2331,4 +2331,89 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    // ---- comparar antes de escribir + contador ya-bueno ----
+
+    #[test]
+    fn write_decision_igualdad_minima_y_longitud() {
+        let a = [1u8; 8];
+        assert_eq!(write_decision(&a, &a), WriteCall::AlreadyGood);
+        let mut b = a;
+        b[3] = 2;
+        assert_eq!(write_decision(&a, &b), WriteCall::Write);
+        assert_eq!(write_decision(&a[..4], &a), WriteCall::Write); // longitudes distintas
+    }
+
+    #[test]
+    fn compare_omite_escrituras_identidas_y_cuenta_ya_buena() {
+        // regenerate reescribe el contenido leído: con compare, todo destino
+        // idéntico se omite sin fingir escritura ni registro.
+        let mut src = MockSource::new(8);
+        let mut o = fast_opts(RunMode::Regenerate, 0, 8);
+        o.compare = true;
+        let rep = run(&mut src, &o, hooks_empty(), collect());
+        assert!(src.writes.is_empty(), "RF-4: destino idéntico → cero escrituras físicas");
+        assert_eq!(rep.stats.already_good, 8);
+        assert_eq!(rep.stats.regenerated_ok, 0, "no se finge regeneración");
+        assert!(
+            rep.records.iter().all(|r| r.flag == Flag::S || r.flag == Flag::L),
+            "sin registros fingidos: solo los bordes S/L"
+        );
+    }
+
+    #[test]
+    fn compare_off_escribe_lo_que_compare_on_omite() {
+        let mut src = MockSource::new(8);
+        let rep_off = run(&mut src, &fast_opts(RunMode::Regenerate, 0, 8), hooks_empty(), collect());
+        assert_eq!(src.writes.len(), 8);
+        assert_eq!(rep_off.stats.already_good, 0);
+
+        let mut src2 = MockSource::new(8);
+        let mut o2 = fast_opts(RunMode::Regenerate, 0, 8);
+        o2.compare = true;
+        let rep2 = run(&mut src2, &o2, hooks_empty(), collect());
+        assert!(src2.writes.is_empty());
+        assert_eq!(rep2.stats.already_good, 8);
+    }
+
+    #[test]
+    fn battery_jamas_se_compara() {
+        // Invariante : la battery escribe sus 4 patrones siempre;
+        // comparar antes de escribir destruiría su propósito.
+        let mut src = MockSource::new(10);
+        let mut o = fast_opts(RunMode::TestWrite, 5, 6);
+        o.ranges = Some(vec![(5, 6)]);
+        o.compare = true;
+        let rep = run(&mut src, &o, hooks_empty(), collect());
+        assert_eq!(rep.stats.tested_ok, 1);
+        assert_eq!(src.writes.len(), 5, "4 patrones + restauración, comparación no los toca");
+        assert_eq!(rep.stats.already_good, 0);
+    }
+
+    #[test]
+    fn integration_compare_sobre_fichero_no_reescribe_identicos() {
+        // Segunda re-pasada idempotente sobre el mismo fichero: la primera
+        // regenera (comparación off); la segunda, con compare, no escribe nada.
+        let dir = std::env::temp_dir().join("regrow-compare-int");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("img-cmp.bin");
+        std::fs::write(&path, vec![0xABu8; 4 * SECTOR_SIZE]).unwrap();
+        {
+            let mut img = crate::source::FileImage::open_rw(&path).unwrap();
+            let rep = run(&mut img, &fast_opts(RunMode::Regenerate, 0, 4), hooks_empty(), collect());
+            assert_eq!(rep.stats.regenerated_ok, 4);
+        }
+        {
+            let mut img = crate::source::FileImage::open_rw(&path).unwrap();
+            let mut o = fast_opts(RunMode::Regenerate, 0, 4);
+            o.compare = true;
+            let rep = run(&mut img, &o, hooks_empty(), collect());
+            assert_eq!(rep.stats.already_good, 4);
+            assert_eq!(rep.stats.regenerated_ok, 0);
+        }
+        // el fichero sigue con su contenido
+        let bytes = std::fs::read(&path).unwrap();
+        assert!(bytes.iter().all(|&b| b == 0xAB));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
