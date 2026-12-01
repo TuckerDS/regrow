@@ -14,6 +14,8 @@ use crate::fsops::{
 use crate::mapfile::{MapEntry, MapFile, MapStatus};
 use crate::source::{FileImage, SectorSource};
 
+pub(crate) mod namer;
+
 pub fn cli_recover(args: &[String]) -> ExitCode {
     if args.is_empty() || matches!(args[0].as_str(), "help" | "--help" | "-h") {
         return usage_recover();
