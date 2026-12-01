@@ -927,6 +927,56 @@ mod tests {
         }
     }
 
+    #[test]
+    fn regen_completa_el_objeto_en_el_mismo_out_con_el_mismo_id() {
+        let dir = dir_tmp("regen");
+        let (mut mem, _) = mini_imagen();
+        for s in 80..112 {
+            mem.data[s * 512..s * 512 + 512].fill(0xA5);
+        }
+        let img = dir.join("img.raw");
+        std::fs::write(&img, &mem.data).unwrap();
+        let mp1 = dir.join("m1.map");
+        let mut map1 = mini_mapa();
+        map1.set(80, 3, MapStatus::Good, 0); // hola herido: solo 3 sectores confirmados
+        map1.save(&mp1).unwrap(); // hola herido
+        let mut map2 = mini_mapa();
+        map2.set(80, 32, MapStatus::Good, 0); // el operativo completó el tramo
+        let mp2 = dir.join("m2.map");
+        map2.save(&mp2).unwrap();
+        let out = dir.join("out");
+        let run = |mp: &PathBuf| {
+            let code = cli_recover(&[
+                img.to_string_lossy().into_owned(),
+                "--map".into(),
+                mp.to_string_lossy().into_owned(),
+                "--out".into(),
+                out.to_string_lossy().into_owned(),
+            ]);
+            assert_eq!(code, ExitCode::SUCCESS);
+            std::fs::read_to_string(out.join("MANIFIESTO.jsonl")).unwrap()
+        };
+        let id_de = |man: &str| -> String {
+            let l = man.lines().find(|l| l.contains("\"ruta\":\"hola.txt\"")).unwrap();
+            let i = l.find("\"id\":\"").unwrap() + 6;
+            l[i..].split('"').next().unwrap().to_string()
+        };
+        // Pasada 1: parcial — mitad confirmada, mitad en ceros.
+        let man1 = run(&mp1);
+        let h1 = std::fs::read(out.join("hola.txt")).unwrap();
+        assert!(h1[..1536].iter().all(|b| *b == 0xA5));
+        assert!(h1[1536..].iter().all(|b| *b == 0));
+        // Pasada 2 sobre el mismo --out: el fichero se completa en el sitio.
+        let man2 = run(&mp2);
+        let h2 = std::fs::read(out.join("hola.txt")).unwrap();
+        assert!(h2.iter().all(|b| *b == 0xA5));
+        // El vínculo de versiones es el ID: mismo objeto, estado nuevo.
+        assert_eq!(id_de(&man1), id_de(&man2));
+        let l2 = man2.lines().find(|l| l.contains("\"ruta\":\"hola.txt\"")).unwrap();
+        assert!(l2.contains("\"estado\":\"completo\""));
+        assert!(l2.contains("\"huecos\":0"));
+    }
+
     // ---- T9: DFXML de recuperación -------------------------------------------
 
     #[test]
