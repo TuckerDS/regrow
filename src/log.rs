@@ -1083,3 +1083,175 @@ pub fn write_log(path: &std::path::Path, hlog: &DiskLog) -> std::io::Result<()> 
     std::fs::write(path, hlog.render())?;
     Ok(())
 }
+
+// ------------------------------------------------------------------ journal --
+
+/// Cola de registros de una pasada EN CURSO, resistente a cortes duros. Append
+/// puro al estilo del cuerpo del log (`<sector>=<FLAG><run>` por línea, CRLF),
+/// sin cabecera ni pie: el journal no es un registro, es lo ya medido que
+/// todavía no ha llegado a un `.LOG`. Cada vuelco termina en `sync_all`: lo que
+/// el journal declara está escrito en el medio antes de seguir avanzando.
+pub struct LogJournal {
+    path: std::path::PathBuf,
+}
+
+impl LogJournal {
+    pub fn new(path: impl Into<std::path::PathBuf>) -> Self {
+        Self {
+            path: path.into(),
+        }
+    }
+
+    /// Ruta del journal de una unidad: `DISKn.journal` junto a su `.LOG`.
+    pub fn journal_path(log_dir: &std::path::Path, unit: u32) -> std::path::PathBuf {
+        log_dir.join(format!("DISK{unit}.journal"))
+    }
+
+    pub fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+
+    /// ¿Hay journal con algo que recuperar?
+    pub fn exists(&self) -> bool {
+        self.path.is_file()
+    }
+
+    /// Append de records ya cerrados + descarga forzosa. Nunca reescribe lo
+    /// escrito: un journal no puede perder lo que otro proceso declaró.
+    pub fn append(&mut self, records: &[Record]) -> std::io::Result<()> {
+        if records.is_empty() {
+            return Ok(());
+        }
+        if let Some(dir) = self.path.parent() {
+            if !dir.as_os_str().is_empty() {
+                std::fs::create_dir_all(dir)?;
+            }
+        }
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)?;
+        let mut buf = Vec::with_capacity(records.len() * 24);
+        for r in records {
+            buf.extend_from_slice(r.render_line().as_bytes());
+            buf.extend_from_slice(b"\r\n");
+        }
+        f.write_all(&buf)?;
+        f.sync_all()?;
+        Ok(())
+    }
+
+    /// Lectura tolerante: la última línea truncada (un corte a media escritura)
+    /// se descarta y solo ella; lo anterior se conserva. Una línea inválida en
+    /// medio corta la lectura: nada de lo posterior es fiable.
+    pub fn read_records(&self) -> std::io::Result<Vec<Record>> {
+        let bytes = match std::fs::read(&self.path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e),
+        };
+        let mut out = Vec::new();
+        let mut pos = 0usize;
+        while let Some(nl) = find(&bytes, b"\r\n", pos) {
+            match DiskLog::parse_record(&bytes[pos..nl]) {
+                Some(Some(rec)) => out.push(rec),
+                _ => break,
+            }
+            pos = nl + 2;
+        }
+        Ok(out)
+    }
+
+    /// Quita el journal (la pasada ya lo volcó a su `.LOG`). No-op si no existe.
+    pub fn remove(&self) -> std::io::Result<()> {
+        match std::fs::remove_file(&self.path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+#[cfg(test)]
+mod journal_tests {
+    use super::*;
+
+    fn dir_for(tag: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!(
+            "regrow_journal_{}_{}",
+            tag,
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn journal_append_y_lectura_conservan_la_gramatica() {
+        let d = dir_for("round");
+        let mut j = LogJournal::new(LogJournal::journal_path(&d, 3));
+        assert!(!j.exists(), "sin vuelcos no hay journal");
+        j.append(&[Record { sector: 0, flag: Flag::B, run: 4 }]).unwrap();
+        j.append(&[
+            Record { sector: 100, flag: Flag::R, run: 2 },
+            Record { sector: 200, flag: Flag::T, run: 1 },
+        ])
+        .unwrap();
+        // Gramática de cuerpo, una línea por record, CRLF, sin cabecera ni pie.
+        let raw = std::fs::read(j.path()).unwrap();
+        assert_eq!(raw, b"0=B4\r\n100=R2\r\n200=T1\r\n");
+        assert_eq!(
+            j.read_records().unwrap(),
+            vec![
+                Record { sector: 0, flag: Flag::B, run: 4 },
+                Record { sector: 100, flag: Flag::R, run: 2 },
+                Record { sector: 200, flag: Flag::T, run: 1 },
+            ]
+        );
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn journal_descarta_la_ultima_linea_truncada_y_nada_mas() {
+        let d = dir_for("trunc");
+        let p = LogJournal::journal_path(&d, 4);
+        // Un corte duro dejó la última escritura a medias (le falta el CRLF).
+        std::fs::write(&p, b"0=S1\r\n10=B7\r\n40=X2\r\n4096=B1").unwrap();
+        let j = LogJournal::new(&p);
+        assert_eq!(
+            j.read_records().unwrap(),
+            vec![
+                Record { sector: 0, flag: Flag::S, run: 1 },
+                Record { sector: 10, flag: Flag::B, run: 7 },
+                Record { sector: 40, flag: Flag::X, run: 2 },
+            ],
+            "se perdió algo anterior a la línea truncada"
+        );
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn journal_tolerante_no_inventa_nada_tras_una_linea_rota() {
+        let d = dir_for("rota");
+        let p = LogJournal::journal_path(&d, 5);
+        std::fs::write(&p, b"0=B1\r\n basura \r\n9=B1\r\n").unwrap();
+        let got = LogJournal::new(&p).read_records().unwrap();
+        assert_eq!(got, vec![Record { sector: 0, flag: Flag::B, run: 1 }]);
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn journal_remove_es_idempotente_y_sin_archivo_lee_vacio() {
+        let d = dir_for("remove");
+        let mut j = LogJournal::new(LogJournal::journal_path(&d, 6));
+        assert!(j.read_records().unwrap().is_empty(), "no hay archivo: no hay records");
+        j.remove().unwrap(); // no-op si no existe
+        j.append(&[Record { sector: 1, flag: Flag::X, run: 1 }]).unwrap();
+        j.remove().unwrap();
+        assert!(!j.exists());
+        j.remove().unwrap();
+        std::fs::remove_dir_all(&d).ok();
+    }
+}
