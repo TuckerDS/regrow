@@ -32,15 +32,46 @@ pub fn cli_recover(args: &[String]) -> ExitCode {
             return rec_err(e);
         }
     }
-    let map = match MapFile::load(&a.map) {
+    crate::tui::clear_interrupted();
+    extract_run(
+        &RunCtx {
+            img: &a.image,
+            mp: &a.map,
+            out: &a.out,
+            man: &man_path,
+            dfx: &dfx_path,
+            partition: a.partition,
+            max_entries: a.max_entries,
+        },
+        &|| crate::tui::interrupted(),
+    )
+}
+
+/// Contexto de una corrida de recuperación (paths + opciones).
+struct RunCtx<'a> {
+    img: &'a Path,
+    mp: &'a Path,
+    out: &'a Path,
+    man: &'a Path,
+    dfx: &'a Path,
+    partition: Option<usize>,
+    max_entries: usize,
+}
+
+/// Pipeline completo sobre la imagen: abrir→caminar→extraer→comitar.
+/// `interrupt` es el hook de aborto (la CLI usa la señal real; los tests
+/// inyectan el suyo). El aborto limpio (RF-12): se termina el objeto en
+/// curso, nada queda a medias y manifiesto+DFXML se comitan con lo REAL.
+fn extract_run(ctx: &RunCtx, interrupt: &dyn Fn() -> bool) -> ExitCode {
+    let map = match MapFile::load(ctx.mp) {
         Ok(m) => m,
         Err(e) => return rec_err(e),
     };
-    let mut src = match FileImage::open_ro(&a.image) {
+    let mut src = match FileImage::open_ro(ctx.img) {
         Ok(s) => Box::new(s) as Box<dyn SectorSource>,
-        Err(e) => return rec_err(format!("error abriendo {}: {e}", a.image.display())),
+        Err(e) => return rec_err(format!("error abriendo {}: {e}", ctx.img.display())),
     };
-    let base = match a.partition {
+    let base = match ctx.partition {
         Some(n) => match partition_base(&mut *src, n) {
             Ok(b) => b,
             Err(e) => return rec_err(e),
@@ -52,28 +83,33 @@ pub fn cli_recover(args: &[String]) -> ExitCode {
         Ok(l) => l,
         Err(e) => return rec_err(e),
     };
-    let w = match walk_mft_merged(&mut view, Some(&map), &layout, a.max_entries) {
+    let w = match walk_mft_merged(&mut view, Some(&map), &layout, ctx.max_entries) {
         Ok(w) => w,
         Err(e) => return rec_err(e),
     };
     let ovs = entry_overlap(&w, &layout, &map);
-    if let Err(e) = fs::create_dir_all(&a.out) {
-        return rec_err(format!("no se puede crear --out {}: {e}", a.out.display()));
+    if let Err(e) = fs::create_dir_all(ctx.out) {
+        return rec_err(format!("no se puede crear --out {}: {e}", ctx.out.display()));
     }
     let mut objs: Vec<ObjRecord> = Vec::new();
-    if let Err(e) = extract_guided(&mut view, &map, &w, &ovs, &a.out, &mut objs) {
-        return rec_err(e);
-    }
-    // checkpoint: manifiesto y DFXML se comitan al cerrar (tmp+fsync+rename).
+    let aborted = match extract_guided(&mut view, &map, &w, &ovs, ctx.out, &mut objs, interrupt) {
+        Ok(a) => a,
+        Err(e) => return rec_err(e),
+    };
+    // checkpoint: manifiesto y DFXML se comitan al cerrar (tmp+fsync+rename),
+    // también cuando el cierre fue por interrupción — con los estados reales.
     let jsonl = objs.iter().map(manifest_line).collect::<Vec<_>>().join("\n");
-    if let Err(e) = write_atomic(&man_path, jsonl.as_bytes())
-        .and_then(|()| write_atomic(&dfx_path, dfxml_recover(&a.image.to_string_lossy(), &objs).as_bytes()))
+    if let Err(e) = write_atomic(ctx.man, jsonl.as_bytes())
+        .and_then(|()| write_atomic(ctx.dfx, dfxml_recover(&ctx.img.to_string_lossy(), &objs).as_bytes()))
     {
         return rec_err(e);
     }
     // checkpoint: la estructura de --out queda duradera al cerrar.
-    if let Ok(d) = fs::File::open(&a.out) {
+    if let Ok(d) = fs::File::open(ctx.out) {
         let _ = d.sync_all();
+    }
+    if aborted {
+        eprintln!("aviso: interrupción pedida; la recuperación se detuvo limpio: lo obtenido está comitado y es reanudable (mismos IDs al reprocesar)");
     }
     ExitCode::SUCCESS
 }
@@ -90,15 +126,21 @@ fn extract_guided(
     ovs: &[crate::fsops::EntryOverlap],
     out: &Path,
     objs: &mut Vec<ObjRecord>,
-) -> Result<(), String> {
+    interrupt: &dyn Fn() -> bool,
+) -> Result<bool, String> {
     let mut usados: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut dirs = 0usize;
     let mut extraidos = 0usize;
     let mut completos = 0usize;
     let mut pospuestos = 0usize;
     let mut huecos = 0usize;
+    let mut aborted = false;
     let mapa = SortedMap::new(map);
     for (ov, e) in ovs.iter().zip(w.entries.iter()) {
+        if interrupt() {
+            aborted = true; // el objeto anterior ya terminó; ninguno empieza herido
+            break;
+        }
         let mut rel = path_of(w, ov.idx).trim_start_matches('/').to_string();
         if rel.is_empty() {
             continue; // la raíz es --out mismo
@@ -235,7 +277,7 @@ fn extract_guided(
     if w.truncated {
         eprintln!("aviso: recorrido truncado en {} entradas (--max-entries)", w.entries.len());
     }
-    Ok(())
+    Ok(aborted)
 }
 
 /// $DATA residente: si el registro está sano, el valor se vuelca desde él;
@@ -975,6 +1017,59 @@ mod tests {
         let l2 = man2.lines().find(|l| l.contains("\"ruta\":\"hola.txt\"")).unwrap();
         assert!(l2.contains("\"estado\":\"completo\""));
         assert!(l2.contains("\"huecos\":0"));
+    }
+
+    // ---- T11: aborto limpio -------------------------------------------------
+
+    #[test]
+    fn interrupcion_comita_lo_real_y_no_deja_ficheros_a_medias() {
+        let dir = dir_tmp("aborto");
+        let (mut mem, _) = mini_imagen();
+        for s in 80..112 {
+            mem.data[s * 512..s * 512 + 512].fill(0xA5);
+        }
+        let img = dir.join("img.raw");
+        std::fs::write(&img, &mem.data).unwrap();
+        let mut map = mini_mapa();
+        map.set(80, 32, MapStatus::Good, 0);
+        let mp = dir.join("m.map");
+        map.save(&mp).unwrap();
+        let out = dir.join("out");
+        // Hook de prueba: dejar pasar solo el primer objeto del walk.
+        let hits = std::cell::Cell::new(0u32);
+        let hook = || {
+            hits.set(hits.get() + 1);
+            hits.get() > 1
+        };
+        let res = extract_run(
+            &RunCtx {
+                img: &img,
+                mp: &mp,
+                out: &out,
+                man: &out.join("MANIFIESTO.jsonl"),
+                dfx: &out.join("MANIFIESTO.xml"),
+                partition: None,
+                max_entries: 100_000,
+            },
+            &hook,
+        );
+        assert_eq!(res, ExitCode::SUCCESS);
+        // El primer objeto quedó completo; el segundo, ni empezado.
+        let man = std::fs::read_to_string(out.join("MANIFIESTO.jsonl")).expect("manifiesto comitado");
+        let objs = man.lines().count();
+        assert_eq!(objs, 1);
+        assert!(man.contains("\"ruta\":\"$MFT\""));
+        assert!(!out.join("hola.txt").exists());
+        // El DFXML también refleja lo real (un solo fileobject).
+        let xml = std::fs::read_to_string(out.join("MANIFIESTO.xml")).unwrap();
+        assert_eq!(xml.matches("<fileobject>").count(), 1);
+        // Ningún residuo temporal en ningún nivel.
+        let tmp = std::fs::read_dir(&out)
+            .unwrap()
+            .filter_map(|d| d.ok().map(|d| d.file_name().to_string_lossy().into_owned()))
+            .filter(|n| n.starts_with(".tmp"))
+            .count();
+        assert_eq!(tmp, 0);
     }
 
     // ---- T9: DFXML de recuperación -------------------------------------------
