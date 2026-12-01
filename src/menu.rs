@@ -929,6 +929,30 @@ mod tests {
         fs::remove_dir_all(&dir).ok();
     }
 
+    /// La ruta del menú comparte el cierre de la pasada con el CLI: absorbe la
+    /// cola de registros que dejó un corte duro y la retira.
+    #[test]
+    fn menu_absorbe_la_cola_de_un_corte_duro() {
+        let dir = temp_dir("journal");
+        let img = dir.join("img.raw");
+        fs::write(&img, vec![0xA5u8; 16 * 512]).unwrap();
+        let o = opts(img, &dir, 80);
+        fs::create_dir_all(&o.log_dir).unwrap();
+        fs::write(o.log_dir.join("DISK80.journal"), b"4=B2\r\n9=R1\r\n").unwrap();
+        // 2 = escanear; rango por defecto; 6 = salir.
+        let mut input = std::io::Cursor::new(b"2\n\n\n6\n");
+        let code = run_with(&mut input, &o);
+        assert_eq!(code, ExitCode::SUCCESS);
+        let t = fs::read_to_string(o.log_dir.join("DISK80.LOG")).unwrap();
+        assert!(t.contains("4=B2"), "el menú perdió lo recuperado: {t}");
+        assert!(t.contains("9=R1"), "se perdió el sector recuperado: {t}");
+        assert!(
+            !o.log_dir.join("DISK80.journal").exists(),
+            "la cola sigue suelta después de volcada al .LOG"
+        );
+        fs::remove_dir_all(&dir).ok();
+    }
+
     #[test]
     fn menu_regenerate_declinado_no_escribe() {
         let dir = temp_dir("regen");
