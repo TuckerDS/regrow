@@ -907,6 +907,13 @@ pub fn run<S: SectorSource + ?Sized>(
     let mut last_ui = Instant::now();
     let mut last_flush = Instant::now();
 
+    // Escritura bulk (solo `regenerate`: los quirúrgicos miden sector a
+    // sector). El búfer acumula la corrida y `bulk_commit_boundary` manda: el
+    // checkpoint jamás declara un sector que aún no está volcado.
+    let bulk_on = bulk_write_enabled(opts.mode, opts.sync);
+    let mut bulk = BulkWriter::new();
+    let mut bulk_prob: Vec<bool> = Vec::new(); // problemático por sector encolado
+
     // Par S/L de bordes: 0=S1 … fin=L1 (L se omite si el pase se aborta).
     records.push(Record {
         sector: opts.start,
@@ -1100,11 +1107,12 @@ pub fn run<S: SectorSource + ?Sized>(
                             paint(&mut cells, cell_idx, Cell::Bad, &mut on_cell);
                             poll_and_progress(
                                 src,
-                                &opts,
+                                opts,
                                 &mut hooks,
                                 &mut since_poll,
                                 &mut last_done,
                                 cur_u32,
+                                bulk_commit_boundary(&bulk, cur_u32),
                                 &mut stats,
                                 &mut aborted,
                                 &mut run_error,
@@ -1136,11 +1144,12 @@ pub fn run<S: SectorSource + ?Sized>(
                         ) {
                             poll_and_progress(
                                 src,
-                                &opts,
+                                opts,
                                 &mut hooks,
                                 &mut since_poll,
                                 &mut last_done,
                                 cur_u32,
+                                bulk_commit_boundary(&bulk, cur_u32),
                                 &mut stats,
                                 &mut aborted,
                                 &mut run_error,
@@ -1153,7 +1162,57 @@ pub fn run<S: SectorSource + ?Sized>(
                             }
                             continue;
                         }
-                        if !write_verify(
+                        if bulk_on {
+                            // Comparar antes de encolar (semántica idéntica a la
+                            // ruta sector a sector: destino idéntico ⇒ ya-buena).
+                            if opts.compare {
+                                let mut old = [0u8; SECTOR_SIZE];
+                                if src.read_sector(cur, &mut old).is_ok()
+                                    && write_decision(&old, &buf) == WriteCall::AlreadyGood
+                                {
+                                    stats.already_good += 1;
+                                    paint(&mut cells, cell_idx, Cell::Scan, &mut on_cell);
+                                    poll_and_progress(
+                                        src,
+                                        opts,
+                                        &mut hooks,
+                                        &mut since_poll,
+                                        &mut last_done,
+                                        cur_u32,
+                                        bulk_commit_boundary(&bulk, cur_u32),
+                                        &mut stats,
+                                        &mut aborted,
+                                        &mut run_error,
+                                        &cells,
+                                        &mut last_ui,
+                                        &mut last_flush,
+                                    );
+                                    if aborted {
+                                        break;
+                                    }
+                                    continue;
+                                }
+                            }
+                            // Encolar; volcar si el bloque está lleno o la corrida
+                            // se cortó, y reintentar el push tras el vuelco.
+                            while !bulk.push(cur, &buf) {
+                                bulk_flush(
+                                    src,
+                                    opts,
+                                    cell_span,
+                                    &mut bulk,
+                                    &bulk_prob,
+                                    &mut cells,
+                                    &mut runs,
+                                    &mut last_bad,
+                                    &mut stats,
+                                    &mut on_cell,
+                                    &mut run_error,
+                                );
+                                bulk_prob.clear();
+                            }
+                            bulk_prob.push(problematic);
+                        } else if !write_verify(
                             src,
                             opts,
                             &mut buf,
@@ -1308,11 +1367,12 @@ pub fn run<S: SectorSource + ?Sized>(
             }
             poll_and_progress(
                 src,
-                &opts,
+                opts,
                 &mut hooks,
                 &mut since_poll,
                 &mut last_done,
                 cur_u32,
+                bulk_commit_boundary(&bulk, cur_u32),
                 &mut stats,
                 &mut aborted,
                 &mut run_error,
@@ -1343,6 +1403,30 @@ pub fn run<S: SectorSource + ?Sized>(
                 stats.healthy_skipped = span - touched;
             }
         }
+
+        // Cola bulk: volcar el último bloque antes del commit final (una
+        // pasada ya caída no va a declarar como comitado lo que no vuelque).
+        // Un pase abortado descarta lo pendiente: el resume lo rehará.
+        if bulk_on && !aborted && run_error.is_none() && !bulk.is_empty() {
+            let flushed_to = (bulk.start().unwrap() + bulk.len() as u64 - 1) as u32;
+            bulk_flush(
+                src,
+                opts,
+                cell_span,
+                &mut bulk,
+                &bulk_prob,
+                &mut cells,
+                &mut runs,
+                &mut last_bad,
+                &mut stats,
+                &mut on_cell,
+                &mut run_error,
+            );
+            bulk_prob.clear();
+            if last_done < flushed_to {
+                last_done = flushed_to;
+            }
+        }
     }
 
     // RF-1: cierre limpio con la máxima durabilidad del destino
@@ -1366,9 +1450,17 @@ pub fn run<S: SectorSource + ?Sized>(
 
     // Con caída de infraestructura NO se comita el checkpoint final: el
     // estado queda en el último punto realmente descargado (RF-5 + RF-10).
+    // Frontera bulk: un bloque sin volcar (pase abortado) congela el checkpoint
+    // en su primer sector − 1; una corrida pendiente que alcanza el sector 0
+    // no deja prefijo comitable (ningún resume debe saltarse sectores).
+    let final_commit = match bulk.start() {
+        Some(0) => None,
+        Some(l0) => Some((l0 - 1) as u32),
+        None => Some(last_done),
+    };
     if run_error.is_none() {
-        if let Some(f) = hooks.progress.as_mut() {
-            f(last_done, &stats);
+        if let (Some(b), Some(f)) = (final_commit, hooks.progress.as_mut()) {
+            f(b, &stats);
         }
     }
 
@@ -1529,8 +1621,107 @@ fn write_verify<S: SectorSource + ?Sized>(
     }
 }
 
+/// Vuelca el bloque acumulado por el escritor bulk. Si el vuelco bulk falla,
+/// ese bloque se rehace sector a sector con la semántica de `write_verify`
+/// (reintentos, ventana, descarga por unidad): lo ya volcado en otros bloques
+/// NO se deshace y el bloque fallido se reintenta con los mismos contenidos
+/// (reescritura idéntica: aditiva, jamás ciega). La verificación de relectura
+/// queda sector a sector en ambos caminos, con las mismas pasadas y medida de
+/// retardo que la ruta clásica.
+fn bulk_flush<S: SectorSource + ?Sized>(
+    src: &mut S,
+    opts: &EngineOptions,
+    cell_span: u64,
+    bulk: &mut BulkWriter,
+    prob: &[bool],
+    cells: &mut [Cell; GRID_CELLS],
+    runs: &mut RunBuilder,
+    last_bad: &mut i64,
+    stats: &mut EngineStats,
+    on_cell: &mut impl FnMut(&[Cell; GRID_CELLS]),
+    error: &mut Option<String>,
+) {
+    let (l0, n) = match (bulk.start(), bulk.len()) {
+        (Some(l0), n) if n > 0 => (l0, n),
+        _ => return,
+    };
+    let data = bulk.bytes();
+    if src.write_chunk(l0, n, data).is_ok() {
+        for i in 0..n {
+            let cur_u32 = (l0 + i as u64) as u32;
+            let cell_idx = cell_idx_for(cur_u32, opts.start, cell_span);
+            let problematic = prob.get(i).copied().unwrap_or(false);
+            if !problematic {
+                stats.regenerated_ok += 1;
+            }
+            // Verificación: 1 lectura + 3 pasadas extra (la última solo exige
+            // legibilidad, no rapidez) — sector a sector, como siempre.
+            let mut vbuf = [0u8; SECTOR_SIZE];
+            let mut verified = false;
+            for pass in 0..=EXTRA_VERIFY_PASSES {
+                let t = Instant::now();
+                let ok = src.read_sector(l0 + i as u64, &mut vbuf).is_ok();
+                if !ok {
+                    verified = false;
+                    break;
+                }
+                verified = pass == EXTRA_VERIFY_PASSES || t.elapsed() <= opts.delay;
+            }
+            if verified {
+                if problematic {
+                    stats.recovered += 1;
+                    runs.push(cur_u32, Flag::R);
+                    paint(cells, cell_idx, Cell::Rec, on_cell);
+                }
+                // Sanos regenerados: solo contador, sin registro (semántica
+                // de siempre).
+            } else {
+                stats.bad += 1;
+                runs.push(cur_u32, Flag::B);
+                *last_bad = cur_u32 as i64;
+                paint(cells, cell_idx, Cell::Bad, on_cell);
+            }
+        }
+        // La unidad es ahora el bloque: la descarga Every la cierra tras la
+        // verificación (la garantía se aplica a lo verificado).
+        if opts.sync == SyncLevel::Every {
+            if let Err(e) = sync_now(src, false, stats) {
+                *error = Some(format!("fallo de descarga (fsync) tras el bloque bulk: {e}"));
+            }
+        }
+    } else {
+        // Degradación: sector a sector sobre los mismos datos, con los
+        // reintentos y descargas de la ruta clásica. Sin comparación previa:
+        // una escritura parcial puede hacer el destino "parecido" y aun así
+        // hay que verificar cada sector (el vuelco ya falló una vez).
+        let mut dopts = (*opts).clone();
+        dopts.compare = false;
+        for i in 0..n {
+            let mut sbuf = [0u8; SECTOR_SIZE];
+            sbuf.copy_from_slice(&data[i * SECTOR_SIZE..(i + 1) * SECTOR_SIZE]);
+            let cur_u32 = (l0 + i as u64) as u32;
+            write_verify(
+                src,
+                &dopts,
+                &mut sbuf,
+                cur_u32,
+                cell_idx_for(cur_u32, opts.start, cell_span),
+                cells,
+                runs,
+                last_bad,
+                stats,
+                on_cell,
+                prob.get(i).copied().unwrap_or(false),
+                error,
+            );
+        }
+    }
+    bulk.clear();
+}
+
 /// Poll del monitor + reporte de progreso cada `POLL_SECTORS` sectores.
-/// Marca `last_done` en cada llamada (checkpoint correcto si se aborta).
+/// Avanza `last_done` hasta la frontera `commit` (inclusiva; `None` la
+/// congela — con el escritor bulk, lo pendiente jamás se declara hecho).
 /// El hook `ui` (panel vivo) se sondea por TIEMPO (cada `UI_TICK`),
 /// no por sectores: su `false` aborta el pase (ESC).
 fn poll_and_progress<S: SectorSource + ?Sized>(
@@ -1540,6 +1731,7 @@ fn poll_and_progress<S: SectorSource + ?Sized>(
     since_poll: &mut u64,
     last_done: &mut u32,
     cur_u32: u32,
+    commit: Option<u32>,
     stats: &mut EngineStats,
     aborted: &mut bool,
     error: &mut Option<String>,
@@ -1553,7 +1745,9 @@ fn poll_and_progress<S: SectorSource + ?Sized>(
         *aborted = true;
         return;
     }
-    *last_done = cur_u32;
+    if let Some(b) = commit {
+        *last_done = b;
+    }
     *since_poll += 1;
     // Cadencia NORMAL por sectores; pero en medio lento un poll entero (8192
     // sectores) puede tardar horas en un clúster malo. El progreso SE GUARDA
@@ -1594,14 +1788,18 @@ fn poll_and_progress<S: SectorSource + ?Sized>(
     if let Some(f) = hooks.progress.as_mut() {
         // RF-10: el mapa/estado nunca puede declarar más de lo
         // descargado — SIEMPRE se descarga el destino antes de comitar.
-        if opts.sync == SyncLevel::Checkpoint {
-            if let Err(e) = sync_now(src, false, stats) {
-                *error = Some(format!("fallo de descarga (fsync) antes del checkpoint: {e}"));
-                *aborted = true;
-                return;
+        // Con el escritor bulk delante, `commit` es la frontera volcada y
+        // verificada; `None` = no hay prefijo comitable todavía.
+        if let Some(b) = commit {
+            if opts.sync == SyncLevel::Checkpoint {
+                if let Err(e) = sync_now(src, false, stats) {
+                    *error = Some(format!("fallo de descarga (fsync) antes del checkpoint: {e}"));
+                    *aborted = true;
+                    return;
+                }
             }
+            f(b, stats);
         }
-        f(cur_u32, stats);
     }
 }
 
@@ -1784,6 +1982,8 @@ mod tests {
         flushes: usize,
         fail_flush: bool, // fsync falla siempre (fallo de infraestructura inyectado)
         chunk_calls: Vec<(u64, usize)>, // lecturas bulk observadas: (lba, sectores)
+        chunk_writes: Vec<(u64, usize)>, // escrituras bulk observadas: (lba0, sectores)
+        fail_chunk: Option<u64>, // la escritura bulk falla en el bloque que arranca aquí
         phys: usize, // tamaño de bloque físico simulado (4Kn cuando 4096)
         dead_blocks: HashSet<u64>, // bloques físicos muertos: toda lectura suya falla
         dead_blk_reads: std::collections::HashMap<u64, u64>, // intentos de lectura sobre un bloque muerto
@@ -1848,6 +2048,8 @@ mod tests {
                 flushes: 0,
                 fail_flush: false,
                 chunk_calls: Vec::new(),
+                chunk_writes: Vec::new(),
+                fail_chunk: None,
                 phys: SECTOR_SIZE,
                 dead_blocks: HashSet::new(),
                 dead_blk_reads: std::collections::HashMap::new(),
@@ -1956,6 +2158,30 @@ mod tests {
             self.written_bytes.push((lba, buf[0]));
             self.content.insert(lba, *buf);
             self.events.push("w");
+            Ok(())
+        }
+
+        // Bulk observado por la escritura: cuenta el bloque, falla a voluntad
+        // (bloque completo que incluye el sector `noop`, o `fail_chunk` exacto)
+        // y registra cada sector volcado como escritura efectiva SIN pasar por
+        // `write_sector`: así los tests distinguen la unidad bulk del bisturí.
+        fn write_chunk(&mut self, lba: u64, count: usize, buf: &[u8]) -> io::Result<()> {
+            self.chunk_writes.push((lba, count));
+            if self.fail_chunk == Some(lba) {
+                return Err(io::Error::other("fallo bulk inyectado"));
+            }
+            if self.noop.is_some_and(|s| (lba..lba + count as u64).contains(&s)) {
+                return Err(io::Error::new(io::ErrorKind::Other, "write prohibido"));
+            }
+            let mut sec = [0u8; SECTOR_SIZE];
+            for i in 0..count {
+                sec.copy_from_slice(&buf[i * SECTOR_SIZE..(i + 1) * SECTOR_SIZE]);
+                self.writes.push(lba + i as u64);
+                self.written.insert(lba + i as u64);
+                self.written_bytes.push((lba + i as u64, sec[0]));
+                self.content.insert(lba + i as u64, sec);
+                self.events.push("W"); // 'W': escritura bulk observada
+            }
             Ok(())
         }
 
@@ -2927,6 +3153,9 @@ mod tests {
     fn integration_regenerate_fichero_descarga_por_unidad_y_cierre() {
         // destino = fichero real (FileImage), única garantía observable sin
         // medium real: las descargas ocurren y el cierre pide la máxima.
+        // La unidad de descarga en regenerate es ahora el bloque volcado (los
+        // 4 sectores de este fixture caben en uno): cada vuelco cierra con su
+        // descarga Every y el pase se cierra con la garantía full.
         let dir = std::env::temp_dir().join("regrow-sync-int");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("img-regen.bin");
@@ -2935,8 +3164,8 @@ mod tests {
         let rep = run(&mut img, &fast_opts(RunMode::Regenerate, 0, 4), hooks_empty(), collect());
         assert_eq!(rep.stats.regenerated_ok, 4);
         assert!(
-            rep.stats.sync_writes >= 5,
-            "4 unidades + cierre full: sync_writes={}",
+            rep.stats.sync_writes >= 2,
+            "descarga del bloque volcado + cierre full: sync_writes={}",
             rep.stats.sync_writes
         );
         // garantía REAL declarada por el backend (sonda de laboratorio), sin promesas:
@@ -3145,6 +3374,144 @@ mod tests {
             w.push(i, &[0u8; SECTOR_SIZE]);
         }
         assert_eq!(bulk_commit_boundary(&w, 2), None);
+    }
+
+    // ---- BulkWriter integrado en `regenerate` ----
+
+    #[test]
+    fn regenerate_bulk_escribe_en_bloques_y_no_por_sector() {
+        let mut src = MockSource::new(600);
+        let rep = run(
+            &mut src,
+            &fast_opts(RunMode::Regenerate, 0, 600),
+            hooks_empty(),
+            collect(),
+        );
+        assert_eq!(rep.stats.regenerated_ok, 600);
+        // ⌈600/256⌉ vuelcos, fieles a los tramos contiguos.
+        assert_eq!(src.chunk_writes, vec![(0, 256), (256, 256), (512, 88)]);
+        assert_eq!(src.writes.len(), 600);
+        assert!(!src.events.contains(&"w"), "cero escrituras sector a sector en tramo sano");
+        assert!(src.chunk_calls.is_empty(), "la verificación sigue sector a sector: cero lecturas bulk");
+    }
+
+    #[test]
+    fn regenerate_bulk_sync_sector_conserva_el_camino_viejo() {
+        let mut src = MockSource::new(300);
+        let mut o = fast_opts(RunMode::Regenerate, 0, 300);
+        o.sync = SyncLevel::Sector; // la unidad natural es el sector físico: sin bulk
+        let rep = run(&mut src, &o, hooks_empty(), collect());
+        assert_eq!(rep.stats.regenerated_ok, 300);
+        assert!(src.chunk_writes.is_empty(), "--sync sector desactiva la escritura bulk");
+        assert!(src.events.contains(&"w"), "sector a sector con descarga por sector");
+    }
+
+    #[test]
+    fn regenerate_bulk_equivale_al_camino_sector_a_sector() {
+        // Mismo medio roto: el reporte (stats y records) debe ser IDÉNTICO en
+        // bulk que sector a sector.
+        let mut s1 = MockSource::new(200);
+        let mut s2 = MockSource::new(200);
+        for s in [&mut s1, &mut s2] {
+            s.broken.insert(5); // ilegible: puerta B sin permiso
+            s.slow_ms.insert(12, 15); // lento: candidato problemático
+            s.slow_ms.insert(140, 15);
+        }
+        let rep_b = run(
+            &mut s1,
+            &fast_opts(RunMode::Regenerate, 0, 200),
+            hooks_empty(),
+            collect(),
+        );
+        let mut o2 = fast_opts(RunMode::Regenerate, 0, 200);
+        o2.sync = SyncLevel::Sector; // la ruta vieja, como referencia
+        let rep_s = run(&mut s2, &o2, hooks_empty(), collect());
+        assert_eq!(rep_b.stats.regenerated_ok, rep_s.stats.regenerated_ok);
+        assert_eq!(rep_b.stats.recovered, rep_s.stats.recovered);
+        assert_eq!(rep_b.stats.bad, rep_s.stats.bad);
+        let flags = |rep: &EngineReport| -> Vec<(u32, char)> {
+            rep.records
+                .iter()
+                .map(|r| (r.sector, r.flag.char()))
+                .collect()
+        };
+        assert_eq!(flags(&rep_b), flags(&rep_s), "la gramática del log no cambia");
+        assert_eq!(s1.written, s2.written);
+    }
+
+    #[test]
+    fn regenerate_bulk_flush_fallido_degrada_sin_deshacer_lo_volcado() {
+        let mut src = MockSource::new(600);
+        src.fail_chunk = Some(256); // el fallo inyectado: el segundo bloque
+        let rep = run(
+            &mut src,
+            &fast_opts(RunMode::Regenerate, 0, 600),
+            hooks_empty(),
+            collect(),
+        );
+        assert!(
+            src.chunk_writes.contains(&(256, 256)),
+            "el vuelco fallido también queda observado"
+        );
+        // Lo ya volcado (primer bloque y tercero) queda en pie: aditivo, jamás
+        // se deshace.
+        assert!(src.writes.contains(&0) && src.writes.contains(&255));
+        assert!(src.chunk_writes.contains(&(512, 88)), "el tercer bloque sigue en bulk");
+        // El bloque caído se rehace sector a sector: un intento por sector
+        // (la unidad de reintodo en regenerate es 1).
+        let attempts = src
+            .attempts
+            .iter()
+            .filter(|&&s| (256..512).contains(&s))
+            .count();
+        assert_eq!(attempts, 256);
+        assert_eq!(src.writes.len(), 600, "nada se perdió: el rango entero queda escrito");
+        assert_eq!(rep.stats.regenerated_ok, 600);
+    }
+
+    #[test]
+    fn regenerate_bulk_abort_no_declara_el_bloque_sin_volcar() {
+        // El poll de salud aborta el pase en el sector 8191; ese sector vive
+        // en un bloque aún no volcado: el checkpoint queda en el último
+        // sector realmente escrito (los bloques se vuelcan alineados a 256).
+        let total = (POLL_SECTORS * 2 + 10) as u32;
+        let mut src = MockSource::new(total as u64);
+        let mut monitor = AbortAfter { polls_left: 1 };
+        let mut last_progress = u32::MAX;
+        let mut progress = |sector: u32, _s: &EngineStats| {
+            last_progress = sector;
+        };
+        let hooks = RunHooks {
+            backup: None,
+            monitor: Some(&mut monitor as &mut dyn HealthMonitor),
+            progress: Some(&mut progress),
+            ui: None,
+        };
+        let rep = run(&mut src, &fast_opts(RunMode::Regenerate, 0, total), hooks, collect());
+        assert!(rep.aborted);
+        assert_eq!(rep.last_sector, POLL_SECTORS as u32 - 257);
+        assert_eq!(last_progress, POLL_SECTORS as u32 - 257);
+        assert_eq!(
+            src.writes.len() as u32,
+            POLL_SECTORS as u32 - 256,
+            "solo lo volcado cuenta como hecho"
+        );
+        assert!(!rep.records.iter().any(|r| r.flag == crate::log::Flag::L));
+    }
+
+    #[test]
+    fn regenerate_bulk_respeta_tramos_del_mapa() {
+        let mut src = MockSource::new(20);
+        let mut o = fast_opts(RunMode::Regenerate, 0, 20);
+        o.ranges = Some(vec![(2, 6), (10, 13)]);
+        let rep = run(&mut src, &o, hooks_empty(), collect());
+        // En tramos del mapa todo es problemático: se contabiliza recuperado.
+        assert_eq!(rep.stats.recovered, 7);
+        assert_eq!(
+            src.chunk_writes,
+            vec![(2, 4), (10, 3)],
+            "la ruptura entre tramos fuerza su propio vuelco"
+        );
     }
 
     #[test]
