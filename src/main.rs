@@ -52,7 +52,10 @@ use engine::{
     band_flag, prescan, resolve_compare, resolve_sync, run, Cell, EngineOptions, EngineStats,
     ProblemKind, RunBuilder, RunHooks, RunMode, SyncLevel, GRID_CELLS,
 };
-use log::{format_asctime, format_hms, merge_logs, rotate_log_chain, write_log, DiskLog, Flag, Record};
+use log::{
+    format_asctime, format_hms, merge_logs, overlay_journal, rotate_log_chain, write_log, DiskLog,
+    Flag, Record,
+};
 use smart::{print_status, query as smart_query, TemperatureGuard};
 use source::{disk_key, mounted_overlap, FileImage, MediaKind, RawDisk, SectorSource};
 use speed::{run_speedtest, SPEED_CHUNK};
@@ -2734,12 +2737,53 @@ fn write_chain(o: &CommonOpts, unit: u32, records: Vec<Record>, sectors: u64) {
     };
 
     let log_path = o.log_dir.join(format!("DISK{unit}.LOG"));
-    if o.merge || o.resume {
-        if let Ok(bytes) = fs::read(&log_path) {
-            if let Ok(old) = DiskLog::parse(&bytes) {
-                new_log = merge_logs(&old, &new_log);
+    // Absorción de la cola de resistencia (RF-10): si una pasada anterior murió
+    // por un corte duro, sus records volcados son veredictos reales que no están
+    // en ningún `.LOG`. Se plantan sobre la cadena ANTES de fusionar la pasada de
+    // hoy (un journal no tiene marcas `S`/`L`, así que NO puede pasar por
+    // `merge_logs`: ese necesitaría el span del pase y descartaría lo recuperado).
+    let journal = log::LogJournal::new(log::LogJournal::journal_path(&o.log_dir, unit));
+    let recovered = if !journal.exists() {
+        Vec::new() // sin cola no hay nada que absorber
+    } else {
+        match journal.read_records() {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("aviso: no se pudo leer {}: {e}", journal.path().display());
+                Vec::new()
             }
         }
+    };
+    let mut absorbed = false;
+    if o.merge || o.resume {
+        match fs::read(&log_path).ok().and_then(|b| DiskLog::parse(&b).ok()) {
+            Some(old) => {
+                if recovered.is_empty() {
+                    new_log = merge_logs(&old, &new_log);
+                } else {
+                    new_log = merge_logs(&overlay_journal(&old, &recovered), &new_log);
+                    absorbed = true;
+                }
+            }
+            // Sin histórico legible, la cola se planta sobre la pasada de hoy.
+            None if !recovered.is_empty() => {
+                new_log = overlay_journal(&new_log, &recovered);
+                absorbed = true;
+            }
+            None => {}
+        }
+    } else if !recovered.is_empty() {
+        // Pasada nueva sin fusión: el `.LOG` que se escribe hoy es el que
+        // conserva el histórico, así que los veredictos huérfanos viven en él.
+        new_log = overlay_journal(&new_log, &recovered);
+        absorbed = true;
+    }
+    if absorbed {
+        println!(
+            "aviso: {} records recuperados de un corte duro previo ({})",
+            recovered.len(),
+            journal.path().display()
+        );
     }
     if let Err(e) = rotate_log_chain(&log_path, 5) {
         eprintln!("error rotando cadena de logs: {e}");
@@ -2748,6 +2792,11 @@ fn write_chain(o: &CommonOpts, unit: u32, records: Vec<Record>, sectors: u64) {
     if let Err(e) = write_log(&log_path, &new_log) {
         eprintln!("error escribiendo {}: {e}", log_path.display());
         return;
+    }
+    // La cola ya está representada en el `.LOG`: se retira. Si la escritura
+    // falló arriba, este punto no se alcanza y lo medido sobrevive en el journal.
+    if let Err(e) = journal.remove() {
+        eprintln!("aviso: no se pudo retirar {}: {e}", journal.path().display());
     }
     if let Err(e) = update_disklist(&o.log_dir.join("disklist.cfg"), unit, sectors) {
         eprintln!("error actualizando disklist.cfg: {e}");
@@ -3206,6 +3255,26 @@ pub(crate) fn process_run(
             }
             true
         };
+        // Cola de resistencia (RF-10): los records cerrados se descargan en
+        // DISKn.journal para que un `kill -9` o un apagón no se lleve lo medido
+        // desde el último `.LOG`. Sin registro no hay cola que alimentar.
+        let mut journal_store = if o.no_log {
+            None
+        } else {
+            Some(log::LogJournal::new(log::LogJournal::journal_path(
+                &o.log_dir, o.id,
+            )))
+        };
+        let mut journal_hook = |recs: &[Record]| {
+            if let Some(j) = journal_store.as_mut() {
+                if let Err(e) = j.append(recs) {
+                    eprintln!(
+                        "aviso: no se pudo volcar la cola de registros {}: {e}",
+                        j.path().display()
+                    );
+                }
+            }
+        };
         let hooks = RunHooks {
             backup: backup.as_mut().map(|b| b as &mut dyn SectorBackup),
             monitor: guard.as_mut().map(|g| g as &mut dyn engine::HealthMonitor),
@@ -3213,6 +3282,11 @@ pub(crate) fn process_run(
             // El hook vive SIEMPRE: aporta la comprobación de interrupción
             // (Ctrl+C/kill limpios sin tty) y la línea de estado degradada.
             ui: Some(&mut ui),
+            journal: if o.no_log {
+                None
+            } else {
+                Some(&mut journal_hook as &mut dyn FnMut(&[Record]))
+            },
         };
         let draw_bar = |cells: &[Cell; GRID_CELLS]| {
             if live {
@@ -4404,5 +4478,106 @@ mod tests {
             jobs_decision(None, RunMode::Regenerate, false, MediaKind::Ssd),
             Ok((1, None))
         );
+    }
+
+    // ---- Cola de registros ante cortes duros (RF-10) ----
+
+    fn rec(sector: u32, flag: Flag, run: u32) -> Record {
+        Record { sector, flag, run }
+    }
+
+    /// Un `kill -9` dejó DISKn.journal con lo ya medido y ningún `.LOG`. La
+    /// siguiente pasada lo planta sobre su registro y retira la cola.
+    #[test]
+    fn journal_huerfano_de_un_corte_duro_se_absorbe_en_el_log() {
+        let dir = tw_dir("journal_absorb");
+        let o = opts(&dir, 31, false);
+        let jp = log::LogJournal::journal_path(&dir, 31);
+        fs::write(&jp, b"10=B2\r\n30=R1\r\n").unwrap();
+        write_chain(&o, 31, vec![rec(0, Flag::S, 1), rec(63, Flag::L, 1)], 64);
+        let text = fs::read_to_string(dir.join("DISK31.LOG")).unwrap();
+        assert!(text.contains("10=B2"), "se perdió lo recuperado:\n{text}");
+        assert!(text.contains("30=R1"), "se perdió el recuperado:\n{text}");
+        assert!(
+            text.contains("0=S1") && text.contains("63=L1"),
+            "la pasada sigue declarando su propio rango:\n{text}"
+        );
+        assert!(
+            !text.contains("=L2") && text.matches("=L").count() == 1,
+            "absorber inventó un cierre:\n{text}"
+        );
+        assert!(!jp.exists(), "la cola se retira solo tras escribir el .LOG");
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Reanudando sobre la cadena: la cola se planta sobre el histórico ANTES de
+    /// fusionar la pasada de hoy, y el cierre histórico no se mueve.
+    #[test]
+    fn journal_absorbido_se_fusiona_con_el_historico_sin_mover_el_cierre() {
+        let dir = tw_dir("journal_resume");
+        let o = opts(&dir, 32, false);
+        // Pasada 1 (histórico cerrado).
+        write_chain(
+            &o,
+            32,
+            vec![rec(0, Flag::S, 1), rec(5, Flag::B, 5), rec(99, Flag::L, 1)],
+            100,
+        );
+        // Corte duro de una pasada intermedia: solo quedó su cola.
+        let jp = log::LogJournal::journal_path(&dir, 32);
+        fs::write(&jp, b"5=B3\r\n60=R2\r\n").unwrap();
+        // Pasada 3 reanudada (merge): barrido limpio del mismo rango.
+        let om = opts(&dir, 32, true);
+        write_chain(&om, 32, vec![rec(0, Flag::S, 1), rec(99, Flag::L, 1)], 100);
+        let text = fs::read_to_string(dir.join("DISK32.LOG")).unwrap();
+        assert!(text.contains("60=R2"), "se perdió el recuperado:\n{text}");
+        assert!(
+            text.matches("=L").count() == 1 && text.contains("99=L1"),
+            "el cierre histórico se movió o se inventó otro:\n{text}"
+        );
+        assert!(
+            fs::read_to_string(dir.join("DISK32.001")).unwrap().contains("5=B5"),
+            "la rotación de la cadena cambió de comportamiento"
+        );
+        assert!(!jp.exists(), "la cola sigue ahí después de volcada");
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Una pasada real del CLI journaliza lo que mide y, al escribir su `.LOG`,
+    /// retira la cola: sin ese retiro el journal crecería sin fin.
+    #[test]
+    fn una_pasada_completa_journaliza_y_retira_su_cola() {
+        let dir = tw_dir("journal_retira");
+        let img = fixture_image(&dir, 64);
+        let mut o = opts(&dir, 33, false);
+        o.image = Some(img.clone());
+        let mut src = FileImage::open_ro(&img).unwrap();
+        // El rango declarado excede la imagen: los sectores sin contenido salen
+        // ilegibles y producen records que la pasada debe journalizar.
+        let code = process_run(&mut src, "img", None, &o, 0, 128, RunMode::Scan, None, None);
+        assert_eq!(code, ExitCode::SUCCESS);
+        let text = fs::read_to_string(dir.join("DISK33.LOG")).unwrap();
+        assert!(text.contains("=B"), "la pasada no registró los ilegibles:\n{text}");
+        assert!(
+            !log::LogJournal::journal_path(&dir, 33).exists(),
+            "la pasada terminó y su cola sigue suelta"
+        );
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Con `--no-log` no hay registro que alimentar: tampoco cola.
+    #[test]
+    fn sin_registro_no_hay_cola_de_resistencia() {
+        let dir = tw_dir("journal_nolog");
+        let img = fixture_image(&dir, 64);
+        let mut o = opts(&dir, 34, false);
+        o.no_log = true;
+        o.image = Some(img.clone());
+        let mut src = FileImage::open_ro(&img).unwrap();
+        let code = process_run(&mut src, "img", None, &o, 0, 128, RunMode::Scan, None, None);
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(!dir.join("DISK34.LOG").exists());
+        assert!(!log::LogJournal::journal_path(&dir, 34).exists());
+        fs::remove_dir_all(&dir).ok();
     }
 }
