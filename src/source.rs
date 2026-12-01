@@ -153,6 +153,55 @@ pub trait SectorSource: Send {
     fn ata_forensics(&self) -> Option<crate::ata::AtaForensics> {
         None
     }
+
+    /// Lector clonado para el prefetch del barrido bulk: lee por offset
+    /// (`read_at`, sin cursor compartido) desde un hilo que cronometra en el
+    /// dispositivo. None ⇒ este backend no expone una lectura por offset
+    /// segura (fixtures, medios que no admiten clonado): el prescan queda
+    /// exactamente como el bucle secuencial.
+    fn reader_clone(&self) -> Option<Box<dyn ChunkReader>> {
+        None
+    }
+}
+
+/// Lector por offset derivado de una `SectorSource` para lecturas anticipadas:
+/// jamás escribe, no comparte cursor con la fuente original y puede vivir en
+/// otro hilo (`Send`).
+pub trait ChunkReader: Send {
+    fn read_at(&mut self, lba: u64, buf: &mut [u8]) -> io::Result<()>;
+}
+
+/// `read_at` hasta llenar el búfer (tolerante a interrupciones del SO).
+/// Unix: `pread(2)`. Windows: `seek_read` (ReadFile con OVERLAPPED por
+/// offset). Ninguna de las dos mueve el cursor del descriptor.
+fn read_exact_at(file: &File, buf: &mut [u8], off: u64) -> io::Result<()> {
+    #[cfg(unix)]
+    use std::os::unix::fs::FileExt;
+    #[cfg(windows)]
+    use std::os::windows::fs::FileExt;
+    let mut buf = buf;
+    let mut off = off;
+    while !buf.is_empty() {
+        #[cfg(unix)]
+        let got = file.read_at(buf, off);
+        #[cfg(windows)]
+        let got = file.seek_read(buf, off);
+        match got {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "fin de medio en lectura por offset",
+                ))
+            }
+            Ok(n) => {
+                buf = &mut buf[n..];
+                off += n as u64;
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }
 
 /// Backend de imagen de archivo (lectura+escritura sobre un .raw).
@@ -245,6 +294,17 @@ impl SectorSource for FileImage {
         self.file.write_all(&buf[..need])
     }
 
+    /// Lector clonado para el prefetch: `pread` sobre un duplicado del
+    /// descriptor. El cursor del original no se mueve (en Unix el duplicado
+    /// comparte offset, por eso el lector anticipado jamás usa seek).
+    fn reader_clone(&self) -> Option<Box<dyn ChunkReader>> {
+        let file = self.file.try_clone().ok()?;
+        Some(Box::new(ImageReader {
+            file,
+            sectors: self.sectors,
+        }))
+    }
+
     fn sync_to_media(&mut self, full: bool) -> io::Result<()> {
         self.file.sync_all()?;
         #[cfg(target_os = "macos")]
@@ -272,6 +332,33 @@ impl SectorSource for FileImage {
     }
 }
 
+/// Lector por offset de una imagen de archivo: la hebra del prefetch lee
+/// bloques anticipados sin mover el cursor de la fuente.
+#[derive(Debug)]
+struct ImageReader {
+    file: File,
+    sectors: u64,
+}
+
+impl ChunkReader for ImageReader {
+    fn read_at(&mut self, lba: u64, buf: &mut [u8]) -> io::Result<()> {
+        let count = buf.len() / SECTOR_SIZE;
+        if count * SECTOR_SIZE != buf.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "lectura por offset fuera del múltiplo de sector",
+            ));
+        }
+        if lba >= self.sectors || lba + count as u64 > self.sectors {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                format!("chunk LBA {}×{} fuera de la imagen", lba, count),
+            ));
+        }
+        read_exact_at(&self.file, buf, lba * SECTOR_SIZE as u64)
+    }
+}
+
 /// Búfer bulk alineado a 4096 B: satisface a la vez `O_DIRECT` (Linux),
 /// `FILE_FLAG_NO_BUFFERING` (Windows, alineación a tamaño de sector) y la
 /// lectura por bloques físicos en medios 4Kn.
@@ -290,10 +377,96 @@ fn phys_range_blocks(lba: u64, count: usize, phys: usize) -> (u64, u64) {
     (blk_lo, blk_hi - blk_lo)
 }
 
+/// Autoridad única de la lectura bulk de un nodo crudo: siempre por offset
+/// (`pread`/`seek_read`), sin cursor compartido — así el lector anticipado del
+/// prefetch y la fuente principal, que comparten el mismo descriptor
+/// duplicado, no se estorban. Sin `staged` se lee directo al búfer del
+/// llamador; con `staged` (O_DIRECT / NO_BUFFERING / 4Kn) se pasa por el búfer
+/// alineado, por cargas de bloques físicos completos.
+fn read_chunk_at(
+    file: &File,
+    bulk: &mut AlignedBulk,
+    phys: usize,
+    staged: bool,
+    lba: u64,
+    count: usize,
+    buf: &mut [u8],
+) -> io::Result<()> {
+    let need = count * SECTOR_SIZE;
+    if buf.len() < need {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("búfer de {} B corto para {count} sectores", buf.len()),
+        ));
+    }
+    if !staged {
+        return read_exact_at(file, &mut buf[..need], lba * SECTOR_SIZE as u64);
+    }
+    let per_iter = BULK_BYTES / phys; // bloques físicos por carga
+    let (blk_lo, nblocks) = phys_range_blocks(lba, count, phys);
+    let byte_lo = lba * SECTOR_SIZE as u64;
+    let byte_hi = byte_lo + need as u64;
+    let mut blk = blk_lo;
+    while blk < blk_lo + nblocks {
+        let m = per_iter.min((blk_lo + nblocks - blk) as usize);
+        read_exact_at(file, &mut bulk.0[..m * phys], blk * phys as u64)?;
+        // Copiar los sectores lógicos cubiertos por esta carga (los
+        // bordes del rango pueden compartir bloque con datos vecinos).
+        let wbase = blk * phys as u64;
+        let i0 = wbase.max(byte_lo);
+        let i1 = (wbase + (m * phys) as u64).min(byte_hi);
+        let mut b = i0;
+        while b < i1 {
+            let src = (b - wbase) as usize;
+            let dst = (b - byte_lo) as usize;
+            buf[dst..dst + SECTOR_SIZE].copy_from_slice(&bulk.0[src..src + SECTOR_SIZE]);
+            b += SECTOR_SIZE as u64;
+        }
+        blk += m as u64;
+    }
+    Ok(())
+}
+
+/// Lector por offset de un nodo crudo para el prefetch del barrido: duplicado
+/// del descriptor, búfer alineado propio, lectura siempre por offset.
+struct RawReader {
+    file: File,
+    bulk: Box<AlignedBulk>,
+    phys: usize,
+    staged: bool,
+    sectors: u64,
+}
+
+impl ChunkReader for RawReader {
+    fn read_at(&mut self, lba: u64, buf: &mut [u8]) -> io::Result<()> {
+        let count = buf.len() / SECTOR_SIZE;
+        if count * SECTOR_SIZE != buf.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "lectura por offset fuera del múltiplo de sector",
+            ));
+        }
+        if lba >= self.sectors || lba + count as u64 > self.sectors {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                format!("chunk LBA {}×{} fuera del medio", lba, count),
+            ));
+        }
+        read_chunk_at(
+            &self.file,
+            &mut self.bulk,
+            self.phys,
+            self.staged,
+            lba,
+            count,
+            buf,
+        )
+    }
+}
+
 /// Backend de disco físico crudo. Equivale al acceso LBA del BIOS, pero vía el
 /// nodo de dispositivo del SO. `write=true` es DESTRUCTIVO.
-pub struct RawDisk {
-    file: File,
+pub struct RawDisk {    file: File,
     sectors: u64,
     bulk: Box<AlignedBulk>,
     /// Tamaño de bloque físico reportado por el medio (512|1024|2048|4096).
@@ -776,6 +949,21 @@ impl SectorSource for RawDisk {
         self.media
     }
 
+    /// Lector clonado para el prefetch del barrido: duplicado del descriptor
+    /// con su propio búfer alineado, lectura siempre por offset. En Unix el
+    /// duplicado comparte el descriptor con la fuente, así que jamas se usa
+    /// seek aqui (moviria el cursor del hilo principal).
+    fn reader_clone(&self) -> Option<Box<dyn ChunkReader>> {
+        let file = self.file.try_clone().ok()?;
+        Some(Box::new(RawReader {
+            file,
+            bulk: Box::new(AlignedBulk([0u8; BULK_BYTES])),
+            phys: self.phys,
+            staged: self.bulk_stage,
+            sectors: self.sectors,
+        }))
+    }
+
     fn read_sector(&mut self, lba: u64, buf: &mut [u8; SECTOR_SIZE]) -> io::Result<()> {
         if lba >= self.sectors {
             return Err(io::Error::new(
@@ -833,9 +1021,10 @@ impl SectorSource for RawDisk {
         Ok(())
     }
 
-    /// Bloque bulk. En modo estricto (O_DIRECT / NO_BUFFERING / 4Kn) toda la
-    /// lectura pasa por `bulk` (búfer, offset y longitud alineados al bloque
-    /// físico) y se copia al búfer del llamador; en modo búfer se lee directo.
+    /// Bloque bulk. Autoridad única en `read_chunk_at`: en modo estricto
+    /// (O_DIRECT / NO_BUFFERING / 4Kn) toda la lectura pasa por `bulk` (búfer,
+    /// offset y longitud alineados al bloque físico); en modo búfer se lee
+    /// directo al búfer del llamador. Siempre por offset.
     fn read_chunk(&mut self, lba: u64, count: usize, buf: &mut [u8]) -> io::Result<()> {
         let need = count * SECTOR_SIZE;
         if lba >= self.sectors || lba as u64 + count as u64 > self.sectors || buf.len() < need {
@@ -844,35 +1033,15 @@ impl SectorSource for RawDisk {
                 format!("chunk LBA {}×{} fuera de rango", lba, count),
             ));
         }
-        if !self.bulk_stage {
-            self.file.seek(SeekFrom::Start(lba * SECTOR_SIZE as u64))?;
-            return self.file.read_exact(&mut buf[..need]);
-        }
-        let phys = self.phys;
-        let per_iter = BULK_BYTES / phys; // bloques físicos por carga
-        let (blk_lo, nblocks) = phys_range_blocks(lba, count, phys);
-        let byte_lo = lba * SECTOR_SIZE as u64;
-        let byte_hi = byte_lo + need as u64;
-        let mut blk = blk_lo;
-        while blk < blk_lo + nblocks {
-            let m = per_iter.min((blk_lo + nblocks - blk) as usize);
-            self.file.seek(SeekFrom::Start(blk * phys as u64))?;
-            self.file.read_exact(&mut self.bulk.0[..m * phys])?;
-            // Copiar los sectores lógicos cubiertos por esta carga (los
-            // bordes del rango pueden compartir bloque con datos vecinos).
-            let wbase = blk * phys as u64;
-            let i0 = wbase.max(byte_lo);
-            let i1 = (wbase + (m * phys) as u64).min(byte_hi);
-            let mut b = i0;
-            while b < i1 {
-                let src = (b - wbase) as usize;
-                let dst = (b - byte_lo) as usize;
-                buf[dst..dst + SECTOR_SIZE].copy_from_slice(&self.bulk.0[src..src + SECTOR_SIZE]);
-                b += SECTOR_SIZE as u64;
-            }
-            blk += m as u64;
-        }
-        Ok(())
+        read_chunk_at(
+            &self.file,
+            &mut self.bulk,
+            self.phys,
+            self.bulk_stage,
+            lba,
+            count,
+            buf,
+        )
     }
 
     /// Escritura bulk (el camino del `clone`). En modo búfer: una escritura
@@ -1787,6 +1956,55 @@ mod tests {
         assert!(img.read_chunk(6, 4, &mut buf).is_err());
         // La ruta por defecto (trait) y la optimizada coinciden en FileImage.
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// El lector clonado de una imagen lee por offset: puede ir fuera de orden
+    /// y NO mueve el cursor de la fuente (en Unix el duplicado comparte el
+    /// descriptor, así que el prefetch jamás usa seek).
+    #[test]
+    fn reader_clone_de_file_image_lee_por_offset_sin_tocar_el_cursor() {
+        let dir = std::env::temp_dir().join(format!("regrow_rclone_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("img.bin");
+        let data: Vec<u8> = (0..(16 * SECTOR_SIZE)).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&path, &data).unwrap();
+
+        let mut img = FileImage::open_rw(&path).unwrap();
+        let mut rd = img.reader_clone().expect("una imagen expone lector clonado");
+        let mut b = vec![0u8; 4 * SECTOR_SIZE];
+        rd.read_at(8, &mut b).unwrap();
+        assert_eq!(b, &data[8 * SECTOR_SIZE..12 * SECTOR_SIZE], "lee el offset pedido");
+        // La fuente principal, sin ningún seek previo, sigue leyendo donde debe.
+        let mut s = [0u8; SECTOR_SIZE];
+        img.read_sector(3, &mut s).unwrap();
+        assert_eq!(s, &data[3 * SECTOR_SIZE..4 * SECTOR_SIZE], "el cursor no se movió");
+        // Respeta el final del medio y jamás escribe.
+        assert!(rd.read_at(12, &mut b).is_ok());
+        assert!(rd.read_at(13, &mut b).is_err(), "no lee fuera del medio");
+        assert!(rd.read_at(0, &mut [0u8; 300]).is_err(), "fuera del múltiplo de sector");
+        assert_eq!(std::fs::read(&path).unwrap(), data, "el lector es de solo lectura");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Un backend sin lectura por offset segura (fixture) no expone lector: el
+    /// prescan con prefetch queda exactamente como el bucle secuencial.
+    #[test]
+    fn lector_clonado_default_es_none_en_backends_sin_pread() {
+        struct SoloSectores;
+        impl SectorSource for SoloSectores {
+            fn sector_count(&self) -> u64 {
+                100
+            }
+            fn read_sector(&mut self, _lba: u64, buf: &mut [u8; SECTOR_SIZE]) -> io::Result<()> {
+                buf.fill(0);
+                Ok(())
+            }
+            fn write_sector(&mut self, _lba: u64, _buf: &[u8; SECTOR_SIZE]) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        assert!(SoloSectores.reader_clone().is_none());
     }
 
     /// Solo con permisos de root y un medio descartable:
