@@ -9,7 +9,7 @@ y el versionado sigue [Semantic Versioning](https://semver.org/lang/es/).
 ### Added
 
 - Orden nueva `recover`: reconstrucción forense guiada por metadatos
-  NTFS sobre una imagen (`regrow recover <imagen> --map M --out DIR`,
+  NTFS o FAT32 sobre una imagen (`regrow recover <imagen> --map M --out DIR`,
   con `--partition`, `--max-entries`, `--manifest`, `--dfxml`). Lee
   imagen y mapa de solo lectura y escribe SOLO bajo `--out`, de forma
   atómica (tmp+fsync+rename): ficheros con su tamaño real preservado,
@@ -20,7 +20,10 @@ y el versionado sigue [Semantic Versioning](https://semver.org/lang/es/).
   completar su tramo en el mapa, manteniendo su ID), `byte_run` con
   ancla física y origen del metadato (primario/espejo/superviviente).
   Interrupción limpia: el objeto en curso se termina y se comita solo
-  lo realmente escrito, con aviso de parcialidad reanudable.
+  lo realmente escrito, con aviso de parcialidad reanudable. En FAT32
+  además reconstruye nombres largos (LFN) y declara las cadenas de
+  clústeres cortadas (bucle, clúster defectuoso o lectura fallida) en
+  la razón de cada objeto.
 - `fs report … --runs`: vista JSONL por entrada de la `$MFT` con sus
   tramos de datos (buenos/pendientes/agotados) y daño porcentual.
 - `fs ls` y `fs report` rellenan desde `$MFTMirr` los primeros registros

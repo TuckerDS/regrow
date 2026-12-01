@@ -572,10 +572,6 @@ fn fat_runs(bpb: &Fat32Bpb, clusters: &[u32]) -> Vec<(u64, u64)> {
 /// Recorrido de directorios FAT32 desde la raíz, en anchura, resolviendo las
 /// cadenas en la FAT. Las entradas borradas (0xE5) se listan marcadas con su
 /// nombre intacto; "."/".." y la etiqueta de volumen no son ficheros.
-pub fn walk_fat(src: &mut dyn SectorSource, bpb: &Fat32Bpb, max_entries: usize) -> Result<FatWalk, String> {
-    walk_fat_with_map(src, bpb, None, max_entries)
-}
-
 pub fn walk_fat_with_map(
     src: &mut dyn SectorSource,
     bpb: &Fat32Bpb,
@@ -2244,6 +2240,13 @@ pub(crate) fn ntfs_layout_for(src: &mut dyn SectorSource) -> Result<NtfsBpb, Str
         .ok_or_else(|| "BPB ilegible y la $MFT no se localizó".to_string())
 }
 
+/// BPB FAT32 desde el sector de arranque de la base actual (para el `recover`
+/// guiado cuando no hay NTFS).
+pub(crate) fn fat32_layout_for(src: &mut dyn SectorSource) -> Result<Fat32Bpb, String> {
+    let sec0 = read_sectors(src, 0, 1).ok_or("no se pudo leer el sector de arranque")?;
+    parse_fat32_bpb(&sec0).ok_or("no hay BPB FAT32 válido en esta base".into())
+}
+
 fn cmd_ls(a: &FsArgs) -> ExitCode {
     let (label, mut src) = match open_ro(a) {
         Ok(v) => v,
@@ -3534,7 +3537,7 @@ pub(crate) mod tests {
     /// Volumen FAT32 sintético: 128 sectores de 512, 1 sector/clúster,
     /// BPB en 0, FAT1 en 1 (1 sector, 128 entradas), datos desde 2,
     /// raíz en clúster 2 (sector 2).
-    fn fat_volume() -> (Mem, Fat32Bpb) {
+    pub(crate) fn fat_volume() -> (Mem, Fat32Bpb) {
         let mut img = vec![0u8; 128 * 512];
         img[0..512].copy_from_slice(&sector0_blank());
         img[11..13].copy_from_slice(&512u16.to_le_bytes());
@@ -3621,7 +3624,7 @@ pub(crate) mod tests {
     #[test]
     fn fat_walk_lista_directorios_cadenas_y_borradas() {
         let (mut mem, bpb) = fat_volume();
-        let w = walk_fat(&mut mem, &bpb, 100_000).unwrap();
+        let w = walk_fat_with_map(&mut mem, &bpb, None, 100_000).unwrap();
         let names: Vec<String> = w.entries.iter().map(|e| e.name.clone()).collect();
         // La etiqueta de volumen no es un fichero; "." y ".." no aparecen.
         assert!(!names.iter().any(|n| n.starts_with("VOL") || n == "." || n == ".."));
@@ -3644,7 +3647,7 @@ pub(crate) mod tests {
     #[test]
     fn fat_lfn_reconstruido_y_cadenas_rotas_avisadas() {
         let (mut mem, bpb) = fat_volume();
-        let w = walk_fat(&mut mem, &bpb, 100_000).unwrap();
+        let w = walk_fat_with_map(&mut mem, &bpb, None, 100_000).unwrap();
         let idx = |n: &str| w.entries.iter().position(|e| e.name == n).unwrap();
         // Nombre largo reconstruido desde las dos entradas LFN.
         assert_eq!(w.entries[idx("Informe final.txt")].clusters, vec![5]);

@@ -7,7 +7,10 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use crate::fsops::{entry_overlap, ntfs_layout_for, partition_base, path_of, walk_mft_merged, PartitionView};
+use crate::fsops::{
+    entry_overlap, fat32_layout_for, ntfs_layout_for, partition_base, path_of, path_of_fat,
+    walk_fat_with_map, walk_mft_merged, PartitionView,
+};
 use crate::mapfile::{MapEntry, MapFile, MapStatus};
 use crate::source::{FileImage, SectorSource};
 
@@ -79,22 +82,38 @@ fn extract_run(ctx: &RunCtx, interrupt: &dyn Fn() -> bool) -> ExitCode {
         None => 0,
     };
     let mut view = PartitionView { src: &mut *src, base };
-    let layout = match ntfs_layout_for(&mut view) {
-        Ok(l) => l,
-        Err(e) => return rec_err(e),
-    };
-    let w = match walk_mft_merged(&mut view, Some(&map), &layout, ctx.max_entries) {
-        Ok(w) => w,
-        Err(e) => return rec_err(e),
-    };
-    let ovs = entry_overlap(&w, &layout, &map);
-    if let Err(e) = fs::create_dir_all(ctx.out) {
-        return rec_err(format!("no se puede crear --out {}: {e}", ctx.out.display()));
-    }
     let mut objs: Vec<ObjRecord> = Vec::new();
-    let aborted = match extract_guided(&mut view, &map, &w, &ovs, ctx.out, &mut objs, interrupt) {
-        Ok(a) => a,
-        Err(e) => return rec_err(e),
+    let aborted = match ntfs_layout_for(&mut view) {
+        Ok(layout) => {
+            let w = match walk_mft_merged(&mut view, Some(&map), &layout, ctx.max_entries) {
+                Ok(w) => w,
+                Err(e) => return rec_err(e),
+            };
+            let ovs = entry_overlap(&w, &layout, &map);
+            if let Err(e) = fs::create_dir_all(ctx.out) {
+                return rec_err(format!("no se puede crear --out {}: {e}", ctx.out.display()));
+            }
+            match extract_guided(&mut view, &map, &w, &ovs, ctx.out, &mut objs, interrupt) {
+                Ok(a) => a,
+                Err(e) => return rec_err(e),
+            }
+        }
+        Err(ntfs_err) => match fat32_layout_for(&mut view) {
+            Ok(bpb) => {
+                let w = match walk_fat_with_map(&mut view, &bpb, Some(&map), ctx.max_entries) {
+                    Ok(w) => w,
+                    Err(e) => return rec_err(e),
+                };
+                if let Err(e) = fs::create_dir_all(ctx.out) {
+                    return rec_err(format!("no se puede crear --out {}: {e}", ctx.out.display()));
+                }
+                match extract_fat(&mut view, &map, &w, ctx.out, &mut objs, interrupt) {
+                    Ok(a) => a,
+                    Err(e) => return rec_err(e),
+                }
+            }
+            Err(fat_err) => return rec_err(format!("la imagen no presenta NTFS ni FAT32 reconocibles (NTFS: {ntfs_err} · FAT32: {fat_err})")),
+        },
     };
     // checkpoint: manifiesto y DFXML se comitan al cerrar (tmp+fsync+rename),
     // también cuando el cierre fue por interrupción — con los estados reales.
@@ -206,40 +225,18 @@ fn extract_guided(
             continue;
         }
         let tamano = if e.real_size > 0 { e.real_size } else { ov.total.saturating_mul(512) };
-        let mut bytes = vec![0u8; tamano as usize];
-        let mut runs: Vec<(u64, u64, &'static str, Option<u64>)> = Vec::new();
-        let mut off = 0u64;
-        for r in &ov.runs {
-            if r.sparse {
-                // hueco sparse del propio runlist: ceros conocidos, verdad
-                // de contenido; no hay nada que rescatar ni posición real.
-                let blen = r.len.saturating_mul(512);
-                if off < tamano {
-                    push_run(&mut runs, off, blen.min(tamano - off), "good", None);
+        let segs: Vec<Seg> = ov
+            .runs
+            .iter()
+            .map(|r| {
+                if r.sparse {
+                    Seg::Sparse { len: r.len }
+                } else {
+                    Seg::Phys { start: r.start, len: r.len }
                 }
-                off += blen;
-                continue;
-            }
-            for (cstart, clen, kind) in mapa.classify(r.start, r.len) {
-                let blen = clen.saturating_mul(512);
-                if off < tamano {
-                    push_run(&mut runs, off, blen.min(tamano - off), kind, Some(cstart));
-                    if kind == "good" {
-                        let need = (tamano - off).min(blen).div_ceil(512);
-                        let mut buf = vec![0u8; (need as usize) * 512];
-                        src.read_chunk(cstart, need as usize, &mut buf)
-                            .map_err(|er| format!("no se pudo leer el sector {cstart}: {er}"))?;
-                        let take = ((tamano - off).min(blen)) as usize;
-                        bytes[off as usize..off as usize + take].copy_from_slice(&buf[..take]);
-                    }
-                }
-                off += blen;
-            }
-        }
-        if off < tamano {
-            // la metadata promete más bytes de los que el runlist cubre
-            push_run(&mut runs, off, tamano - off, "pending", None);
-        }
+            })
+            .collect();
+        let (bytes, runs) = materialize(src, &mapa, &segs, tamano)?;
         write_atomic(&cand, &bytes)?;
         let nh = runs.iter().filter(|(_, _, k, _)| *k != "good").count();
         huecos += nh;
@@ -273,6 +270,194 @@ fn extract_guided(
         completos,
         huecos,
         pospuestos
+    );
+    if w.truncated {
+        eprintln!("aviso: recorrido truncado en {} entradas (--max-entries)", w.entries.len());
+    }
+    Ok(aborted)
+}
+
+/// Segmento de un runlist: físico (sectores reales) o hueco sparse (ceros
+/// conocidos sin posición). Comparte la materialización NTFS y FAT32.
+enum Seg {
+    Phys { start: u64, len: u64 },
+    Sparse { len: u64 },
+}
+
+/// byte_run del manifiesto: (offset en el fichero, longitud en bytes,
+/// good/pending/hole, sector físico de origen si el tramo lo tiene).
+type ByteRun = (u64, u64, &'static str, Option<u64>);
+
+/// Materializa un objeto con su tamaño real: tramos confirmados leídos de la
+/// imagen, pendientes y agotados en ceros declarados. Jamás lee tramos no
+/// confirmados. Devuelve los bytes y los byte_runs del manifiesto.
+fn materialize(
+    src: &mut dyn SectorSource,
+    mapa: &SortedMap,
+    segs: &[Seg],
+    tamano: u64,
+) -> Result<(Vec<u8>, Vec<ByteRun>), String> {
+    let mut bytes = vec![0u8; tamano as usize];
+    let mut runs: Vec<ByteRun> = Vec::new();
+    let mut off = 0u64;
+    for seg in segs {
+        match *seg {
+            Seg::Sparse { len } => {
+                // hueco sparse del propio runlist: ceros conocidos, verdad
+                // de contenido; no hay nada que rescatar ni posición real.
+                let blen = len.saturating_mul(512);
+                if off < tamano {
+                    push_run(&mut runs, off, blen.min(tamano - off), "good", None);
+                }
+                off = off.saturating_add(blen);
+            }
+            Seg::Phys { start, len } => {
+                for (cstart, clen, kind) in mapa.classify(start, len) {
+                    let blen = clen.saturating_mul(512);
+                    if off < tamano {
+                        push_run(&mut runs, off, blen.min(tamano - off), kind, Some(cstart));
+                        if kind == "good" {
+                            let need = (tamano - off).min(blen).div_ceil(512);
+                            let mut buf = vec![0u8; (need as usize) * 512];
+                            src.read_chunk(cstart, need as usize, &mut buf)
+                                .map_err(|er| format!("no se pudo leer el sector {cstart}: {er}"))?;
+                            let take = ((tamano - off).min(blen)) as usize;
+                            bytes[off as usize..off as usize + take].copy_from_slice(&buf[..take]);
+                        }
+                    }
+                    off = off.saturating_add(blen);
+                }
+            }
+        }
+    }
+    if off < tamano {
+        // la metadata promete más bytes de los que los runs cubren
+        push_run(&mut runs, off, tamano - off, "pending", None);
+    }
+    Ok((bytes, runs))
+}
+
+/// Inventario guiado sobre FAT32: mismo suelo que el NTFS (tamaño preservado,
+/// huecos declarados, borrados bajo `_borrados/` sin renombrar, manifiesto).
+/// Las cadenas cortadas se declaran como razón; un fichero con tramos buenos
+/// pero cadena cortada sale `parcial`: lo que la cadena no mostró no se jura.
+fn extract_fat(
+    src: &mut dyn SectorSource,
+    map: &MapFile,
+    w: &crate::fsops::FatWalk,
+    out: &Path,
+    objs: &mut Vec<ObjRecord>,
+    interrupt: &dyn Fn() -> bool,
+) -> Result<bool, String> {
+    let mut usados: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut dirs = 0usize;
+    let mut extraidos = 0usize;
+    let mut completos = 0usize;
+    let mut pospuestos = 0usize;
+    let mut huecos = 0usize;
+    let mut aborted = false;
+    let mapa = SortedMap::new(map);
+    for (i, e) in w.entries.iter().enumerate() {
+        if interrupt() {
+            aborted = true;
+            break;
+        }
+        let mut rel = path_of_fat(w, i).trim_start_matches('/').to_string();
+        if rel.is_empty() {
+            continue; // la raíz es --out mismo
+        }
+        if e.is_directory {
+            fs::create_dir_all(out.join(&rel)).map_err(|er| format!("no se puede crear {}: {er}", rel))?;
+            dirs += 1;
+            continue;
+        }
+        if e.deleted {
+            rel = format!("_borrados/{rel}");
+        }
+        // colisiones de ruta: sufijo determinista por clúster inicial
+        let mut cand = out.join(&rel);
+        if !usados.insert(rel.to_lowercase()) {
+            let con_sufijo = format!("{rel}~{}", e.first_cluster);
+            cand = out.join(&con_sufijo);
+            usados.insert(con_sufijo.to_lowercase());
+        }
+        let anchor = e.runs.first().map(|&(s, _)| s).unwrap_or(0);
+        let id = stable_id("fat", &rel.to_lowercase(), anchor);
+        let confianza = if e.chain_broken { "media" } else { "alta" };
+        if e.runs.is_empty() {
+            if e.size > 0 {
+                pospuestos += 1;
+                objs.push(ObjRecord {
+                    id,
+                    rel,
+                    estado: "sin runs",
+                    origen: "fat",
+                    regla: "fat",
+                    confianza,
+                    tamano: e.size,
+                    huecos: 1,
+                    runs: vec![(0, e.size, "pending", None)],
+                    razon: format!("la entrada FAT promete {} B sin clústeres asignados", e.size),
+                });
+            }
+            continue;
+        }
+        let segs: Vec<Seg> = e.runs.iter().map(|&(s, ln)| Seg::Phys { start: s, len: ln }).collect();
+        let (bytes, runs) = materialize(src, &mapa, &segs, e.size)?;
+        write_atomic(&cand, &bytes)?;
+        let nh = runs.iter().filter(|(_, _, k, _)| *k != "good").count();
+        huecos += nh;
+        extraidos += 1;
+        let estado = if nh == 0 && !e.chain_broken { "completo" } else { "parcial" };
+        if estado == "completo" {
+            completos += 1;
+        }
+        let razon = if estado == "completo" {
+            String::new()
+        } else {
+            let mal: u64 = runs
+                .iter()
+                .filter(|(_, _, k, _)| *k != "good")
+                .map(|(_, l, _, _)| l.div_ceil(512))
+                .sum();
+            let mut r = if e.chain_broken {
+                format!(
+                    "cadena de clústeres cortada tras el clúster {} (bucle, defectuoso o lectura fallida); ",
+                    e.clusters.last().copied().unwrap_or(e.first_cluster)
+                )
+            } else {
+                String::new()
+            };
+            r.push_str(&format!(
+                "mapa: {}; {} sectores pendientes o agotados de {} prometidos",
+                e.map_status,
+                mal,
+                e.size.div_ceil(512)
+            ));
+            r
+        };
+        objs.push(ObjRecord {
+            id,
+            rel,
+            estado,
+            origen: "fat",
+            regla: "fat",
+            confianza,
+            tamano: e.size,
+            huecos: nh,
+            runs,
+            razon,
+        });
+    }
+    println!(
+        "inventoriado (FAT32): {} entradas · directorios creados: {} · ficheros extraídos: {} (completos: {}) · huecos declarados: {} · pospuestos: {} · cadenas cortadas: {}",
+        w.entries.len(),
+        dirs,
+        extraidos,
+        completos,
+        huecos,
+        pospuestos,
+        w.chain_warnings
     );
     if w.truncated {
         eprintln!("aviso: recorrido truncado en {} entradas (--max-entries)", w.entries.len());
@@ -395,7 +580,7 @@ impl SortedMap {
 /// Acumula un tramo fusionando vecinos del mismo kind SOLO si también son
 /// contiguos en la imagen (dos runs físicos separados nunca se funden en un
 /// byte_run con una sola imageoffset).
-fn push_run(runs: &mut Vec<(u64, u64, &'static str, Option<u64>)>, off: u64, len: u64, kind: &'static str, phys: Option<u64>) {
+fn push_run(runs: &mut Vec<ByteRun>, off: u64, len: u64, kind: &'static str, phys: Option<u64>) {
     if len == 0 {
         return;
     }
@@ -447,7 +632,7 @@ struct ObjRecord {
     confianza: &'static str,
     tamano: u64,
     huecos: usize,
-    runs: Vec<(u64, u64, &'static str, Option<u64>)>,
+    runs: Vec<ByteRun>,
     razon: String,
 }
 
@@ -631,8 +816,9 @@ fn parse_recover_args(rest: &[String]) -> Result<RecoverArgs, String> {
 fn usage_recover() -> ExitCode {
     eprintln!(
         "uso: regrow recover <imagen> --map M --out DIR [opciones]\n\
-         \x20 reconstrucción forense guiada por metadatos: lee la imagen y el mapa,\n\
-         \x20 escribe SOLO bajo --out; jamás toca la imagen, el mapa ni ningún medio.\n\
+         \x20 reconstrucción forense guiada por metadatos (NTFS y FAT32): lee la\n\
+         \x20 imagen y el mapa; escribe SOLO bajo --out; jamás toca la imagen, el\n\
+         \x20 mapa ni ningún medio.\n\
          \n\
          opciones:\n\
          \x20 --partition N    trabajar sobre la partición N (1.ª, 2.ª…)\n\
@@ -1121,5 +1307,90 @@ mod tests {
         assert_eq!(code, ExitCode::SUCCESS);
         assert!(man2.is_file());
         assert!(!out2.join("MANIFIESTO.jsonl").exists());
+    }
+
+    // ---- T12c: recover guiado sobre FAT32 ------------------------------------
+
+    #[test]
+    fn recover_fat32_extrae_arbol_con_borrados_y_huecos() {
+        let dir = dir_tmp("fat32");
+        let (mem, _) = crate::fsops::tests::fat_volume();
+        let img = dir.join("img.raw");
+        std::fs::write(&img, &mem.data).unwrap();
+        let mut map = MapFile::new(128);
+        map.set(0, 128, MapStatus::Good, 0);
+        map.set(4, 1, MapStatus::Failed, 0); // HOLA.TXT: su segundo clúster herido
+        map.set(11, 1, MapStatus::Scraped, 0); // MALA.TXT: su único clúster, agotado
+        let mp = dir.join("m.map");
+        map.save(&mp).unwrap();
+        let out = dir.join("out");
+        let code = cli_recover(&[
+            img.to_string_lossy().into_owned(),
+            "--map".into(),
+            mp.to_string_lossy().into_owned(),
+            "--out".into(),
+            out.to_string_lossy().into_owned(),
+        ]);
+        assert_eq!(code, ExitCode::SUCCESS);
+        // HOLA.TXT: tamaño real 1500; clúster sano, clúster herido en ceros,
+        // resto prometido pendiente.
+        let h = std::fs::read(out.join("HOLA.TXT")).unwrap();
+        assert_eq!(h.len(), 1500);
+        assert!(h[..512].iter().all(|b| *b == 3));
+        assert!(h[512..].iter().all(|b| *b == 0));
+        // LEEME.TXT bajo su subdirectorio, completo (100 B del clúster 10).
+        let l = std::fs::read(out.join("DOCS/LEEME.TXT")).unwrap();
+        assert_eq!(l.len(), 100);
+        assert!(l.iter().all(|b| *b == 10));
+        // Borrada 0xE5: bajo _borrados/ con su nombre intacto, contenido rescatado.
+        let o = std::fs::read(out.join("_borrados/\u{E5}OIDO.TXT")).unwrap();
+        assert_eq!(o.len(), 300);
+        assert!(o.iter().all(|b| *b == 9));
+        // MALA.TXT: cadena cortada y clúster agotado ⇒ tamaño preservado en ceros.
+        let m = std::fs::read(out.join("MALA.TXT")).unwrap();
+        assert_eq!(m.len(), 4096);
+        assert!(m.iter().all(|b| *b == 0));
+        let man = std::fs::read_to_string(out.join("MANIFIESTO.jsonl")).unwrap();
+        let linea = |n: &str| {
+            man.lines()
+                .find(|l| l.contains(&format!("\"ruta\":\"{n}\"")))
+                .unwrap_or_else(|| panic!("{n} sin estado en el manifiesto"))
+                .to_string()
+        };
+        let hm = linea("HOLA.TXT");
+        assert!(hm.contains("\"estado\":\"parcial\""));
+        assert!(hm.contains("\"regla\":\"fat\""));
+        assert!(hm.contains("{\"off\":0,\"len\":512,\"kind\":\"good\"}"));
+        let mm = linea("MALA.TXT");
+        assert!(mm.contains("\"estado\":\"parcial\""));
+        assert!(mm.contains("\"kind\":\"hole\""));
+        assert!(mm.contains("cadena"));
+        // LOOP.TXT: tramos buenos pero cadena cortada por bucle ⇒ parcial declarado.
+        assert!(linea("LOOP.TXT").contains("\"estado\":\"parcial\""));
+        assert!(out.join("DOCS").is_dir());
+        // DFXML: la parte buena de HOLA.TXT declara su posición real (sector 3).
+        let xml = std::fs::read_to_string(out.join("MANIFIESTO.xml")).unwrap();
+        assert!(xml.contains("imageoffset=\"1536\""));
+    }
+
+    #[test]
+    fn recover_sin_ntfs_ni_fat32_falla_sin_escribir() {
+        let dir = dir_tmp("nofs");
+        let img = dir.join("img.raw");
+        std::fs::write(&img, vec![0xABu8; 128 * 512]).unwrap();
+        let mut map = MapFile::new(128);
+        map.set(0, 128, MapStatus::Good, 0);
+        let mp = dir.join("m.map");
+        map.save(&mp).unwrap();
+        let out = dir.join("out");
+        let code = cli_recover(&[
+            img.to_string_lossy().into_owned(),
+            "--map".into(),
+            mp.to_string_lossy().into_owned(),
+            "--out".into(),
+            out.to_string_lossy().into_owned(),
+        ]);
+        assert_ne!(code, ExitCode::SUCCESS);
+        assert!(!out.exists()); // sin sistema de archivos reconocido, nada se crea
     }
 }

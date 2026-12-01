@@ -156,7 +156,7 @@ fn usage() -> ! {
          \x20                    tramo pendiente. Nunca escribe en medios ni imágenes.\n\
          \x20                    `regrow fs` a secas describe cada orden.\n\
          \x20 regrow recover <imagen> --map M --out DIR [--partition N] [--manifest F] [--dfxml F]\n\
-         \x20                    reconstrucción forense guiada por metadatos: lee imagen y\n\
+         \x20                    reconstrucción forense guiada por metadatos (NTFS y FAT32): lee imagen y\n\
          \x20                    mapa; escribe SOLO bajo --out, con tamaño preservado, huecos\n\
          \x20                    declarados, manifiesto JSONL y DFXML con IDs estables por\n\
          \x20                    objeto. Jamás escribe en la imagen ni en el mapa; abortable\n\
