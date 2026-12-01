@@ -429,25 +429,7 @@ pub fn merge_logs(old: &DiskLog, new_pass: &DiskLog) -> DiskLog {
     }
 
     // colapsar mapa → tramos run-length, fusionando contiguos del mismo flag
-    let mut cur: Option<Record> = None;
-    for (s, f) in merged {
-        match &mut cur {
-            Some(r) if r.flag == f && r.end() + 1 == s => r.run += 1,
-            _ => {
-                if let Some(r) = cur.take() {
-                    out_records.push(r);
-                }
-                cur = Some(Record {
-                    sector: s,
-                    flag: f,
-                    run: 1,
-                });
-            }
-        }
-    }
-    if let Some(r) = cur {
-        out_records.push(r);
-    }
+    out_records.extend(runs_from_map(merged));
 
     // Reinsertar las marcas S/L del span histórico  .
     if let Some(a) = floor {
@@ -473,6 +455,91 @@ pub fn merge_logs(old: &DiskLog, new_pass: &DiskLog) -> DiskLog {
         records: out_records,
         raw_footer: new_pass.raw_footer.clone(),
     }
+}
+
+/// Absorción del journal de una pasada truncada por un corte duro (RF-10). Un
+/// journal son records cerrados SIN marcas `S`/`L`, así que NO puede pasar por
+/// `merge_logs`: ese necesita el span del pase nuevo para aplicar flags y sin él
+/// descartaría justo lo recuperado. La regla aquí es más simple y más honesta:
+/// el flag recuperado MANDA en sus sectores, todo lo demás queda tal cual, y las
+/// marcas de borde que ya estaban se conservan — absorber jamás inventa un cierre.
+pub fn overlay_journal(log: &DiskLog, recovered: &[Record]) -> DiskLog {
+    // Expande lo ya registrado y encima lo recuperado: el journal manda sector a
+    // sector. Las marcas de borde no son un veredicto de sector (se reinsertan al
+    // final desde el log original; una que llegara en el journal se ignora).
+    let mut merged: std::collections::BTreeMap<u32, Flag> = std::collections::BTreeMap::new();
+    let plantar = |r: &Record, merged: &mut std::collections::BTreeMap<u32, Flag>| {
+        if matches!(r.flag, Flag::S | Flag::L) {
+            return;
+        }
+        for s in r.sector..=r.end() {
+            merged.insert(s, r.flag.canonical());
+        }
+    };
+    for r in &log.records {
+        plantar(r, &mut merged);
+    }
+    for r in recovered {
+        plantar(r, &mut merged);
+    }
+    let mut records = runs_from_map(merged);
+    // Los bordes del log original, intactos y canónicos (un `S`, un `L`).
+    if let Some(a) = log
+        .records
+        .iter()
+        .filter(|r| r.flag == Flag::S)
+        .map(|r| r.sector)
+        .min()
+    {
+        records.push(Record {
+            sector: a,
+            flag: Flag::S,
+            run: 1,
+        });
+    }
+    if let Some(e) = log
+        .records
+        .iter()
+        .filter(|r| r.flag == Flag::L)
+        .map(|r| r.end())
+        .max()
+    {
+        records.push(Record {
+            sector: e,
+            flag: Flag::L,
+            run: 1,
+        });
+    }
+    records.sort_by_key(|r| r.sector);
+    DiskLog {
+        records,
+        raw_footer: log.raw_footer.clone(),
+    }
+}
+
+/// Colapsa un mapa sector→flag en tramos run-length (contiguos del mismo flag).
+fn runs_from_map(map: std::collections::BTreeMap<u32, Flag>) -> Vec<Record> {
+    let mut out: Vec<Record> = Vec::new();
+    let mut cur: Option<Record> = None;
+    for (s, f) in map {
+        match &mut cur {
+            Some(r) if r.flag == f && r.end() + 1 == s => r.run += 1,
+            _ => {
+                if let Some(r) = cur.take() {
+                    out.push(r);
+                }
+                cur = Some(Record {
+                    sector: s,
+                    flag: f,
+                    run: 1,
+                });
+            }
+        }
+    }
+    if let Some(r) = cur {
+        out.push(r);
+    }
+    out
 }
 
 fn find(hay: &[u8], needle: &[u8], from: usize) -> Option<usize> {
@@ -1252,6 +1319,113 @@ mod journal_tests {
         j.remove().unwrap();
         assert!(!j.exists());
         j.remove().unwrap();
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    fn rec(sector: u32, flag: Flag, run: u32) -> Record {
+        Record { sector, flag, run }
+    }
+
+    fn body(log: &DiskLog) -> Vec<(u32, char, u32)> {
+        log.records
+            .iter()
+            .map(|r| (r.sector, r.flag.char(), r.run))
+            .collect()
+    }
+
+    /// El flag recuperado manda en sus sectores; lo demás queda intacto,
+    /// incluidas las bandas y los bordes del histórico.
+    #[test]
+    fn overlay_manda_el_flag_recuperado_y_preserva_lo_demais() {
+        let log = DiskLog {
+            records: vec![
+                rec(0, Flag::S, 1),
+                rec(100, Flag::B, 10),
+                rec(200, Flag::V, 3),
+                rec(300, Flag::B, 5),
+                rec(400, Flag::L, 1),
+            ],
+            raw_footer: b"footer".to_vec(),
+        };
+        let out = overlay_journal(
+            &log,
+            &[rec(105, Flag::R, 3), rec(300, Flag::R, 5)],
+        );
+        assert_eq!(
+            body(&out),
+            vec![
+                (0, 'S', 1),
+                (100, 'B', 5),
+                (105, 'R', 3),
+                (108, 'B', 2),
+                (200, 'V', 3),
+                (300, 'R', 5),
+                (400, 'L', 1),
+            ],
+            "el tramo recuperado parte el tramo viejo sin borrar sus vecinos"
+        );
+        assert_eq!(out.raw_footer, log.raw_footer, "el pie del histórico se conserva");
+    }
+
+    /// Absorber no declara un cierre: un journal nunca trae `L` y una que
+    /// llegara se ignora; el `S` histórico sigue siendo el primer sector escaneado.
+    #[test]
+    fn overlay_jamas_inventa_el_borde_final() {
+        let log = DiskLog {
+            records: vec![rec(0, Flag::S, 1), rec(10, Flag::B, 2)],
+            raw_footer: Vec::new(),
+        };
+        let out = overlay_journal(&log, &[rec(50, Flag::R, 4), rec(999, Flag::L, 1)]);
+        assert_eq!(body(&out), vec![(0, 'S', 1), (10, 'B', 2), (50, 'R', 4)]);
+        assert!(
+            !out.records.iter().any(|r| r.flag == Flag::L),
+            "un journal absorbido declaró un cierre que nadie midió"
+        );
+    }
+
+    /// Un record recuperado contiguo a un tramo viejo del mismo flag se fusiona
+    /// (el log queda en tramos run-length, no en unidades sueltas).
+    #[test]
+    fn overlay_reconstruye_tramos_run_length() {
+        let log = DiskLog {
+            records: vec![rec(0, Flag::S, 1), rec(1, Flag::B, 4), rec(9, Flag::L, 1)],
+            raw_footer: Vec::new(),
+        };
+        let out = overlay_journal(&log, &[rec(5, Flag::B, 2), rec(7, Flag::R, 1)]);
+        assert_eq!(
+            body(&out),
+            vec![(0, 'S', 1), (1, 'B', 6), (7, 'R', 1), (9, 'L', 1)],
+            "contiguos del mismo flag deben quedar en un solo tramo"
+        );
+    }
+
+    /// Round-trip completo del mecanismo de resistencia: lo que el journal
+    /// sobrevivió a un corte duro se planta sobre el histórico.
+    #[test]
+    fn overlay_absorbe_lo_que_sobrevivio_a_un_corte_duro() {
+        let d = dir_for("absorbe");
+        let p = LogJournal::journal_path(&d, 9);
+        // El corte dejó la última línea a medias.
+        std::fs::write(&p, b"20=R3\r\n24=B1\r\n2048=B1").unwrap();
+        let recovered = LogJournal::new(&p).read_records().unwrap();
+        assert_eq!(recovered.len(), 2);
+        let log = DiskLog {
+            records: vec![rec(0, Flag::S, 1), rec(10, Flag::X, 20)],
+            raw_footer: Vec::new(),
+        };
+        let out = overlay_journal(&log, &recovered);
+        assert_eq!(
+            body(&out),
+            vec![
+                (0, 'S', 1),
+                (10, 'X', 10),
+                (20, 'R', 3),
+                (23, 'X', 1),
+                (24, 'B', 1),
+                (25, 'X', 5),
+            ],
+            "lo recuperado no reemplaza lo que el registro ya decía fuera de esos sectores"
+        );
         std::fs::remove_dir_all(&d).ok();
     }
 }
