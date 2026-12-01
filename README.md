@@ -107,8 +107,14 @@ sudo regrow rescue imagen.raw --raw 2 --export-map imagen.map.log
 regrow fs report imagen.raw --map imagen.map.log --runs
 
 # Reconstrucción forense guiada por metadatos NTFS o FAT32: escribe solo
-# bajo --out, preserva tamaños, declara los huecos y deja manifiesto JSONL + DFXML
+# bajo --out, preserva tamaños, declara los huecos y deja manifiesto JSONL + DFXML.
+# Como último recurso talla además las zonas sin dueño y los tramos pendientes
+# del mapa, adjudicándolos a su dueño o al nombre que sus bytes declaran
 regrow recover imagen.raw --map imagen.map.log --out recuperado
+
+# Ajustar el tallado de último recurso: regiones extra, firmas propias, hilos
+regrow recover imagen.raw --map imagen.map.log --out recuperado \
+  --where 15400000-15900000 --sigs firmas.txt --jobs 4
 
 # Pasada quirúrgica: solo los tramos que un mapa ajeno dejó pendientes
 sudo regrow testwrite --raw 2 --import-map imagen.map.log --backup /tmp/respaldo

@@ -295,7 +295,7 @@ fn run_with(reader: &mut dyn BufRead, o: &CommonOpts) -> ExitCode {
         println!("6. Ver estadísticas");
         println!("7. Salir");
         println!("f. Ver capa lógica sin montar (fs status: firmas, layout y estado según el mapa; solo lectura)");
-        println!("r. Recuperar desde la imagen (recover guiado por metadatos: escribe solo en un directorio de salida; la imagen queda intacta)");
+        println!("r. Recuperar desde la imagen (recover guiado por metadatos y tallado de último recurso: escribe solo en un directorio de salida; la imagen queda intacta)");
         let choice = match ask(reader, "Elige [1-7]: ") {
             Some(c) => c,
             None => break,

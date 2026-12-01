@@ -48,6 +48,9 @@ pub fn cli_recover(args: &[String]) -> ExitCode {
             partition: a.partition,
             max_entries: a.max_entries,
             carve: a.carve,
+            sigs: a.sigs.as_deref(),
+            jobs: a.jobs,
+            region: &a.region,
         },
         &|| crate::tui::interrupted(),
     )
@@ -63,6 +66,9 @@ struct RunCtx<'a> {
     partition: Option<usize>,
     max_entries: usize,
     carve: crate::carve::CarveMode,
+    sigs: Option<&'a Path>,
+    jobs: usize,
+    region: &'a [(u64, u64)],
 }
 
 /// Pipeline completo sobre la imagen: abrir→caminar→extraer→comitar.
@@ -146,9 +152,29 @@ fn extract_run(ctx: &RunCtx, interrupt: &dyn Fn() -> bool) -> ExitCode {
     // lo que los metadatos no cubren o no reclaman
     if !aborted && ctx.carve != crate::carve::CarveMode::Off {
         let mode = if sin_fs { crate::carve::CarveMode::Full } else { ctx.carve };
-        let sigs = crate::carve::baseline_sigs();
-        let ranges = crate::carve::carve_scope(mode, &map, &bitmap, &claimed, &[]);
-        let plan = CarvePlan { sigs: &sigs, ranges: &ranges, jobs: 1 };
+        // las firmas externas reemplazan por completo a la base; el archivo
+        // nunca aborta: cada registro mal formado es un aviso (RF-4)
+        let sigs = match ctx.sigs {
+            Some(p) => {
+                let text = match fs::read_to_string(p) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        return rec_err(format!("no se pudo leer --sigs {}: {e}", p.display()))
+                    }
+                };
+                let (s, warns) = crate::carve::parse_sigs(&text);
+                for w in warns {
+                    eprintln!("aviso: firma ignorada: {w}");
+                }
+                if s.is_empty() {
+                    eprintln!("aviso: --sigs no aporta firmas válidas: el tallado no encontrará nada");
+                }
+                s
+            }
+            None => crate::carve::baseline_sigs(),
+        };
+        let ranges = crate::carve::carve_scope(mode, &map, &bitmap, &claimed, ctx.region);
+        let plan = CarvePlan { sigs: &sigs, ranges: &ranges, jobs: ctx.jobs };
         if let Err(e) = extract_carved(&mut view, &map, &plan, &mut objs, ctx.out, interrupt) {
             return rec_err(e);
         }
@@ -1102,6 +1128,9 @@ struct RecoverArgs {
     partition: Option<usize>,
     max_entries: usize,
     carve: crate::carve::CarveMode,
+    sigs: Option<PathBuf>,
+    jobs: usize,
+    region: Vec<(u64, u64)>,
 }
 
 fn parse_recover_args(rest: &[String]) -> Result<RecoverArgs, String> {
@@ -1113,6 +1142,9 @@ fn parse_recover_args(rest: &[String]) -> Result<RecoverArgs, String> {
     let mut partition: Option<usize> = None;
     let mut max_entries = 1_000_000usize;
     let mut carve = crate::carve::CarveMode::Auto;
+    let mut sigs: Option<PathBuf> = None;
+    let mut jobs = 1usize;
+    let mut region: Vec<(u64, u64)> = Vec::new();
     let mut i = 0usize;
     while i < rest.len() {
         let flag = rest[i].as_str();
@@ -1136,6 +1168,18 @@ fn parse_recover_args(rest: &[String]) -> Result<RecoverArgs, String> {
                 carve = crate::carve::CarveMode::parse(&v)
                     .ok_or_else(|| format!("--carve necesita off|auto|full (recibido: {v})"))?;
             }
+            "--sigs" => sigs = Some(PathBuf::from(next("--sigs")?)),
+            "--jobs" => {
+                let v = next("--jobs")?;
+                jobs = v.parse().map_err(|_| format!("--jobs necesita un número 1..8: {v}"))?;
+                if !(1..=8).contains(&jobs) {
+                    return Err(format!("--jobs admite 1..8 (recibido: {jobs})"));
+                }
+            }
+            "--where" => {
+                let v = next("--where")?;
+                region.extend(parse_region(&v)?);
+            }
             _ if flag.starts_with('-') => return Err(format!("flag desconocido: {flag}")),
             _ => {
                 if image.is_some() {
@@ -1155,7 +1199,33 @@ fn parse_recover_args(rest: &[String]) -> Result<RecoverArgs, String> {
         partition,
         max_entries,
         carve,
+        sigs,
+        jobs,
+        region,
     })
+}
+
+/// Regiones `--where`: «A-B[,C-D]» con A y B sectores inclusivos (A ≤ B).
+/// Se repite acumulando; mal formada ⇒ error claro (un rango inventado
+/// no puede tallarse a ciegas).
+fn parse_region(s: &str) -> Result<Vec<(u64, u64)>, String> {
+    let mut out = Vec::new();
+    for part in s.split(',') {
+        let part = part.trim();
+        let (a, b) = match part.split_once('-') {
+            Some((a, b)) => (a, b),
+            None => return Err(format!("--where necesita rangos «A-B» (recibido: {part})")),
+        };
+        let (a, b): (u64, u64) = match (a.trim().parse(), b.trim().parse()) {
+            (Ok(a), Ok(b)) => (a, b),
+            _ => return Err(format!("--where necesita sectores numéricos: «{part}»")),
+        };
+        if a > b {
+            return Err(format!("--where: rango invertido «{part}» (A debe ser ≤ B)"));
+        }
+        out.push((a, b - a + 1));
+    }
+    Ok(out)
 }
 
 fn usage_recover() -> ExitCode {
@@ -1169,6 +1239,10 @@ fn usage_recover() -> ExitCode {
          \x20 --partition N    trabajar sobre la partición N (1.ª, 2.ª…)\n\
          \x20 --max-entries N  tope de entradas del recorrido (defecto 1.000.000)\n\
          \x20 --carve M        tallado de último recurso: off|auto|full (defecto auto)\n\
+         \x20 auto talla solo lo asignado sin dueño y lo pendiente del mapa;\n\
+         \x20 --where A-B[,C-D] añade regiones extra (sectores inclusivos)\n\
+         \x20 --sigs F         archivo de firmas que reemplaza al juego base\n\
+         \x20 --jobs N         hilos del escáner (1..8; el resultado no cambia)\n\
          \x20 --manifest F     manifiesto JSONL (defecto: <out>/MANIFIESTO.jsonl)\n\
          \x20 --dfxml F        DFXML de recuperación (defecto: <out>/MANIFIESTO.xml)\n"
     );
@@ -1583,6 +1657,9 @@ mod tests {
                 partition: None,
                 max_entries: 100_000,
                 carve: crate::carve::CarveMode::Off,
+                sigs: None,
+                jobs: 1,
+                region: &[],
             },
             &hook,
         );
@@ -1947,5 +2024,146 @@ mod tests {
         }
         let ids: std::collections::HashSet<&str> = a.iter().map(|t| t.0.as_str()).collect();
         assert_eq!(ids.len(), 2, "el mismo dueño y sector no debe fundir dos objetos en un id");
+    }
+
+    // ---- T18: --sigs/--jobs/--where + gate de imagen de referencia -----------
+
+    fn args_of(v: &[&str]) -> Vec<String> {
+        let mut a: Vec<String> = vec![
+            "img.raw".into(),
+            "--map".into(),
+            "m.map".into(),
+            "--out".into(),
+            "o".into(),
+        ];
+        a.extend(v.iter().map(|s| s.to_string()));
+        a
+    }
+
+    #[test]
+    fn flags_de_tallado_se_parsean_y_validan() {
+        let a = parse_recover_args(&args_of(&["--where", "10-12,40-40", "--where", "7-8"])).unwrap();
+        assert_eq!(a.region, vec![(10, 3), (40, 1), (7, 2)]);
+        assert_eq!(a.jobs, 1);
+        assert!(a.sigs.is_none());
+        assert!(parse_recover_args(&args_of(&["--where", "10"])).is_err());
+        assert!(parse_recover_args(&args_of(&["--where", "12-10"])).is_err());
+        assert!(parse_recover_args(&args_of(&["--where", "a-b"])).is_err());
+        assert!(parse_recover_args(&args_of(&["--jobs", "0"])).is_err());
+        assert!(parse_recover_args(&args_of(&["--jobs", "9"])).is_err());
+        assert!(parse_recover_args(&args_of(&["--jobs", "x"])).is_err());
+        assert_eq!(parse_recover_args(&args_of(&["--jobs", "4"])).unwrap().jobs, 4);
+        assert_eq!(
+            parse_recover_args(&args_of(&["--sigs", "firmas.txt"])).unwrap().sigs,
+            Some(PathBuf::from("firmas.txt"))
+        );
+        assert!(parse_recover_args(&args_of(&["--carve", "a_loca"])).is_err());
+    }
+
+    #[test]
+    fn recover_where_y_sigs_extienden_y_reemplazan_el_tallado() {
+        let dir = dir_tmp("where_sigs");
+        let (mut mem, _) = crate::fsops::tests::fat_volume();
+        // jpeg Canon en sector 40 (huérfano con nombre propio)
+        let blob = crate::recover::namer::tests::canon_jpeg();
+        mem.data[20480..20480 + blob.len()].copy_from_slice(&blob);
+        mem.data[20620..20622].copy_from_slice(&[0xFF, 0xD9]);
+        // png sin señal propia en sector 60
+        mem.data[30720..30728].copy_from_slice(&[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]);
+        mem.data[30728..30780].fill(0x77);
+        mem.data[30780..30788].copy_from_slice(&[0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82]);
+        let img = dir.join("img.raw");
+        std::fs::write(&img, &mem.data).unwrap();
+        let mut map = MapFile::new(128);
+        map.set(0, 128, MapStatus::Good, 0);
+        map.set(4, 1, MapStatus::Failed, 0);
+        map.set(11, 1, MapStatus::Scraped, 0);
+        let mp = dir.join("m.map");
+        map.save(&mp).unwrap();
+        let cli = |out: &Path, extra: &[&str]| -> ExitCode {
+            let mut a = vec![
+                img.to_string_lossy().into_owned(),
+                "--map".into(),
+                mp.to_string_lossy().into_owned(),
+            ];
+            a.extend(extra.iter().map(|s| s.to_string()));
+            a.extend(vec!["--out".into(), out.to_string_lossy().into_owned()]);
+            cli_recover(&a)
+        };
+        // auto sin --where: solo se talla lo pendiente (4 y 11), donde no hay señales
+        let out1 = dir.join("out1");
+        assert_eq!(cli(&out1, &[]), ExitCode::SUCCESS);
+        assert!(!out1.join("_sin_nombre").exists());
+        // --where añade la región que el operador pide explícitamente
+        let out2 = dir.join("out2");
+        assert_eq!(cli(&out2, &["--where", "40-40"]), ExitCode::SUCCESS);
+        assert!(out2.join("_sin_nombre/IMG_1234.jpg").is_file());
+        // --sigs reemplaza por completo el juego base; mal formada ⇒ aviso, no aborta
+        let sigs_file = dir.join("firmas.txt");
+        std::fs::write(&sigs_file, "foto 89504e470d0a 49454e44ae426082 max=1MiB\nmala no-es-hex\n").unwrap();
+        let out3 = dir.join("out3");
+        assert_eq!(
+            cli(&out3, &["--where", "40-40,60-60", "--sigs", &sigs_file.to_string_lossy()]),
+            ExitCode::SUCCESS
+        );
+        let man = std::fs::read_to_string(out3.join("MANIFIESTO.jsonl")).unwrap();
+        assert!(man.contains("\"firma\":\"foto\""));
+        assert!(out3.join("_sin_nombre/foto/sin-fecha_0000003c_1.foto").is_file());
+        // con firmas propias la base ya no existe: el jpeg de 40 no se talla
+        assert!(!out3.join("_sin_nombre/IMG_1234.jpg").exists());
+    }
+
+    #[test]
+    fn recover_jobs_no_cambia_el_resultado_del_tallado() {
+        let dir = dir_tmp("jobs");
+        let (mut mem, _) = crate::fsops::tests::fat_volume();
+        // jpeg cerrado por su pie, cruzando el sector agotado 11 (auto lo talla)
+        mem.data[11 * 512 + 40..11 * 512 + 43].copy_from_slice(&[0xFF, 0xD8, 0xFF]);
+        mem.data[11 * 512 + 43..12 * 512 + 100].fill(0x55);
+        mem.data[12 * 512 + 100..12 * 512 + 102].copy_from_slice(&[0xFF, 0xD9]);
+        let img = dir.join("img.raw");
+        std::fs::write(&img, &mem.data).unwrap();
+        let mut map = MapFile::new(128);
+        map.set(0, 128, MapStatus::Good, 0);
+        map.set(4, 1, MapStatus::Failed, 0);
+        map.set(11, 1, MapStatus::Scraped, 0);
+        let mp = dir.join("m.map");
+        map.save(&mp).unwrap();
+        let run = |jobs: &str| -> String {
+            let out = dir.join(format!("out_{jobs}"));
+            let code = cli_recover(&[
+                img.to_string_lossy().into_owned(),
+                "--map".into(),
+                mp.to_string_lossy().into_owned(),
+                "--out".into(),
+                out.to_string_lossy().into_owned(),
+                "--jobs".into(),
+                jobs.into(),
+            ]);
+            assert_eq!(code, ExitCode::SUCCESS);
+            std::fs::read_to_string(out.join("MANIFIESTO.jsonl")).unwrap()
+        };
+        let m1 = run("1");
+        let m4 = run("4");
+        assert_eq!(m1, m4, "el nº de hilos no puede cambiar el resultado");
+        // el tallado cae dentro del autoalcance porque 11 está agotado
+        assert!(m1.contains("\"firma\":\"jpeg\""));
+        // su pie está más allá del tramo pendiente: corta por tope de alcance
+        // y el sector agotado queda declarado como hueco en ceros
+        assert!(m1.contains("tope de tamaño o de alcance"));
+        assert!(m1.contains("pendientes o agotados"));
+        assert!(m1.contains("\"estado\":\"parcial\""));
+    }
+
+    #[test]
+    fn imagen_de_referencia_solo_si_el_autor_la_señala() {
+        // Gate real de validación en campo: solo corre con REGROW_REF_IMG +
+        // REGROW_REF_MAP y bajo `ionice -c 3 nice -n 19` (nunca molestando
+        // al disco en producción). Sin las variables se salta limpiamente.
+        let Ok(img) = std::env::var("REGROW_REF_IMG") else { return };
+        let Ok(map) = std::env::var("REGROW_REF_MAP") else { return };
+        let out = std::env::var("REGROW_REF_OUT").unwrap_or_else(|_| "recover-ref".into());
+        let code = cli_recover(&[img, "--map".into(), map, "--out".into(), out]);
+        assert_eq!(code, ExitCode::SUCCESS);
     }
 }

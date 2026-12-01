@@ -24,6 +24,23 @@ y el versionado sigue [Semantic Versioning](https://semver.org/lang/es/).
   además reconstruye nombres largos (LFN) y declara las cadenas de
   clústeres cortadas (bucle, clúster defectuoso o lectura fallida) en
   la razón de cada objeto.
+- `recover` incorpora el tallado por firmas como último recurso
+  (`--carve off|auto|full`, defecto `auto`): `auto` talla solo lo
+  asignado sin dueño según la `$Bitmap`, los tramos que el mapa dejó
+  pendientes y las regiones `--where A-B[,C-D]` que pida el operador;
+  `full` recorre la imagen entera. Los objetos tallados se adjudican al
+  dueño del solape máximo (heredan su nombre bajo `_tallados/`, y el
+  dueño los registra en `tambien_toca`); los huérfanos toman nombre de
+  las señales del propio objeto (número de fichero MakerNote,
+  DateTimeOriginal o fecha de creación MP4, títulos internos) y, sin
+  ninguna señal, van a un bucket declaradamente sin nombre bajo
+  `_sin_nombre/`, nunca a un contador opaco. `--sigs F` reemplaza el
+  juego base de firmas (una firma mal formada es aviso, no aborta);
+  `--jobs N` (1..8) paraleliza el escáner sin cambiar el resultado.
+  Sin NTFS ni FAT32 reconocibles, la reconstrucción guiada se degrada
+  a tallado con aviso explícito de lo que se pierde. Inspirado
+  conceptualmente en herramientas de carving como TestDisk/PhotoRec,
+  sin derivar su código.
 - `fs report … --runs`: vista JSONL por entrada de la `$MFT` con sus
   tramos de datos (buenos/pendientes/agotados) y daño porcentual.
 - `fs ls` y `fs report` rellenan desde `$MFTMirr` los primeros registros
