@@ -8,6 +8,22 @@ y el versionado sigue [Semantic Versioning](https://semver.org/lang/es/).
 
 ### Added
 
+- Semántica de escritura: nuevas opciones `--sync
+  off|checkpoint|every|sector` y `--compare off|on|auto`. Defaults de
+  durabilidad por modo: `every` (descarga tras cada escritura) en
+  `repair`/`refresh`/`regenerate`/`testwrite` sobre medio; `checkpoint` en
+  `rescue`, con el orden fsync(destino) → mapfile en cada commit: el mapa
+  no puede declarar sectores que el medio no haya llegado a persistir. Al
+  cierre de cada pasada se aplica la máxima durabilidad del destino
+  (fichero: fsync + `F_FULLFSYNC`; en nodos crudos `F_FULLFSYNC` no es
+  soportado — se degrada a fsync y se declara). `--compare` omite la
+  escritura física cuando el destino ya contiene exactamente esos bytes
+  (unidades «ya buenas», contabilizadas sin fingir escritura; `auto` solo
+  enciende en `refresh`/`regenerate` sobre medio sólido detectado). Un
+  fallo de escritura o de descarga aborta la pasada limpiamente: estado y
+  mapfile intactos, causa explícita y salida distinta de cero. Panel y
+  resumen declaran la garantía realmente aplicada por destino y su coste
+  medido en descargas.
 - `fs`: capa lógica de solo lectura sobre una imagen o medio (o sobre una
   de sus particiones con `--partition N`). `regrow fs status` informa de
   firmas y tablas MBR/GPT (CRC del header y del array, con su backup), de
