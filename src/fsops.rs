@@ -1376,6 +1376,82 @@ pub fn write_report(w: &MftWalk, layout: &NtfsBpb, map: &MapFile, out: &mut dyn 
     Ok(())
 }
 
+/// Informe JSONL por entrada (`fs report --runs`): cada fichero con sus
+/// tramos de datos y el estado contra el mapfile (buenos/pendientes/agotados,
+/// % herido). Los huecos sparse se serializan solo con su tamaño: no tienen
+/// posición real en el medio. Los runs basura se cuentan, nunca se inventan.
+pub fn write_report_runs(w: &MftWalk, layout: &NtfsBpb, map: &MapFile, out: &mut dyn std::io::Write) -> std::io::Result<()> {
+    let ovs = entry_overlap(w, layout, map);
+    let mut completas = 0usize;
+    let mut parciales = 0usize;
+    let mut sin_runs = 0usize;
+    let mut sin_datos = 0usize;
+    let mut directorios = 0usize;
+    for (ov, e) in ovs.iter().zip(w.entries.iter()) {
+        match ov.state {
+            "completo" => completas += 1,
+            "parcial" => parciales += 1,
+            "sin runs" => sin_runs += 1,
+            "sin datos" => sin_datos += 1,
+            _ => directorios += 1,
+        }
+        let runs = ov
+            .runs
+            .iter()
+            .map(|r| {
+                if r.sparse {
+                    format!("{{\"hueco\":{},\"kind\":\"hueco\"}}", r.len)
+                } else {
+                    format!(
+                        "{{\"tramo\":[{},{}],\"kind\":\"datos\",\"buenos\":{},\"pendientes\":{},\"agotados\":{}}}",
+                        r.start,
+                        r.start.saturating_add(r.len),
+                        r.good,
+                        r.pending,
+                        r.exhausted
+                    )
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        writeln!(
+            out,
+            "{{\"entrada\":{{\"ref\":{},\"nombre\":\"{}\",\"path\":\"{}\",\"tipo\":\"{}\",\"borrado\":{},\
+             \"resident\":{},\"estado\":\"{}\",\"mapa\":\"{}\",\"sectores\":{},\"buenos\":{},\
+             \"pendientes\":{},\"agotados\":{},\"herido_pct\":{},\"runs_ignorados\":{},\"runs\":[{}]}}}}",
+            ov.number,
+            json_escape(&e.name),
+            json_escape(&path_of(w, ov.idx)),
+            if e.is_directory { "directorio" } else { "archivo" },
+            e.deleted,
+            ov.resident,
+            ov.state,
+            e.map_status,
+            ov.total,
+            ov.good,
+            ov.pending,
+            ov.exhausted,
+            ov.hurt_pct,
+            ov.skipped_runs,
+            runs
+        )?;
+    }
+    writeln!(
+        out,
+        "{{\"resumen_runs\":{{\"entradas\":{},\"completas\":{},\"parciales\":{},\"sin_runs\":{},\
+         \"sin_datos\":{},\"directorios\":{},\"registros_escaneados\":{},\"registros_no_parseables\":{}}}}}",
+        ovs.len(),
+        completas,
+        parciales,
+        sin_runs,
+        sin_datos,
+        directorios,
+        w.records_scanned,
+        w.records_bad
+    )?;
+    Ok(())
+}
+
 // --------------------------------------------------------------------- CLI -----
 
 fn fs_usage() -> ExitCode {
@@ -1386,13 +1462,15 @@ fn fs_usage() -> ExitCode {
          \x20 status  firmas y layout (MBR/GPT, NTFS/FAT32) con estado según el mapa\n\
          \x20 ls      listado de la $MFT sin montar (borrados marcados como [borrado])\n\
          \x20 report  JSONL tramo-pendiente → metadatos afectados (necesita --map)\n\
+         \x20         report --runs: JSONL por entrada con sus tramos de datos\n\
          \n\
          opciones:\n\
          \x20 --map M          mapfile para etiquetar el estado de cada estructura\n\
          \x20 --partition N    trabajar sobre la partición N (1.ª, 2.ª…) en lugar del sector 0\n\
          \x20 --path RUTA      subdirectorio a listar en ls (defecto /)\n\
          \x20 --out F          escribir el informe en F (defecto: salida estándar)\n\
-         \x20 --max-entries N  tope de entradas del recorrido (defecto 1.000.000)\n"
+         \x20 --max-entries N  tope de entradas del recorrido (defecto 1.000.000)\n\
+         \x20 --runs           report: informe por entrada (tramos de datos y daño %)\n"
     );
     ExitCode::from(2)
 }
@@ -1406,6 +1484,7 @@ struct FsArgs {
     path: String,
     out: Option<PathBuf>,
     max_entries: usize,
+    runs: bool,
 }
 
 fn parse_fs_args(rest: &[String]) -> Result<FsArgs, String> {
@@ -1418,6 +1497,7 @@ fn parse_fs_args(rest: &[String]) -> Result<FsArgs, String> {
         path: "/".into(),
         out: None,
         max_entries: 1_000_000,
+        runs: false,
     };
     let mut i = 0usize;
     while i < rest.len() {
@@ -1445,6 +1525,7 @@ fn parse_fs_args(rest: &[String]) -> Result<FsArgs, String> {
             "--max-entries" => {
                 a.max_entries = next("--max-entries")?.parse().map_err(|_| "--max-entries necesita un número".to_string())?
             }
+            "--runs" => a.runs = true,
             _ if flag.starts_with('-') => return Err(format!("flag desconocido: {flag}")),
             _ => {
                 if a.image.is_some() {
@@ -1861,7 +1942,12 @@ fn cmd_report(a: &FsArgs) -> ExitCode {
                 Err(e) => return fs_err(format!("no se puede escribir {}: {e}", p.display())),
             };
             let mut buf = std::io::BufWriter::new(file);
-            match write_report(&w, &layout, &map, &mut buf) {
+            let res = if a.runs {
+                write_report_runs(&w, &layout, &map, &mut buf)
+            } else {
+                write_report(&w, &layout, &map, &mut buf)
+            };
+            match res {
                 Ok(()) => {
                     if buf.flush().is_err() {
                         return fs_err("error al cerrar el informe".into());
@@ -1880,7 +1966,12 @@ fn cmd_report(a: &FsArgs) -> ExitCode {
         None => {
             let stdout = std::io::stdout();
             let mut lock = stdout.lock();
-            match write_report(&w, &layout, &map, &mut lock) {
+            let res = if a.runs {
+                write_report_runs(&w, &layout, &map, &mut lock)
+            } else {
+                write_report(&w, &layout, &map, &mut lock)
+            };
+            match res {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => fs_err(format!("error escribiendo informe: {e}")),
             }
@@ -2698,6 +2789,101 @@ mod tests {
         assert_eq!(ov[0].good, 32 + 16);
         assert_eq!(ov[0].pending, 0);
         assert_eq!(ov[0].state, "completo");
+    }
+
+    // ---- Spec 004 T2: fs report --runs --------------------------------------
+
+    #[test]
+    fn report_runs_por_entrada_en_fixture() {
+        let (mut mem, layout) = mini_imagen();
+        let map = mini_mapa();
+        let w = walk_mft(&mut mem, Some(&map), &layout, 100_000).unwrap();
+        let mut out = Vec::new();
+        write_report_runs(&w, &layout, &map, &mut out).unwrap();
+        let lineas: Vec<String> = String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(String::from)
+            .collect();
+        assert_eq!(lineas.len(), w.entries.len() + 1); // una por entrada + resumen
+        let find = |n: &str| {
+            lineas
+                .iter()
+                .position(|l| l.contains(&format!("\"nombre\":\"{n}\"")))
+                .unwrap()
+        };
+        // hola.txt: su único run (80..112) sin mapear entero.
+        let h = &lineas[find("hola.txt")];
+        assert!(h.contains("\"estado\":\"parcial\""));
+        assert!(h.contains("\"tramo\":[80,112]"));
+        assert!(h.contains("\"pendientes\":32"));
+        assert!(h.contains("\"herido_pct\":100"));
+        // $MFT: 64 sectores 16..80 → 4 buenos, 2 agotados, 58 pendientes.
+        let m = &lineas[find("$MFT")];
+        assert!(m.contains("\"tramo\":[16,80]"));
+        assert!(m.contains("\"buenos\":4"));
+        assert!(m.contains("\"agotados\":2"));
+        assert!(m.contains("\"herido_pct\":93"));
+        // Estados especiales; el borrado se marca, no desaparece del informe.
+        assert!(lineas[find("datos")].contains("\"estado\":\"directorio\""));
+        assert!(lineas[find("borrado.txt")].contains("\"estado\":\"sin runs\""));
+        assert!(lineas[find("borrado.txt")].contains("\"borrado\":true"));
+        // Resumen por estado al final.
+        let r = &lineas[lineas.len() - 1];
+        assert!(r.contains("\"entradas\":5"));
+        assert!(r.contains("\"completas\":0"));
+        assert!(r.contains("\"parciales\":2"));
+        assert!(r.contains("\"sin_runs\":1"));
+        assert!(r.contains("\"directorios\":2"));
+    }
+
+    #[test]
+    fn report_runs_serializa_huecos_sparse_y_runs_basura() {
+        let (_, layout) = mini_imagen();
+        let mut map = MapFile::new(4096);
+        map.set(0, 4096, MapStatus::Good, 0);
+        let w = MftWalk {
+            entries: vec![MftEntry {
+                number: 7,
+                name: "frag".into(),
+                parent: Some(5),
+                is_directory: false,
+                deleted: false,
+                real_size: 5120,
+                sector_start: 0,
+                sectors: 2,
+                map_status: "terminado",
+                fixups_ok: true,
+                data_runs: vec![
+                    Run { clusters: 4, lcn: 5, hole: false },
+                    Run { clusters: 2, lcn: 0, hole: true },
+                    Run { clusters: 1, lcn: -3, hole: false },
+                ],
+                resident: false,
+            }],
+            mft_start: 16,
+            mft_sectors: 2,
+            records_scanned: 1,
+            records_bad: 0,
+            window_reads_failed: 0,
+            truncated: false,
+        };
+        let mut out = Vec::new();
+        write_report_runs(&w, &layout, &map, &mut out).unwrap();
+        let s = String::from_utf8(out).unwrap();
+        assert!(s.contains("\"tramo\":[40,72]")); // LCN5 × 8 sectores
+        assert!(s.contains("\"hueco\":16")); // sparse: solo tamaño, sin posición
+        assert!(s.contains("\"runs_ignorados\":1"));
+        assert!(s.contains("\"estado\":\"completo\""));
+    }
+
+    #[test]
+    fn parse_fs_acepta_runs_y_rechaza_lo_desconocido() {
+        let a = parse_fs_args(&["img.raw".into(), "--map".into(), "m.map".into(), "--runs".into()]).unwrap();
+        assert!(a.runs);
+        let b = parse_fs_args(&["img.raw".into()]).unwrap();
+        assert!(!b.runs);
+        assert!(parse_fs_args(&["img.raw".into(), "--run".into()]).is_err());
     }
 
     #[test]
