@@ -62,6 +62,58 @@ pub enum RunMode {
     TestWrite,
 }
 
+/// Nivel de durabilidad de las escrituras: con qué frecuencia debe
+/// descargarse el destino antes de aceptar la siguiente unidad. Orden creciente
+/// de garantía.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyncLevel {
+    /// Sin descargas explícitas: decide el SO (solo si el operador lo pide).
+    Off,
+    /// Descarga en cada comit de checkpoint y al cierre. Default de los modos
+    /// de imagen (rescue/fill). RF-10: SIEMPRE antes de guardar estado/mapfile.
+    Checkpoint,
+    /// Descarga tras cada escritura en la unidad natural de la fase (sector en
+    /// los quirúrgicos sector a sector; bloque en bulk). Default en los modos
+    /// sobre medio.
+    Every,
+    /// Descarga tras cada sector físico, incluso dentro de unidades bulk: la
+    /// máxima presión remapeante. Nivel explícito del operador.
+    Sector,
+}
+
+impl SyncLevel {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "off" => Some(Self::Off),
+            "checkpoint" => Some(Self::Checkpoint),
+            "every" => Some(Self::Every),
+            "sector" => Some(Self::Sector),
+            _ => None,
+        }
+    }
+    pub fn word(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Checkpoint => "checkpoint",
+            Self::Every => "every",
+            Self::Sector => "sector",
+        }
+    }
+}
+
+/// Default de `--sync` por modo: los modos quirúrgicos
+/// sobre medio descargan en cada escritura (buscan remapeo observable); Scan no
+/// escribe datos. Un valor explícito manda siempre. Los modos de imagen
+/// (rescue/fill), gestionados en `rescue`, arrancan en `Checkpoint`.
+pub fn resolve_sync(mode: RunMode, flag: Option<SyncLevel>) -> SyncLevel {
+    flag.unwrap_or(match mode {
+        RunMode::Repair | RunMode::Refresh | RunMode::Regenerate | RunMode::TestWrite => {
+            SyncLevel::Every
+        }
+        RunMode::Scan => SyncLevel::Off,
+    })
+}
+
 /// Umbrales de latencia en ms, estrictamente crecientes :
 /// clasifican las lecturas lentas en bandas T1..T4. `bands[3]` es el umbral
 /// de retardo (T4) y coincide con `EngineOptions.delay`.
@@ -102,6 +154,9 @@ pub struct EngineOptions {
     /// ajeno) y cada sector visitado se trata como problemático aunque hoy lea
     /// bien: la autoridad sobre qué tocar es el mapa, no el latómetro.
     pub ranges: Option<Vec<(u32, u32)>>,
+    /// Nivel de durabilidad de las escrituras. El constructor lo
+    /// deja en el default del modo; el CLI lo puede sobreescribir.
+    pub sync: SyncLevel,
 }
 
 impl EngineOptions {
@@ -117,6 +172,7 @@ impl EngineOptions {
             verify: false,
             op_timeout: Duration::from_secs(30),
             ranges: None,
+            sync: resolve_sync(mode, None),
         }
     }
 
@@ -1893,5 +1949,46 @@ mod tests {
         assert_eq!(rep.stats.tested_ok, 1);
         assert_eq!(rep.stats.recovered, 1);
         assert!(rep.records.iter().any(|r| r.flag == Flag::R && r.sector == 5));
+    }
+
+    // ---- modelo SyncLevel y defaults por modo ----
+
+    #[test]
+    fn resolve_sync_default_por_modo() {
+        // Quirúrgicos sobre medio: cada escritura.
+        for m in [RunMode::Repair, RunMode::Refresh, RunMode::Regenerate, RunMode::TestWrite] {
+            assert_eq!(resolve_sync(m, None), SyncLevel::Every, "{:?}", m);
+        }
+        // Scan no escribe datos en el medio: sin descargas.
+        assert_eq!(resolve_sync(RunMode::Scan, None), SyncLevel::Off);
+    }
+
+    #[test]
+    fn resolve_sync_exlicito_manda_sobre_el_default() {
+        assert_eq!(resolve_sync(RunMode::Repair, Some(SyncLevel::Off)), SyncLevel::Off);
+        assert_eq!(resolve_sync(RunMode::Repair, Some(SyncLevel::Checkpoint)), SyncLevel::Checkpoint);
+        assert_eq!(resolve_sync(RunMode::Regenerate, Some(SyncLevel::Sector)), SyncLevel::Sector);
+        assert_eq!(resolve_sync(RunMode::Scan, Some(SyncLevel::Checkpoint)), SyncLevel::Checkpoint);
+    }
+
+    #[test]
+    fn sync_level_parse_y_palabra() {
+        assert_eq!(SyncLevel::parse("off"), Some(SyncLevel::Off));
+        assert_eq!(SyncLevel::parse("checkpoint"), Some(SyncLevel::Checkpoint));
+        assert_eq!(SyncLevel::parse("every"), Some(SyncLevel::Every));
+        assert_eq!(SyncLevel::parse("SECTOR"), Some(SyncLevel::Sector)); // tolera mayúsculas
+        assert_eq!(SyncLevel::parse("sincronica"), None);
+        assert_eq!(SyncLevel::parse(""), None);
+        assert_eq!(SyncLevel::Off.word(), "off");
+        assert_eq!(SyncLevel::Checkpoint.word(), "checkpoint");
+        assert_eq!(SyncLevel::Every.word(), "every");
+        assert_eq!(SyncLevel::Sector.word(), "sector");
+    }
+
+    #[test]
+    fn engine_options_arranca_con_el_sync_del_modo() {
+        assert_eq!(EngineOptions::new(RunMode::Repair, 0, 4).sync, SyncLevel::Every);
+        assert_eq!(EngineOptions::new(RunMode::Scan, 0, 4).sync, SyncLevel::Off);
+        assert_eq!(EngineOptions::new(RunMode::TestWrite, 0, 4).sync, SyncLevel::Every);
     }
 }

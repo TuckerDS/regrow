@@ -47,8 +47,8 @@ use std::time::{Duration, Instant, SystemTime};
 use backup::{FileBackup, SectorBackup};
 use config::{format_disk_line, update_disklist};
 use engine::{
-    band_flag, prescan, run, Cell, EngineOptions, EngineStats, ProblemKind, RunBuilder, RunHooks,
-    RunMode, GRID_CELLS,
+    band_flag, prescan, resolve_sync, run, Cell, EngineOptions, EngineStats, ProblemKind, RunBuilder,
+    RunHooks, RunMode, SyncLevel, GRID_CELLS,
 };
 use log::{format_asctime, format_hms, merge_logs, rotate_log_chain, write_log, DiskLog, Flag, Record};
 use smart::{print_status, query as smart_query, TemperatureGuard};
@@ -78,6 +78,7 @@ pub struct CommonOpts {
     pub prescan: bool, // usar prescan bulk dentro de scan/repair
     pub resume: bool,  // retomar desde DISKn.state
     pub max_temp: Option<u64>, // umbral °C para el monitor SMART
+    pub sync: Option<engine::SyncLevel>, // --sync; None = default del modo
     pub ssd_wear_ok: bool,     // desbloquea regenerate en SSD 
     // Rescate (rescue): la ruta posicional pasa a ser la IMAGEN DESTINO.
     pub block: usize,                // sectores por bloque de la fase directa
@@ -185,6 +186,12 @@ fn usage() -> ! {
          \x20                    supera C °C (usa smartctl)\n\
          \x20 --ssd-wear-ok      permitir regenerate sobre medio sólido (SSD/NVMe):\n\
          \x20                    reescribir páginas sanas desgasta la NAND sin beneficio\n\
+         \x20 --sync L           durabilidad de las escrituras: off | checkpoint |\n\
+         \x20                    every | sector (descarga tras cada sector físico:\n\
+         \x20                    máxima presión remapeante). Default: every en\n\
+         \x20                    repair/refresh/regenerate/testwrite sobre medio;\n\
+         \x20                    checkpoint en rescue (descarga SIEMPRE antes de\n\
+         \x20                    comitar el mapfile)\n\
          \x20 testwrite          battery multi-patrón (00/AA/55/FF + restauración verificada):\n\
          \x20                    quirúrgica con --import-map (exige --backup o --allow-data-loss);\n\
          \x20                    en rango completo exige --backup o --allow-data-loss; nunca sobre\n\
@@ -351,6 +358,27 @@ fn latency_error(v: &str) -> ! {
     std::process::exit(2)
 }
 
+/// Valor de `--sync`: `--sync VAL` en forma espaciada; la unida
+/// `--sync=VAL` se resuelve directo en el match.
+fn take_sync(args: &[String], i: &mut usize) -> SyncLevel {
+    *i += 1;
+    if *i >= args.len() {
+        eprintln!("error: --sync necesita valor (off|checkpoint|every|sector)");
+        std::process::exit(2);
+    }
+    sync_value(&args[*i])
+}
+
+fn sync_value(raw: &str) -> SyncLevel {
+    match SyncLevel::parse(raw) {
+        Some(v) => v,
+        None => {
+            eprintln!("error: valor inválido para --sync: {raw} (off|checkpoint|every|sector)");
+            std::process::exit(2);
+        }
+    }
+}
+
 fn take_latency(args: &[String], i: &mut usize) -> Option<[u64; 4]> {
     *i += 1;
     if *i >= args.len() {
@@ -396,6 +424,7 @@ pub(crate) fn parse_common(args: &[String]) -> CommonOpts {
         prescan: false,
         resume: false,
         max_temp: None,
+        sync: None,
         ssd_wear_ok: false,
         block: rescue::RESCUE_BLOCK_DEFAULT,
         retries: rescue::RESCUE_RETRIES_DEFAULT,
@@ -455,6 +484,8 @@ pub(crate) fn parse_common(args: &[String]) -> CommonOpts {
             "--prescan" => o.prescan = true,
             "--resume" => o.resume = true,
             "--ssd-wear-ok" => o.ssd_wear_ok = true,
+            "--sync" => o.sync = Some(take_sync(args, &mut i)),
+            arg if arg.starts_with("--sync=") => o.sync = Some(sync_value(&arg[7..])),
             "--block" => o.block = take_num(args, &mut i, "--block").clamp(1, 65536) as usize,
             "--retry" => o.retries = take_num(args, &mut i, "--retry").clamp(1, 255) as u8,
             "--retry-wait" => o.retry_wait = take_num(args, &mut i, "--retry-wait").clamp(0, 3600),
@@ -2609,6 +2640,8 @@ pub(crate) fn process_run(
     opts.prescan = o.prescan && mode != RunMode::Regenerate;
     opts.verify = o.verify;
     opts.op_timeout = Duration::from_secs(o.timeout_secs);
+    // el default lo fija el modo; `--sync` explícito manda.
+    opts.sync = resolve_sync(mode, o.sync);
 
     // Red de seguridad: una pasada quirúrgica interrumpida NO se reanuda como
     // barrido continuo (el menú no trae plan). Barrer el rango volvería a leer
@@ -3160,6 +3193,7 @@ mod tests {
             prescan: false,
             resume: false,
             max_temp: None,
+            sync: None,
             ssd_wear_ok: false,
             block: rescue::RESCUE_BLOCK_DEFAULT,
             retries: rescue::RESCUE_RETRIES_DEFAULT,
@@ -3325,6 +3359,18 @@ mod tests {
         assert_eq!(o.delay_ms, 200);
         let o = parse_common(&s(&["scan", "--delay-ms", "500"]));
         assert_eq!(o.bands, Some([5, 20, 50, 500])); // --delay-ms reemplaza T4
+    }
+
+    #[test]
+    fn parse_sync_flag_nivel_de_durabilidad() {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<String>>();
+        // forma espaciada y forma unida por '='
+        let o = parse_common(&s(&["repair", "--sync", "off"]));
+        assert_eq!(o.sync, Some(engine::SyncLevel::Off));
+        let o = parse_common(&s(&["repair", "--sync=sector"]));
+        assert_eq!(o.sync, Some(engine::SyncLevel::Sector));
+        let o = parse_common(&s(&["scan"]));
+        assert_eq!(o.sync, None); // sin flag: el default lo resuelve el modo
     }
 
     /// el id de registros sigue al número de unidad crudo
