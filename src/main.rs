@@ -22,6 +22,7 @@
 
 mod ata;
 mod backup;
+mod carve;
 mod config;
 mod engine;
 mod fill;
