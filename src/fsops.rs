@@ -390,6 +390,347 @@ pub fn parse_fat32_bpb(s0: &[u8]) -> Option<Fat32Bpb> {
     })
 }
 
+// ------------------------------------------------------- caminante FAT32 --
+
+/// Entrada de un directorio FAT32 con su cadena de clústeres resuelta.
+#[derive(Debug)]
+pub struct FatEntry {
+    pub name: String,
+    pub parent: Option<usize>,
+    pub is_directory: bool,
+    /// Primer byte 0xE5: se señala como borrada; el nombre jamás se toca
+    /// (candado de nombrado).
+    pub deleted: bool,
+    pub size: u64,
+    pub first_cluster: u32,
+    pub clusters: Vec<u32>,
+    /// La cadena terminó por un motivo distinto de fin-de-cadena (clúster
+    /// defectuoso, fuera de rango, bucle o lectura fallida). Se declara,
+    /// nada se inventa.
+    pub chain_broken: bool,
+    /// Tramos físicos de sectores (clústeres ordenados y contiguos fusionados).
+    pub runs: Vec<(u64, u64)>,
+    pub map_status: &'static str,
+}
+
+#[derive(Debug)]
+pub struct FatWalk {
+    pub entries: Vec<FatEntry>,
+    pub dir_clusters_read: u64,
+    pub chain_warnings: u32,
+    pub read_warnings: u32,
+    pub truncated: bool,
+}
+
+fn fat_cluster_sector(bpb: &Fat32Bpb, c: u32) -> u64 {
+    bpb.data_start.saturating_add((c as u64 - 2).saturating_mul(bpb.sectors_per_cluster as u64))
+}
+
+/// Lector diferido de la tabla FAT: solo toca el sector que lee (una FAT de
+/// gigas no se carga entera en memoria).
+struct FatCache {
+    sector: u64,
+    buf: Vec<u8>,
+}
+
+impl FatCache {
+    fn new() -> Self {
+        FatCache {
+            sector: u64::MAX,
+            buf: vec![0u8; 512],
+        }
+    }
+    fn get(
+        &mut self,
+        src: &mut dyn SectorSource,
+        fat_start: u64,
+        fat_sectors: u64,
+        idx: u32,
+    ) -> Option<u32> {
+        let byte = (idx as u64) * 4;
+        let sec = fat_start.checked_add(byte / 512)?;
+        if sec >= fat_start.saturating_add(fat_sectors) {
+            return None;
+        }
+        if sec != self.sector {
+            if src.read_chunk(sec, 1, &mut self.buf).is_err() {
+                self.sector = u64::MAX;
+                return None;
+            }
+            self.sector = sec;
+        }
+        let off = (byte % 512) as usize;
+        Some(u32::from_le_bytes(self.buf[off..off + 4].try_into().unwrap()))
+    }
+}
+
+/// Cadena de clústeres: para en fin-de-cadena (0x0FFF_FFF8..=0x0FFF_FFFF);
+/// bucles, clústeres defectuosos (0x0FFF_FFF7), fuera de rango o lecturas
+/// fallidas cortan la cadena y quedan declarados con la bandera.
+fn fat_chain(
+    src: &mut dyn SectorSource,
+    cache: &mut FatCache,
+    bpb: &Fat32Bpb,
+    max_excl: u32,
+    start: u32,
+) -> (Vec<u32>, bool) {
+    let mut out: Vec<u32> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut cur = start;
+    loop {
+        if cur < 2 || cur >= max_excl {
+            // sin clúster (válido) o fuera de rango tras un inicio válido
+            let broken = !out.is_empty();
+            return (out, broken);
+        }
+        if !seen.insert(cur) {
+            return (out, true); // bucle: se corta, el duplicado no entra
+        }
+        out.push(cur);
+        let v = match cache.get(src, bpb.reserved_sectors as u64, bpb.fat_size as u64, cur) {
+            Some(v) => v,
+            None => return (out, true),
+        };
+        if (0x0FFF_FFF8..=0x0FFF_FFFF).contains(&v) {
+            return (out, false); // fin de cadena
+        }
+        if v == 0x0FFF_FFF7 || v < 2 || v >= max_excl {
+            return (out, true); // clúster defectuoso o fuera de rango
+        }
+        cur = v;
+    }
+}
+
+fn fat_short_name(raw: &[u8]) -> String {
+    let base: String = raw[0..8]
+        .iter()
+        .take_while(|&&b| b != b' ')
+        .map(|&b| b as char)
+        .collect();
+    let ext: String = raw[8..11]
+        .iter()
+        .take_while(|&&b| b != b' ')
+        .map(|&b| b as char)
+        .collect();
+    if ext.is_empty() {
+        base
+    } else if base.is_empty() {
+        format!(".{ext}")
+    } else {
+        format!("{base}.{ext}")
+    }
+}
+
+/// Acumula una entrada LFN (attr 0x0F): 13 unidades UTF-16 en los huecos
+/// canónicos del registro; secuencia rota ⇒ se reinicia, no se reordena.
+fn collect_lfn(e: &[u8], lfn: &mut Vec<u16>, expect_seq: &mut u8) {
+    let seq = e[0] & 0x3F;
+    if seq != *expect_seq {
+        lfn.clear();
+        if seq != 1 {
+            *expect_seq = 1;
+            return;
+        }
+    }
+    *expect_seq = expect_seq.saturating_add(1);
+    const SLOTS: [usize; 13] = [1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30];
+    for off in SLOTS {
+        let u = u16::from_le_bytes([e[off], e[off + 1]]);
+        if u == 0 {
+            *expect_seq = 1; // terminador: nombre completo
+            return;
+        }
+        if u == 0xFFFF {
+            break; // relleno
+        }
+        lfn.push(u);
+    }
+}
+
+fn fat_lfn_name(lfn: &[u16]) -> String {
+    String::from_utf16_lossy(lfn)
+}
+
+/// Tramos físicos de una cadena: sectores ordenados, contiguos fusionados.
+fn fat_runs(bpb: &Fat32Bpb, clusters: &[u32]) -> Vec<(u64, u64)> {
+    let spc = bpb.sectors_per_cluster as u64;
+    let mut secs: Vec<u64> = clusters.iter().map(|&c| fat_cluster_sector(bpb, c)).collect();
+    secs.sort_unstable();
+    let mut out: Vec<(u64, u64)> = Vec::new();
+    for s in secs {
+        if let Some(last) = out.last_mut() {
+            if last.0.saturating_add(last.1) == s {
+                last.1 += spc;
+                continue;
+            }
+        }
+        out.push((s, spc));
+    }
+    out
+}
+
+/// Recorrido de directorios FAT32 desde la raíz, en anchura, resolviendo las
+/// cadenas en la FAT. Las entradas borradas (0xE5) se listan marcadas con su
+/// nombre intacto; "."/".." y la etiqueta de volumen no son ficheros.
+pub fn walk_fat(src: &mut dyn SectorSource, bpb: &Fat32Bpb, max_entries: usize) -> Result<FatWalk, String> {
+    walk_fat_with_map(src, bpb, None, max_entries)
+}
+
+pub fn walk_fat_with_map(
+    src: &mut dyn SectorSource,
+    bpb: &Fat32Bpb,
+    map: Option<&MapFile>,
+    max_entries: usize,
+) -> Result<FatWalk, String> {
+    let spc = bpb.sectors_per_cluster as u64;
+    let data_sectors = bpb.total_sectors.saturating_sub(bpb.data_start);
+    if spc == 0 || data_sectors < spc {
+        return Err("volumen FAT32 sin área de datos".into());
+    }
+    let max_excl = 2 + (data_sectors / spc) as u32;
+    if bpb.root_cluster < 2 || bpb.root_cluster >= max_excl {
+        return Err(format!("clúster raíz FAT32 inválido: {}", bpb.root_cluster));
+    }
+    let mut w = FatWalk {
+        entries: Vec::new(),
+        dir_clusters_read: 0,
+        chain_warnings: 0,
+        read_warnings: 0,
+        truncated: false,
+    };
+    let mut cache = FatCache::new();
+    let mut queue: std::collections::VecDeque<(u32, Option<usize>)> = std::collections::VecDeque::new();
+    let mut seen_dirs: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    queue.push_back((bpb.root_cluster, None));
+    seen_dirs.insert(bpb.root_cluster);
+    let cluster_bytes = (spc as usize) * 512;
+    let mut buf = vec![0u8; cluster_bytes];
+    while let Some((dir_cluster, parent)) = queue.pop_front() {
+        let (chain, broken) = fat_chain(src, &mut cache, bpb, max_excl, dir_cluster);
+        if broken {
+            w.chain_warnings += 1;
+        }
+        for &c in &chain {
+            let sector = fat_cluster_sector(bpb, c);
+            if sector.saturating_add(spc) > src.sector_count()
+                || src.read_chunk(sector, spc as usize, &mut buf).is_err()
+            {
+                w.read_warnings += 1;
+                continue;
+            }
+            w.dir_clusters_read += 1;
+            let mut lfn: Vec<u16> = Vec::new();
+            let mut expect_seq: u8 = 1;
+            let mut at = 0usize;
+            while at + 32 <= cluster_bytes {
+                let e = &buf[at..at + 32];
+                let b0 = e[0];
+                if b0 == 0 {
+                    // entrada libre: puede haber entradas vivas después
+                    at += 32;
+                    continue;
+                }
+                let attr = e[11];
+                if attr == 0x0F {
+                    collect_lfn(e, &mut lfn, &mut expect_seq);
+                    at += 32;
+                    continue;
+                }
+                if attr & 0x08 != 0 || b0 == b'.' {
+                    // etiqueta de volumen y "."/"..": no son ficheros
+                    lfn.clear();
+                    expect_seq = 1;
+                    at += 32;
+                    continue;
+                }
+                let name83 = fat_short_name(&e[0..11]);
+                let long = fat_lfn_name(&lfn);
+                lfn.clear();
+                expect_seq = 1;
+                let name = if long.is_empty() { name83 } else { long };
+                if name.is_empty() {
+                    at += 32;
+                    continue; // entrada sin nombre utilizable
+                }
+                let deleted = b0 == 0xE5;
+                let cluster = (u16::from_le_bytes([e[20], e[21]]) as u32) << 16
+                    | u16::from_le_bytes([e[26], e[27]]) as u32;
+                let size = u32::from_le_bytes([e[28], e[29], e[30], e[31]]) as u64;
+                let is_dir = attr & 0x10 != 0;
+                let (clusters, chain_broken) = if cluster >= 2 {
+                    fat_chain(src, &mut cache, bpb, max_excl, cluster)
+                } else {
+                    (Vec::new(), false)
+                };
+                if chain_broken {
+                    w.chain_warnings += 1;
+                }
+                let runs = fat_runs(bpb, &clusters);
+                let map_status = match map {
+                    Some(m) => {
+                        let (mut g, mut f, mut s) = (0u64, 0u64, 0u64);
+                        for (st, ln) in &runs {
+                            let (a, b, c2) = range_status(m, *st, *ln);
+                            g += a;
+                            f += b;
+                            s += c2;
+                        }
+                        status_label(g, f, s)
+                    }
+                    None => "sin dato",
+                };
+                let idx = w.entries.len();
+                w.entries.push(FatEntry {
+                    name,
+                    parent,
+                    is_directory: is_dir,
+                    deleted,
+                    size,
+                    first_cluster: cluster,
+                    clusters,
+                    chain_broken,
+                    runs,
+                    map_status,
+                });
+                if is_dir && cluster >= 2 && seen_dirs.insert(cluster) {
+                    queue.push_back((cluster, Some(idx)));
+                }
+                if w.entries.len() >= max_entries {
+                    w.truncated = true;
+                    return Ok(w);
+                }
+                at += 32;
+            }
+        }
+    }
+    Ok(w)
+}
+
+/// Ruta de una entrada FAT: cadena de padres con guard anti-ciclo y tope de
+/// 32 segmentos (como `path_of` en NTFS).
+pub fn path_of_fat(w: &FatWalk, idx: usize) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut cur = Some(idx);
+    while let Some(i) = cur {
+        if !seen.insert(i) || parts.len() > 32 {
+            break;
+        }
+        parts.push(&w.entries[i].name);
+        cur = w.entries[i].parent;
+    }
+    let mut s = String::new();
+    for p in parts.iter().rev() {
+        s.push('/');
+        s.push_str(p);
+    }
+    if s.is_empty() {
+        "/".into()
+    } else {
+        s
+    }
+}
+
 // ------------------------------------------------- mapping pairs (runlists) --
 
 /// Un tramo decodificado de una runlist NTFS.
@@ -3186,6 +3527,148 @@ pub(crate) mod tests {
         assert_eq!(spc_from_self(16, 2), Some(8));
         // en un volumen real del mismo patrón: 6.291.456 / 786.432 = 8.
         assert_eq!(spc_from_self(6_291_456, 786_432), Some(8));
+    }
+
+    // ---- Spec 004 T12b: caminante FAT32 --------------------------------------
+
+    /// Volumen FAT32 sintético: 128 sectores de 512, 1 sector/clúster,
+    /// BPB en 0, FAT1 en 1 (1 sector, 128 entradas), datos desde 2,
+    /// raíz en clúster 2 (sector 2).
+    fn fat_volume() -> (Mem, Fat32Bpb) {
+        let mut img = vec![0u8; 128 * 512];
+        img[0..512].copy_from_slice(&sector0_blank());
+        img[11..13].copy_from_slice(&512u16.to_le_bytes());
+        img[13] = 1; // sectores por clúster
+        img[14..16].copy_from_slice(&1u16.to_le_bytes()); // reservados
+        img[16] = 1; // nº de FAT
+        img[32..36].copy_from_slice(&128u32.to_le_bytes()); // total sectores
+        img[36..40].copy_from_slice(&1u32.to_le_bytes()); // fat_size
+        img[44..48].copy_from_slice(&2u32.to_le_bytes()); // root_cluster
+        img[82..90].copy_from_slice(b"FAT32   ");
+        let bpb = parse_fat32_bpb(&img[0..512]).expect("BPB FAT32 del fixture");
+        // FAT1 (sector 1): cabecera + cadenas.
+        let fat_at = |i: usize| 512 + i * 4;
+        let put = |i: usize, v: u32, img: &mut Vec<u8>| img[fat_at(i)..fat_at(i) + 4].copy_from_slice(&v.to_le_bytes());
+        put(0, 0x0F8, &mut img);
+        put(1, 0xFFFFFF, &mut img);
+        put(2, 0x0FFF_FFFF, &mut img); // raíz (fin de cadena)
+        put(3, 4, &mut img); // HOLA.TXT: 3→4
+        put(4, 0x0FFF_FFFF, &mut img);
+        put(5, 0x0FFF_FFFF, &mut img); // LFN: un clúster
+        put(6, 0x0FFF_FFFF, &mut img); // DOCS
+        put(7, 8, &mut img); // LOOP.TXT: bucle 7→8→7
+        put(8, 7, &mut img);
+        put(9, 0x0FFF_FFFF, &mut img); // borrada OIDO.TXT
+        put(10, 0x0FFF_FFFF, &mut img); // LEEME.TXT
+        put(11, 0x0FFF_FFF7, &mut img); // MALA.TXT: clúster defectuoso
+        // Directorio raíz (clúster 2 = sector 2).
+        let dir = |off: usize, e: Vec<u8>, img: &mut Vec<u8>| img[off..off + 32].copy_from_slice(&e);
+        let root = 2 * 512;
+        dir(root, fat_dir_entry(b"VOL        ", 0x08, 0, 0), &mut img);
+        dir(root + 32, fat_dir_entry(b"HOLA.TXT   ", 0x20, 3, 1500), &mut img);
+        dir(root + 64, fat_lfn_entry(1, "Informe final"), &mut img);
+        dir(root + 96, fat_lfn_entry(2, ".txt"), &mut img);
+        dir(root + 128, fat_dir_entry(b"INFORM~1TXT", 0x20, 5, 700), &mut img);
+        dir(
+            root + 160,
+            fat_dir_entry(&[0xE5, b'O', b'I', b'D', b'O', b' ', b' ', b' ', b'T', b'X', b'T'], 0x20, 9, 300),
+            &mut img,
+        );
+        dir(root + 192, fat_dir_entry(b"DOCS       ", 0x10, 6, 0), &mut img);
+        dir(root + 224, fat_dir_entry(b"LOOP.TXT   ", 0x20, 7, 1024), &mut img);
+        dir(root + 256, fat_dir_entry(b"MALA.TXT   ", 0x20, 11, 4096), &mut img);
+        // DOCS (clúster 6 = sector 6): . .. LEEME.TXT
+        let docs = 6 * 512;
+        dir(docs, fat_dir_entry(b".          ", 0x10, 6, 0), &mut img);
+        dir(docs + 32, fat_dir_entry(b"..         ", 0x10, 2, 0), &mut img);
+        dir(docs + 64, fat_dir_entry(b"LEEME   TXT", 0x20, 10, 100), &mut img);
+        // Contenido de datos: cada clúster con su número como patrón.
+        for c in [3u8, 4, 5, 9, 10, 11] {
+            img[(c as usize) * 512..(c as usize + 1) * 512].fill(c);
+        }
+        (Mem { data: img }, bpb)
+    }
+
+    fn fat_dir_entry(name: &[u8; 11], attr: u8, cluster: u32, size: u32) -> Vec<u8> {
+        let mut e = vec![0u8; 32];
+        e[0..11].copy_from_slice(name);
+        e[11] = attr;
+        e[20..22].copy_from_slice(&((cluster >> 16) as u16).to_le_bytes());
+        e[26..28].copy_from_slice(&((cluster & 0xFFFF) as u16).to_le_bytes());
+        e[28..32].copy_from_slice(&size.to_le_bytes());
+        e
+    }
+
+    fn fat_lfn_entry(seq: u8, text: &str) -> Vec<u8> {
+        // Entrada LFN (attr 0x0F): 13 unidades UTF-16 en 1..11, 14..26, 28..39.
+        let mut e = vec![0u8; 32];
+        e[0] = seq; // la última llevaría 0x40|seq; el lector no depende de ello
+        e[11] = 0x0F;
+        let units: Vec<u16> = text.encode_utf16().collect();
+        let slots: [usize; 13] = [1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30];
+        for (i, off) in slots.iter().enumerate() {
+            if let Some(u) = units.get(i) {
+                e[*off..*off + 2].copy_from_slice(&u.to_le_bytes());
+            } else if i == units.len() {
+                e[*off..*off + 2].copy_from_slice(&0u16.to_le_bytes()); // fin
+            } else {
+                e[*off..*off + 2].copy_from_slice(&0xFFFFu16.to_le_bytes());
+            }
+        }
+        e
+    }
+
+    #[test]
+    fn fat_walk_lista_directorios_cadenas_y_borradas() {
+        let (mut mem, bpb) = fat_volume();
+        let w = walk_fat(&mut mem, &bpb, 100_000).unwrap();
+        let names: Vec<String> = w.entries.iter().map(|e| e.name.clone()).collect();
+        // La etiqueta de volumen no es un fichero; "." y ".." no aparecen.
+        assert!(!names.iter().any(|n| n.starts_with("VOL") || n == "." || n == ".."));
+        let idx = |n: &str| w.entries.iter().position(|e| e.name == n).unwrap();
+        let h = &w.entries[idx("HOLA.TXT")];
+        assert_eq!(h.first_cluster, 3);
+        assert_eq!(h.clusters, vec![3, 4]);
+        assert_eq!(h.runs, vec![(3, 2)]); // 1 sector/clúster, contiguos fusionados
+        assert_eq!(h.size, 1500);
+        assert!(w.entries[idx("DOCS")].is_directory);
+        // Ruta reconstruida desde el padre.
+        assert_eq!(path_of_fat(&w, idx("LEEME.TXT")), "/DOCS/LEEME.TXT");
+        assert_eq!(path_of_fat(&w, idx("HOLA.TXT")), "/HOLA.TXT");
+        // Borrada 0xE5: marcada como borrada, nombre intacto (candado).
+        let o = w.entries.iter().find(|e| e.deleted).expect("entrada borrada presente");
+        assert_eq!(o.name, "\u{E5}OIDO.TXT");
+        assert_eq!(o.clusters, vec![9]);
+    }
+
+    #[test]
+    fn fat_lfn_reconstruido_y_cadenas_rotas_avisadas() {
+        let (mut mem, bpb) = fat_volume();
+        let w = walk_fat(&mut mem, &bpb, 100_000).unwrap();
+        let idx = |n: &str| w.entries.iter().position(|e| e.name == n).unwrap();
+        // Nombre largo reconstruido desde las dos entradas LFN.
+        assert_eq!(w.entries[idx("Informe final.txt")].clusters, vec![5]);
+        // Clúster defectuoso en la cadena: se corta, no se inventa.
+        let m = &w.entries[idx("MALA.TXT")];
+        assert_eq!(m.clusters, vec![11]);
+        assert!(m.chain_broken);
+        // Bucle 7→8→7: se corta al repetir el primero.
+        let l = &w.entries[idx("LOOP.TXT")];
+        assert_eq!(l.clusters, vec![7, 8]);
+        assert!(l.chain_broken);
+        assert_eq!(w.chain_warnings, 2);
+    }
+
+    #[test]
+    fn fat_solape_con_mapfile_coherente() {
+        let (mut mem, bpb) = fat_volume();
+        let mut map = MapFile::new(128);
+        map.set(0, 128, MapStatus::Good, 0);
+        map.set(4, 1, MapStatus::Failed, 0); // HOLA.TXT tiene un sector herido
+        let w = walk_fat_with_map(&mut mem, &bpb, Some(&map), 100_000).unwrap();
+        let idx = |n: &str| w.entries.iter().position(|e| e.name == n).unwrap();
+        assert_eq!(w.entries[idx("HOLA.TXT")].map_status, "pendiente");
+        assert_eq!(w.entries[idx("LEEME.TXT")].map_status, "terminado");
     }
 }
 
