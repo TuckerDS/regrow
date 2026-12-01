@@ -483,7 +483,12 @@ fn bulk_read<S: SectorSource + ?Sized>(
 
 /// Aislamiento sector a sector con medida sobre `[a,b)`: clasifica
 /// Unreadable/Slow(banda) y pinta. Si llega ESC deja `rep.aborted` en el
-/// sector exacto.
+/// sector exacto. En medios con bloque físico mayor que el lógico (4Kn/512e),
+/// la relectura de un sector es la lectura del bloque físico completo: si el
+/// bloque ya falló en esta pasada, sus sectores restantes se registran
+/// `Unreadable` directo sin volver a provocar la misma lectura física muerta
+/// (la relectura de un sector exitoso de ese bloque reactiva el intento, que
+/// en un medio inestable es la autoridad).
 fn isolate_chunk<S: SectorSource + ?Sized>(
     src: &mut S,
     opts: &EngineOptions,
@@ -496,6 +501,9 @@ fn isolate_chunk<S: SectorSource + ?Sized>(
     b: u32,
 ) {
     let mut buf = [0u8; SECTOR_SIZE];
+    let phys = src.phys_block();
+    let block_reads = phys > SECTOR_SIZE;
+    let mut dead_blk: Option<u64> = None;
     for c in a..b {
         // Abortar POR SECTOR dentro del bloque problemático: en medio lento un
         // bloque puede tardar minutos y la comprobación por bloque retrasaría
@@ -506,6 +514,15 @@ fn isolate_chunk<S: SectorSource + ?Sized>(
             return;
         }
         let idx = cell_idx_for(c, range_start, cell_span);
+        let blk = (c as u64 * SECTOR_SIZE as u64) / phys as u64;
+        if block_reads && dead_blk == Some(blk) {
+            // Este sector solo es legible vía su bloque físico, que ya falló
+            // en esta pasada: registrarlo sin releer evita N reintentos de la
+            // misma lectura física muerta en el disco más delicado.
+            rep.problems.push((c, ProblemKind::Unreadable));
+            paint(cells, idx, Cell::Bad, on_cell);
+            continue;
+        }
         let t = Instant::now();
         let read_failed = if opts.verify {
             src.verify_chunk(c as u64, 1, opts.op_timeout).is_err()
@@ -514,13 +531,21 @@ fn isolate_chunk<S: SectorSource + ?Sized>(
         };
         let band = latency_band(t.elapsed(), opts.delay, opts.bands);
         if read_failed {
+            if block_reads {
+                dead_blk = Some(blk);
+            }
             rep.problems.push((c, ProblemKind::Unreadable));
             paint(cells, idx, Cell::Bad, on_cell);
-        } else if band >= 1 {
-            rep.problems.push((c, ProblemKind::Slow(band)));
-            paint(cells, idx, band_cell(band), on_cell);
         } else {
-            paint_scan(cells, idx, on_cell);
+            if block_reads {
+                dead_blk = None; // el bloque relectura bien: medio inestable manda
+            }
+            if band >= 1 {
+                rep.problems.push((c, ProblemKind::Slow(band)));
+                paint(cells, idx, band_cell(band), on_cell);
+            } else {
+                paint_scan(cells, idx, on_cell);
+            }
         }
     }
 }
@@ -1521,6 +1546,9 @@ mod tests {
         flushes: usize,
         fail_flush: bool, // fsync falla siempre (fallo de infraestructura inyectado)
         chunk_calls: Vec<(u64, usize)>, // lecturas bulk observadas: (lba, sectores)
+        phys: usize, // tamaño de bloque físico simulado (4Kn cuando 4096)
+        dead_blocks: HashSet<u64>, // bloques físicos muertos: toda lectura suya falla
+        dead_blk_reads: std::collections::HashMap<u64, u64>, // intentos de lectura sobre un bloque muerto
     }
 
     impl MockSource {
@@ -1543,6 +1571,9 @@ mod tests {
                 flushes: 0,
                 fail_flush: false,
                 chunk_calls: Vec::new(),
+                phys: SECTOR_SIZE,
+                dead_blocks: HashSet::new(),
+                dead_blk_reads: std::collections::HashMap::new(),
             }
         }
     }
@@ -1552,10 +1583,23 @@ mod tests {
             self.sectors
         }
 
+        fn phys_block(&self) -> usize {
+            self.phys
+        }
+
         fn read_sector(&mut self, lba: u64, buf: &mut [u8; SECTOR_SIZE]) -> io::Result<()> {
             self.events.push("r");
             if lba >= self.sectors {
                 return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "fuera de rango"));
+            }
+            if self.phys > SECTOR_SIZE {
+                // En 4Kn cada lectura lógica provoca la lectura del bloque
+                // físico completo: un bloque muerto falla siempre.
+                let blk = lba * SECTOR_SIZE as u64 / self.phys as u64;
+                if self.dead_blocks.contains(&blk) {
+                    *self.dead_blk_reads.entry(blk).or_insert(0) += 1;
+                    return Err(io::Error::other("bloque físico muerto (simulación 4Kn)"));
+                }
             }
             if let Some(&ms) = self.slow_ms.get(&lba) {
                 std::thread::sleep(Duration::from_millis(ms));
@@ -1875,9 +1919,38 @@ mod tests {
     /// Barrido por defecto en bloques de 1024; un bloque damnificado degrada a
     /// sub-bloques de 128 y SOLO el sub-bloque problema se aísla sector a
     /// sector. Verificado por conteos de lecturas bulk, sin relojes.
+    /// En 4Kn, releer un sector es releer su bloque físico completo: si el
+    /// bloque ya murió en esta pasada, sus sectores restantes se registran sin
+    /// volver a provocar la misma lectura física (el disco enfermo lo agradece).
     #[test]
-    fn prescan_barra_de_a_1024_y_degrada_en_dos_niveles() {
-        let opts = fast_opts(RunMode::Scan, 0, 3000);
+    fn prescan_4kn_no_relee_el_bloque_fisico_muerto_sector_a_sector() {
+        let mut src = MockSource::new(32);
+        src.phys = 4096; // 8 sectores lógicos por bloque físico
+        src.dead_blocks.insert(1); // LBA 8..15 mueren con su bloque
+        let opts = fast_opts(RunMode::Scan, 0, 32);
+        let rep = prescan(&mut src, &opts, &mut hooks_empty(), collect());
+        let bad: Vec<u32> = rep
+            .problems
+            .iter()
+            .map(|(s, k)| {
+                assert!(matches!(k, ProblemKind::Unreadable));
+                *s
+            })
+            .collect();
+        assert_eq!(bad, (8..16).collect::<Vec<u32>>());
+        // Dos intentos sobre el bloque muerto: el intento bulk (falla en el
+        // sector 8) y la lectura de aislamiento de ese sector 8. Sin el registro
+        // por bloque serían 1 (bulk) + 8 (aislamiento) = 9 lecturas condenadas.
+        assert_eq!(
+            src.dead_blk_reads.get(&1),
+            Some(&2),
+            "relecturas del bloque muerto: {:?}",
+            src.dead_blk_reads
+        );
+    }
+
+    #[test]
+    fn prescan_barra_de_a_1024_y_degrada_en_dos_niveles() {        let opts = fast_opts(RunMode::Scan, 0, 3000);
         let mut src = MockSource::new(3000); // todo sano
         let rep = prescan(&mut src, &opts, &mut hooks_empty(), collect());
         assert_eq!(src.chunk_calls, vec![(0, 1024), (1024, 1024), (2048, 952)]);
