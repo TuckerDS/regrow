@@ -448,6 +448,14 @@ fn emit_progress<F: FnMut(&Progress)>(
     });
 }
 
+/// RF-10: el mapa nunca se actualiza antes de descargar el
+/// destino. Orden del commit: fsync(destino) → map.save. Un corte de luz no
+/// puede dejar un mapfile declarando `+` sectores que la caché no persistió.
+fn commit_map(dst: &mut dyn SectorSource, map: &MapFile, map_path: &Path) -> io::Result<()> {
+    dst.sync_to_media(false)?;
+    map.save(map_path)
+}
+
 pub fn run_rescue(
     src: &mut dyn SectorSource,
     dst: &mut dyn SectorSource,
@@ -525,10 +533,12 @@ pub fn run_rescue(
         ))
     };
 
-    let mut maybe_save = |map: &mut MapFile, ops: &mut usize, last_save: &mut Instant| -> io::Result<()> {
+    // RF-10: recibe dst como parámetro para no capturarlo (los tramos de la
+    // pasada siguen escribiendo en dst con normalidad).
+    let mut maybe_save = |dst: &mut dyn SectorSource, map: &mut MapFile, ops: &mut usize, last_save: &mut Instant| -> io::Result<()> {
         if crate::tui::interrupted() {
             // Ctrl+C/kill: guardar el mapa y salir; --resume retoma exacto.
-            map.save(map_path)?;
+            commit_map(dst, map, map_path)?;
             return Err(io::Error::new(
                 io::ErrorKind::Interrupted,
                 "rescate interrumpido — mapfile guardado",
@@ -536,7 +546,7 @@ pub fn run_rescue(
         }
         *ops += 1;
         if *ops >= opts.save_every_ops.max(1) || last_save.elapsed().as_secs() >= 60 {
-            map.save(map_path)?;
+            commit_map(dst, map, map_path)?;
             *ops = 0;
             *last_save = Instant::now();
         }
@@ -555,7 +565,7 @@ pub fn run_rescue(
                             while t > max.saturating_sub(2) {
                                 thread::sleep(Duration::from_secs(10));
                                 if tc.elapsed() >= Duration::from_secs(600) {
-                                    map.save(map_path)?;
+                                    commit_map(dst, map, map_path)?;
                                     return Err(io::Error::new(
                                         io::ErrorKind::TimedOut,
                                         format!(
@@ -616,14 +626,14 @@ pub fn run_rescue(
                     consec_read_fail += 1;
                     if let Some(m) = errmeter.as_mut() {
                         if m.feed(Instant::now(), n as u64 * SECTOR_SIZE as u64) {
-                            map.save(map_path)?;
+                            commit_map(dst, map, map_path)?;
                             return Err(rate_abort());
                         }
                     }
                     rest_after(&opts, dur);
                 }
                 Err(TryErr::Fatal(e)) => {
-                    map.save(map_path)?;
+                    commit_map(dst, map, map_path)?;
                     return Err(e);
                 }
             }
@@ -651,11 +661,11 @@ pub fn run_rescue(
                     }
                 }
             }
-            maybe_save(map, &mut ops, &mut last_save)?;
+            maybe_save(dst, map, &mut ops, &mut last_save)?;
             emit_progress(map, &mut on_progress, Phase::Direct, pos, blocks_ok, block_errors, copied_bytes, slow_deferred, last_sample.as_ref());
         }
     }
-    map.save(map_path)?;
+    commit_map(dst, map, map_path)?;
 
     // -------------------------------------------------- fase 2: división ----
     // Bisección ACOTADA: cada tramo pendiente se parte por la mitad hasta medir
@@ -704,22 +714,22 @@ pub fn run_rescue(
                     }
                     if let Some(m) = errmeter.as_mut() {
                         if m.feed(Instant::now(), sl * SECTOR_SIZE as u64) {
-                            map.save(map_path)?;
+                            commit_map(dst, map, map_path)?;
                             return Err(rate_abort());
                         }
                     }
                     rest_after(&opts, dur);
                 }
                 Err(TryErr::Fatal(e)) => {
-                    map.save(map_path)?;
+                    commit_map(dst, map, map_path)?;
                     return Err(e);
                 }
             }
-            maybe_save(map, &mut ops, &mut last_save)?;
+            maybe_save(dst, map, &mut ops, &mut last_save)?;
             emit_progress(map, &mut on_progress, Phase::Split, sa + sl, blocks_ok, block_errors, copied_bytes, slow_deferred, last_sample.as_ref());
         }
     }
-    map.save(map_path)?;
+    commit_map(dst, map, map_path)?;
 
     // --------------------------------------------------- fase 3: rascado ----
     // Candidatos: TODOS los sectores pendientes (`Failed`, incluidos los huecos
@@ -767,7 +777,7 @@ pub fn run_rescue(
                         block_errors += 1;
                         if let Some(m) = errmeter.as_mut() {
                             if m.feed(Instant::now(), SECTOR_SIZE as u64) {
-                                map.save(map_path)?;
+                                commit_map(dst, map, map_path)?;
                                 return Err(rate_abort());
                             }
                         }
@@ -781,7 +791,7 @@ pub fn run_rescue(
                         }
                     }
                     Err(TryErr::Fatal(e)) => {
-                        map.save(map_path)?;
+                        commit_map(dst, map, map_path)?;
                         return Err(e);
                     }
                 }
@@ -789,11 +799,11 @@ pub fn run_rescue(
             if !recovered {
                 map.set(lba, 1, MapStatus::Scraped, opts.retries.max(1));
             }
-            maybe_save(map, &mut ops, &mut last_save)?;
+            maybe_save(dst, map, &mut ops, &mut last_save)?;
             emit_progress(map, &mut on_progress, Phase::Scrape, lba, blocks_ok, block_errors, copied_bytes, slow_deferred, last_sample.as_ref());
         }
     }
-    map.save(map_path)?;
+    commit_map(dst, map, map_path)?;
 
     // ------------------------------------------------ fase 4: pasada inversa --
     if opts.reverse {
@@ -822,24 +832,27 @@ pub fn run_rescue(
                         block_errors += 1;
                         if let Some(m) = errmeter.as_mut() {
                             if m.feed(Instant::now(), n as u64 * SECTOR_SIZE as u64) {
-                                map.save(map_path)?;
+                                commit_map(dst, map, map_path)?;
                                 return Err(rate_abort());
                             }
                         }
                         rest_after(&opts, dur);
                     }
                     Err(TryErr::Fatal(e)) => {
-                        map.save(map_path)?;
+                        commit_map(dst, map, map_path)?;
                         return Err(e);
                     }
                 }
-                maybe_save(map, &mut ops, &mut last_save)?;
+                maybe_save(dst, map, &mut ops, &mut last_save)?;
                 emit_progress(map, &mut on_progress, Phase::Reverse, pos_ex, blocks_ok, block_errors, copied_bytes, slow_deferred, last_sample.as_ref());
             }
         }
     }
 
-    map.save(map_path)?;
+    commit_map(dst, map, map_path)?;
+    // RF-1: cierre del rescate con la máxima durabilidad del
+    // destino (fichero: fsync + F_FULLFSYNC; nodo crudo: fsync).
+    dst.sync_to_media(true)?;
     let (good, failed, scraped, untried) = map.stats();
     Ok(RescueReport {
         good,

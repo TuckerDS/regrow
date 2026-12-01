@@ -32,7 +32,7 @@ use std::time::{Duration, Instant};
 
 use crate::backup::SectorBackup;
 use crate::log::{Flag, Record};
-use crate::source::{SectorSource, SECTOR_SIZE};
+use crate::source::{MediaKind, SectorSource, SECTOR_SIZE};
 
 pub const DEFAULT_DELAY_MS: u64 = 200; // umbral moderno de retardo (histórico: 500 ms)
 pub const PROGRESS_FLUSH_SECS: u64 = 60; // guardado forzado del checkpoint por tiempo
@@ -114,6 +114,47 @@ pub fn resolve_sync(mode: RunMode, flag: Option<SyncLevel>) -> SyncLevel {
     })
 }
 
+/// Modo de medio NO rotacional (donde reescribir datos idénticos desgasta sin
+/// beneficio y la comparación previa protege).
+#[allow(dead_code)]
+pub fn media_is_solid(media: MediaKind) -> bool {
+    matches!(media, MediaKind::Ssd)
+}
+
+/// Default de `--compare`: auto enciende SOLO en
+/// `refresh`/`regenerate` sobre medio sólido confirmado. En `repair` escribir
+/// es el objetivo; la battery `testwrite` jamás se compara (sus patrones deben
+/// escribirse siempre); `scan` y los modos de imagen quedan fuera. Un valor
+/// explícito manda siempre.
+#[allow(dead_code)]
+pub fn resolve_compare(media: MediaKind, mode: RunMode, flag: Option<bool>) -> bool {
+    if let Some(f) = flag {
+        return f;
+    }
+    match mode {
+        RunMode::Refresh | RunMode::Regenerate => media_is_solid(media),
+        RunMode::Repair | RunMode::TestWrite | RunMode::Scan => false,
+    }
+}
+
+/// Decisión de escritura tras comparar (RF-4). La comparación es byte a byte
+/// sobre el sector lógico: en 4Kn `write_sector` hace lectura-modificación-
+/// escritura del bloque físico completo, así que omitir cuando la ventana
+/// lógica coincide no deja ninguna diferencia pendiente en el bloque físico.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WriteCall {
+    Write,
+    AlreadyGood,
+}
+
+pub fn write_decision(existing: &[u8], candidate: &[u8]) -> WriteCall {
+    if existing == candidate {
+        WriteCall::AlreadyGood
+    } else {
+        WriteCall::Write
+    }
+}
+
 /// Umbrales de latencia en ms, estrictamente crecientes :
 /// clasifican las lecturas lentas en bandas T1..T4. `bands[3]` es el umbral
 /// de retardo (T4) y coincide con `EngineOptions.delay`.
@@ -157,6 +198,11 @@ pub struct EngineOptions {
     /// Nivel de durabilidad de las escrituras. El constructor lo
     /// deja en el default del modo; el CLI lo puede sobreescribir.
     pub sync: SyncLevel,
+    /// Comparar antes de escribir (paridad con `-W` de ddrescue):
+    /// si el destino ya contiene exactamente estos bytes, se omite la
+    /// escritura física y la unidad queda contabilizada como ya-buena.
+    /// Default false; `main` lo enciende con `resolve_compare`.
+    pub compare: bool,
 }
 
 impl EngineOptions {
@@ -173,6 +219,7 @@ impl EngineOptions {
             op_timeout: Duration::from_secs(30),
             ranges: None,
             sync: resolve_sync(mode, None),
+            compare: false,
         }
     }
 
@@ -268,6 +315,10 @@ pub struct EngineStats {
     pub tested_ok: u64,   // sectores que pasaron la battery ENTERA (4 patrones + restauración)
     pub marginal: u64,    // sectores marginales: escriben/restauran bien, algún patrón no verifica (M)
     pub write_fail: u64,  // ruta de escritura fallida en la battery (W)
+    // Semántica de escritura:
+    pub already_good: u64, // unidades omitidas por comparar-antes-de-escribir (RF-4)
+    pub sync_writes: u64,  // descargas forzosas realizadas (RF-2/RF-3)
+    pub sync_ms: u64,      // ms acumulados en descargas: coste medido, no prometido (RF-6)
 }
 
 #[derive(Clone, Debug)]
@@ -278,6 +329,10 @@ pub struct EngineReport {
     pub aborted: bool,
     /// Último sector procesado (para checkpoint/reanudación).
     pub last_sector: u32,
+    /// RF-5: causa de un aborto limpio por fallo de ESCRITURA de
+    /// infraestructura (p. ej. la descarga del destino falla). El mapa y el
+    /// checkpoint quedan intactos; el CLI sale con código != 0.
+    pub error: Option<String>,
 }
 
 /// Acción que el monitor de salud impone al motor tras un poll. El poll puede
@@ -569,6 +624,10 @@ pub fn run<S: SectorSource + ?Sized>(
     let mut buf = [0u8; SECTOR_SIZE];
     let mut last_bad: i64 = -1; // sector del último fallo (ventana de lote)
     let mut aborted = false;
+    // RF-5: causa de aborto limpio por fallo de escritura de
+    // infraestructura (descarga del destino). Distinto de los fallos de medio,
+    // que son DATOS (flags B/W) y no abortan la pasada.
+    let mut run_error: Option<String> = None;
     let mut last_done = opts.start;
     let mut since_poll: u64 = 0;
     let mut last_ui = Instant::now();
@@ -682,7 +741,7 @@ pub fn run<S: SectorSource + ?Sized>(
                         last_done = cur_u32;
                         continue;
                     }
-                    if !write_verify(src, opts, &mut buf, cur_u32, cell_idx, &mut cells, &mut runs, &mut last_bad, &mut stats, &mut on_cell, true) {
+                    if !write_verify(src, opts, &mut buf, cur_u32, cell_idx, &mut cells, &mut runs, &mut last_bad, &mut stats, &mut on_cell, true, &mut run_error) {
                         last_done = cur_u32;
                         continue;
                     }
@@ -766,12 +825,15 @@ pub fn run<S: SectorSource + ?Sized>(
                             last_bad = cur as i64;
                             paint(&mut cells, cell_idx, Cell::Bad, &mut on_cell);
                             poll_and_progress(
+                                src,
+                                &opts,
                                 &mut hooks,
                                 &mut since_poll,
                                 &mut last_done,
                                 cur_u32,
                                 &mut stats,
                                 &mut aborted,
+                                &mut run_error,
                                 &cells,
                                 &mut last_ui,
                                 &mut last_flush,
@@ -799,12 +861,15 @@ pub fn run<S: SectorSource + ?Sized>(
                             problematic,
                         ) {
                             poll_and_progress(
+                                src,
+                                &opts,
                                 &mut hooks,
                                 &mut since_poll,
                                 &mut last_done,
                                 cur_u32,
                                 &mut stats,
                                 &mut aborted,
+                                &mut run_error,
                                 &cells,
                                 &mut last_ui,
                                 &mut last_flush,
@@ -826,6 +891,7 @@ pub fn run<S: SectorSource + ?Sized>(
                             &mut stats,
                             &mut on_cell,
                             problematic,
+                            &mut run_error,
                         ) {
                             // Sector malo: registrado; el progreso se reporta al
                             // final del sector más abajo.
@@ -878,6 +944,7 @@ pub fn run<S: SectorSource + ?Sized>(
                             //    conjunto los da el mapa con +1 intento).
                             let mut passed = 0u32;
                             let mut write_error = false;
+                            let mut wrote_unit = false;
                             for &p in TEST_PATTERNS.iter() {
                                 let pat = [p; SECTOR_SIZE];
                                 let mut vbuf = [0u8; SECTOR_SIZE];
@@ -886,6 +953,7 @@ pub fn run<S: SectorSource + ?Sized>(
                                     write_error = true;
                                     continue;
                                 }
+                                wrote_unit = true;
                                 let ok = src.read_sector(cur, &mut vbuf).is_ok() && vbuf[..] == pat[..];
                                 let band = latency_band(t0.elapsed(), opts.delay, opts.bands);
                                 if band >= 1 {
@@ -899,12 +967,13 @@ pub fn run<S: SectorSource + ?Sized>(
                             let restore_ok = if read_failed {
                                 true // no había contenido que restaurar
                             } else {
-                                src.write_sector(cur, &buf).is_ok()
-                                    && {
-                                        let mut vbuf = [0u8; SECTOR_SIZE];
-                                        src.read_sector(cur, &mut vbuf).is_ok()
-                                            && vbuf[..] == buf[..]
-                                    }
+                                let wrote_restore = src.write_sector(cur, &buf).is_ok();
+                                wrote_unit |= wrote_restore;
+                                wrote_restore && {
+                                    let mut vbuf = [0u8; SECTOR_SIZE];
+                                    src.read_sector(cur, &mut vbuf).is_ok()
+                                        && vbuf[..] == buf[..]
+                                }
                             };
                             // 3) Veredicto.
                             let all_ok = passed == TEST_PATTERNS.len() as u32;
@@ -948,17 +1017,31 @@ pub fn run<S: SectorSource + ?Sized>(
                                 last_bad = cur as i64;
                                 paint(&mut cells, cell_idx, Cell::Marginal, &mut on_cell);
                             }
+                            // RF-2: en la battery la unidad es el sector entero
+                            // (los 4 patrones + restauración YA son la presión
+                            // máxima por sector): una descarga al cerrar la
+                            // unidad, tanto en Every como en Sector.
+                            if wrote_unit
+                                && matches!(opts.sync, SyncLevel::Every | SyncLevel::Sector)
+                            {
+                                if let Err(e) = sync_now(src, false, &mut stats) {
+                                    run_error = Some(format!("fallo de descarga (fsync) en la battery: {e}"));
+                                }
+                            }
                         }
                     }
                 }
             }
             poll_and_progress(
+                src,
+                &opts,
                 &mut hooks,
                 &mut since_poll,
                 &mut last_done,
                 cur_u32,
                 &mut stats,
                 &mut aborted,
+                &mut run_error,
                 &cells,
                 &mut last_ui,
                 &mut last_flush,
@@ -988,8 +1071,17 @@ pub fn run<S: SectorSource + ?Sized>(
         }
     }
 
+    // RF-1: cierre limpio con la máxima durabilidad del destino
+    // (fichero: fsync + F_FULLFSYNC; nodo crudo: fsync — sonda de laboratorio). Con
+    // `--sync off` el operador renunció explícitamente a las descargas.
+    if !aborted && run_error.is_none() && opts.sync != SyncLevel::Off {
+        if let Err(e) = sync_now(src, true, &mut stats) {
+            run_error = Some(format!("fallo de descarga final: {e}"));
+        }
+    }
+
     records.extend(runs.finish());
-    if !aborted {
+    if !aborted && run_error.is_none() {
         records.push(Record {
             sector: opts.end - 1,
             flag: Flag::L,
@@ -998,8 +1090,12 @@ pub fn run<S: SectorSource + ?Sized>(
     }
     records.sort_by_key(|r| (r.sector, r.flag.char()));
 
-    if let Some(f) = hooks.progress.as_mut() {
-        f(last_done, &stats);
+    // Con caída de infraestructura NO se comita el checkpoint final: el
+    // estado queda en el último punto realmente descargado (RF-5 + RF-10).
+    if run_error.is_none() {
+        if let Some(f) = hooks.progress.as_mut() {
+            f(last_done, &stats);
+        }
     }
 
     EngineReport {
@@ -1007,6 +1103,7 @@ pub fn run<S: SectorSource + ?Sized>(
         stats,
         aborted,
         last_sector: last_done,
+        error: run_error,
     }
 }
 
@@ -1041,6 +1138,20 @@ fn backup_or_skip(
     true
 }
 
+/// Descarga el destino y contabiliza su coste REAL (RF-6: impacto medido,
+/// no prometido). `full=true` pide la máxima garantía del destino (cierre).
+fn sync_now<S: SectorSource + ?Sized>(
+    src: &mut S,
+    full: bool,
+    stats: &mut EngineStats,
+) -> std::io::Result<()> {
+    let t = Instant::now();
+    src.sync_to_media(full)?;
+    stats.sync_writes += 1;
+    stats.sync_ms += t.elapsed().as_millis() as u64;
+    Ok(())
+}
+
 /// Lotes de escritura + verificación (1 lectura + 3 pasadas extra).
 /// Devuelve false si el sector quedó malo (B registrado).
 fn write_verify<S: SectorSource + ?Sized>(
@@ -1055,9 +1166,25 @@ fn write_verify<S: SectorSource + ?Sized>(
     stats: &mut EngineStats,
     on_cell: &mut impl FnMut(&[Cell; GRID_CELLS]),
     problematic: bool,
+    error: &mut Option<String>,
 ) -> bool {
     // 2) Lote = reintentos de escritura.
     let cur = cur_u32 as u64;
+
+    // RF-4: comparar antes de escribir. Si el destino ya contiene
+    // exactamente estos bytes, se omite la escritura física: la unidad queda
+    // contabilizada como ya-buena, sin fingir escritura ni registro.
+    if opts.compare {
+        let mut old = [0u8; SECTOR_SIZE];
+        if src.read_sector(cur, &mut old).is_ok()
+            && write_decision(&old, buf) == WriteCall::AlreadyGood
+        {
+            stats.already_good += 1;
+            paint(cells, cell_idx, Cell::Scan, on_cell);
+            return true;
+        }
+    }
+
     let mut batch = MAX_BATCH.min(opts.end as u64 - cur);
     if *last_bad >= 0 && (cur - *last_bad as u64) < BAD_SECTOR_WINDOW {
         batch = 1;
@@ -1067,9 +1194,18 @@ fn write_verify<S: SectorSource + ?Sized>(
     }
 
     let mut write_ok = false;
+    let mut wrote = false;
     for _ in 0..batch.max(1) {
         if src.write_sector(cur, buf).is_ok() {
             write_ok = true;
+            wrote = true;
+            // RF-2 (nivel Sector): descargar tras cada escritura física, antes
+            // de releer: la verificación ve datos ya descargados en el medio.
+            if opts.sync == SyncLevel::Sector {
+                if let Err(e) = sync_now(src, false, stats) {
+                    *error = Some(format!("fallo de descarga (fsync) en el destino: {e}"));
+                }
+            }
             break;
         }
     }
@@ -1090,6 +1226,14 @@ fn write_verify<S: SectorSource + ?Sized>(
                 break;
             }
             verified = pass == EXTRA_VERIFY_PASSES || t.elapsed() <= opts.delay;
+        }
+    }
+
+    // RF-2 (nivel Every): una descarga por unidad, al cerrarse, tras la
+    // verificación (la garantía se aplica a lo que la verificación certificó).
+    if wrote && opts.sync == SyncLevel::Every {
+        if let Err(e) = sync_now(src, false, stats) {
+            *error = Some(format!("fallo de descarga (fsync) en el destino: {e}"));
         }
     }
 
@@ -1115,17 +1259,26 @@ fn write_verify<S: SectorSource + ?Sized>(
 /// Marca `last_done` en cada llamada (checkpoint correcto si se aborta).
 /// El hook `ui` (panel vivo) se sondea por TIEMPO (cada `UI_TICK`),
 /// no por sectores: su `false` aborta el pase (ESC).
-fn poll_and_progress(
+fn poll_and_progress<S: SectorSource + ?Sized>(
+    src: &mut S,
+    opts: &EngineOptions,
     hooks: &mut RunHooks<'_>,
     since_poll: &mut u64,
     last_done: &mut u32,
     cur_u32: u32,
     stats: &mut EngineStats,
     aborted: &mut bool,
+    error: &mut Option<String>,
     cells: &[Cell; GRID_CELLS],
     last_ui: &mut Instant,
     last_flush: &mut Instant,
 ) {
+    if error.is_some() {
+        // RF-5: una caída de escritura de infraestructura ya
+        // registrada detiene la pasada sin avanzar el progreso comitable.
+        *aborted = true;
+        return;
+    }
     *last_done = cur_u32;
     *since_poll += 1;
     // Cadencia NORMAL por sectores; pero en medio lento un poll entero (8192
@@ -1165,6 +1318,15 @@ fn poll_and_progress(
         }
     }
     if let Some(f) = hooks.progress.as_mut() {
+        // RF-10: el mapa/estado nunca puede declarar más de lo
+        // descargado — SIEMPRE se descarga el destino antes de comitar.
+        if opts.sync == SyncLevel::Checkpoint {
+            if let Err(e) = sync_now(src, false, stats) {
+                *error = Some(format!("fallo de descarga (fsync) antes del checkpoint: {e}"));
+                *aborted = true;
+                return;
+            }
+        }
         f(cur_u32, stats);
     }
 }
@@ -1251,6 +1413,11 @@ mod tests {
         lie: std::collections::HashMap<u64, HashSet<u8>>, // el sector miente al releer
                                                            // un contenido cuyo byte es `pattern`
         verify_calls: usize, // llamadas a verify_chunk (--verify)
+        // registro de eventos del camino de escritura
+        // (r=lectura, w=escritura OK, f=descarga, F=descarga full de cierre).
+        events: Vec<&'static str>,
+        flushes: usize,
+        fail_flush: bool, // fsync falla siempre (fallo de infraestructura inyectado)
     }
 
     impl MockSource {
@@ -1269,6 +1436,9 @@ mod tests {
                 content: std::collections::HashMap::new(),
                 lie: std::collections::HashMap::new(),
                 verify_calls: 0,
+                events: Vec::new(),
+                flushes: 0,
+                fail_flush: false,
             }
         }
     }
@@ -1279,6 +1449,7 @@ mod tests {
         }
 
         fn read_sector(&mut self, lba: u64, buf: &mut [u8; SECTOR_SIZE]) -> io::Result<()> {
+            self.events.push("r");
             if lba >= self.sectors {
                 return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "fuera de rango"));
             }
@@ -1317,6 +1488,7 @@ mod tests {
             self.written.insert(lba);
             self.written_bytes.push((lba, buf[0]));
             self.content.insert(lba, *buf);
+            self.events.push("w");
             Ok(())
         }
 
@@ -1327,6 +1499,17 @@ mod tests {
             let mut tmp = [0u8; SECTOR_SIZE];
             for i in 0..count {
                 self.read_sector(lba + i as u64, &mut tmp)?;
+            }
+            Ok(())
+        }
+
+        // la descarga queda observada (eventos + contador) y puede
+        // fallar a voluntad para probar los abortos limpios (RF-5).
+        fn sync_to_media(&mut self, full: bool) -> io::Result<()> {
+            self.flushes += 1;
+            self.events.push(if full { "F" } else { "f" });
+            if self.fail_flush {
+                return Err(io::Error::other("fsync inyectado"));
             }
             Ok(())
         }
@@ -1990,5 +2173,162 @@ mod tests {
         assert_eq!(EngineOptions::new(RunMode::Repair, 0, 4).sync, SyncLevel::Every);
         assert_eq!(EngineOptions::new(RunMode::Scan, 0, 4).sync, SyncLevel::Off);
         assert_eq!(EngineOptions::new(RunMode::TestWrite, 0, 4).sync, SyncLevel::Every);
+    }
+
+    // ---- flushing por nivel + orden fsync→checkpoint ----
+
+    #[test]
+    fn every_descarga_tras_cada_unidad_y_cierre_full() {
+        let mut src = MockSource::new(10);
+        src.slow_ms.insert(4, 15);
+        src.slow_ms.insert(6, 15);
+        let o = fast_opts(RunMode::Refresh, 0, 10); // default del modo: Every
+        let rep = run(&mut src, &o, hooks_empty(), collect());
+        assert_eq!(src.writes.len(), 2);
+        // dos descargas de unidad + una de cierre con la garantía full
+        assert_eq!(src.flushes, 3);
+        assert!(src.events.contains(&"F"), "cierre con máxima garantía (RF-1)");
+        assert_eq!(rep.stats.sync_writes, 3);
+    }
+
+    #[test]
+    fn sector_baja_antes_de_releer_every_despues_de_verificar() {
+        let mut src = MockSource::new(10);
+        src.slow_ms.insert(4, 15);
+        let mut o = fast_opts(RunMode::Refresh, 0, 10);
+        o.sync = SyncLevel::Sector;
+        run(&mut src, &o, hooks_empty(), collect());
+        let ev = &src.events;
+        let wi = ev.iter().position(|&e| e == "w").unwrap();
+        let f_rel = ev[wi..].iter().position(|&e| e == "f").unwrap();
+        let r_rel = ev[wi..].iter().position(|&e| e == "r").unwrap();
+        assert!(f_rel < r_rel, "Sector: la relectura de verificación ve datos ya descargados");
+
+        let mut src2 = MockSource::new(10);
+        src2.slow_ms.insert(4, 15);
+        let o2 = fast_opts(RunMode::Refresh, 0, 10); // Every
+        run(&mut src2, &o2, hooks_empty(), collect());
+        let ev2 = &src2.events;
+        let wi2 = ev2.iter().position(|&e| e == "w").unwrap();
+        let f_rel2 = ev2[wi2..].iter().position(|&e| e == "f").unwrap();
+        let r_rel2 = ev2[wi2..].iter().position(|&e| e == "r").unwrap();
+        assert!(r_rel2 < f_rel2, "Every: la descarga cierra la unidad verificada");
+    }
+
+    #[test]
+    fn battery_descarga_una_vez_por_sector() {
+        // En la battery la unidad es el sector entero (4 patrones +
+        // restauración): una sola descarga, igual en Every que en Sector.
+        let mut src = MockSource::new(10);
+        let mut o = fast_opts(RunMode::TestWrite, 5, 6);
+        o.ranges = Some(vec![(5, 6)]);
+        let rep = run(&mut src, &o, hooks_empty(), collect());
+        assert_eq!(rep.stats.tested_ok, 1);
+        assert_eq!(src.writes.len(), 5, "4 patrones + restauración");
+        assert_eq!(src.flushes, 2, "1 por unidad + cierre full");
+        let mut o2 = fast_opts(RunMode::TestWrite, 5, 6);
+        o2.sync = SyncLevel::Sector;
+        let mut src2 = MockSource::new(10);
+        let rep2 = run(&mut src2, &o2, hooks_empty(), collect());
+        assert_eq!(rep2.stats.tested_ok, 1);
+        assert_eq!(src2.flushes, 2, "Sector == Every en battery: la unidad ya es máxima");
+    }
+
+    #[test]
+    fn checkpoint_descarga_antes_de_comitar_el_estado() {
+        // 9000 sectores > POLL_SECTORS: hay comits durante la pasada. Cada
+        // llamada al hook de progreso debe ver al menos una descarga hecha.
+        let mut src = MockSource::new(9000);
+        src.slow_ms.insert(3, 15);
+        let mut o = fast_opts(RunMode::Refresh, 0, 9000);
+        o.sync = SyncLevel::Checkpoint;
+        let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::<u64>::new()));
+        let s2 = seen.clone();
+        let mut prog = move |_: u32, st: &EngineStats| s2.borrow_mut().push(st.sync_writes);
+        let hooks = RunHooks {
+            backup: None,
+            monitor: None,
+            progress: Some(&mut prog),
+            ui: None,
+        };
+        let rep = run(&mut src, &o, hooks, collect());
+        assert!(!rep.aborted);
+        let seen = seen.borrow();
+        assert!(seen.len() >= 2, "comit por poll + comit final");
+        assert!(seen.iter().all(|&n| n >= 1), "RF-10: cada comit va precedido de su descarga");
+    }
+
+    // ---- abortos limpios ante fallo de descarga ----
+
+    #[test]
+    fn fsync_inyectado_aborta_limpio_sin_comitar() {
+        let mut src = MockSource::new(100);
+        src.slow_ms.insert(4, 15);
+        src.fail_flush = true;
+        let o = fast_opts(RunMode::Refresh, 0, 100); // Every
+        let mut saves = 0usize;
+        let mut prog = |_: u32, _: &EngineStats| {
+            saves += 1;
+        };
+        let hooks = RunHooks {
+            backup: None,
+            monitor: None,
+            progress: Some(&mut prog),
+            ui: None,
+        };
+        let rep = run(&mut src, &o, hooks, collect());
+        assert!(rep.aborted);
+        let cause = rep.error.clone().unwrap_or_default();
+        assert!(cause.contains("fsync"), "causa explícita: {cause}");
+        assert_eq!(saves, 0, "RF-5/RF-10: fallada la descarga no se comita estado");
+        assert!(rep.records.iter().all(|r| r.flag != Flag::L), "sin registro de fin");
+    }
+
+    #[test]
+    fn fsync_inyectado_en_checkpoint_no_comita_y_aborta() {
+        let mut src = MockSource::new(9000);
+        src.slow_ms.insert(3, 15);
+        src.fail_flush = true;
+        let mut o = fast_opts(RunMode::Refresh, 0, 9000);
+        o.sync = SyncLevel::Checkpoint;
+        let mut saves = 0usize;
+        let mut prog = |_: u32, _: &EngineStats| {
+            saves += 1;
+        };
+        let hooks = RunHooks {
+            backup: None,
+            monitor: None,
+            progress: Some(&mut prog),
+            ui: None,
+        };
+        let rep = run(&mut src, &o, hooks, collect());
+        assert!(rep.aborted);
+        assert!(rep.error.is_some());
+        assert_eq!(saves, 0);
+    }
+
+    #[test]
+    fn integration_regenerate_fichero_descarga_por_unidad_y_cierre() {
+        // destino = fichero real (FileImage), única garantía observable sin
+        // medium real: las descargas ocurren y el cierre pide la máxima.
+        let dir = std::env::temp_dir().join("regrow-sync-int");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("img-regen.bin");
+        std::fs::write(&path, vec![7u8; 4 * SECTOR_SIZE]).unwrap();
+        let mut img = crate::source::FileImage::open_rw(&path).unwrap();
+        let rep = run(&mut img, &fast_opts(RunMode::Regenerate, 0, 4), hooks_empty(), collect());
+        assert_eq!(rep.stats.regenerated_ok, 4);
+        assert!(
+            rep.stats.sync_writes >= 5,
+            "4 unidades + cierre full: sync_writes={}",
+            rep.stats.sync_writes
+        );
+        // garantía REAL declarada por el backend (sonda de laboratorio), sin promesas:
+        if cfg!(target_os = "macos") {
+            assert!(img.durability_note().contains("F_FULLFSYNC"));
+        } else {
+            assert!(img.durability_note().contains("fsync"));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

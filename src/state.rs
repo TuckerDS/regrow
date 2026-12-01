@@ -67,7 +67,8 @@ impl Checkpoint {
              scanned={}\r\nbad={}\r\nrecovered={}\r\ndelays={}\r\n\
              regenerated_ok={}\r\ndata_lost={}\r\nbacked_up={}\r\nhealthy_skipped={}\r\n\
              slow1={}\r\nslow2={}\r\nslow3={}\r\n\
-             tested_ok={}\r\nmarginal={}\r\nwrite_fail={}\r\n",
+             tested_ok={}\r\nmarginal={}\r\nwrite_fail={}\r\n\
+             already_good={}\r\nsync_writes={}\r\nsync_ms={}\r\n",
             mode_word(self.mode),
             self.unit,
             self.start,
@@ -87,6 +88,9 @@ impl Checkpoint {
             s.tested_ok,
             s.marginal,
             s.write_fail,
+            s.already_good,
+            s.sync_writes,
+            s.sync_ms,
         );
         // Escritura atómica: tempfile + rename (un corte no corrompe el estado).
         let tmp = path.with_extension("state.tmp");
@@ -144,6 +148,9 @@ impl Checkpoint {
                 tested_ok: kv.get("tested_ok").copied().unwrap_or(0),
                 marginal: kv.get("marginal").copied().unwrap_or(0),
                 write_fail: kv.get("write_fail").copied().unwrap_or(0),
+                already_good: kv.get("already_good").copied().unwrap_or(0),
+                sync_writes: kv.get("sync_writes").copied().unwrap_or(0),
+                sync_ms: kv.get("sync_ms").copied().unwrap_or(0),
             },
         })
     }
@@ -169,6 +176,9 @@ impl Checkpoint {
             tested_ok: prev.tested_ok + cur.tested_ok,
             marginal: prev.marginal + cur.marginal,
             write_fail: prev.write_fail + cur.write_fail,
+            already_good: prev.already_good + cur.already_good,
+            sync_writes: prev.sync_writes + cur.sync_writes,
+            sync_ms: prev.sync_ms + cur.sync_ms,
         }
     }
 }
@@ -411,6 +421,7 @@ mod tests {
                 tested_ok: 5,
                 marginal: 2,
                 write_fail: 1,
+                ..Default::default()
             },
             unit: 7,
         };

@@ -78,6 +78,22 @@ pub trait SectorSource {
     /// En 4Kn es lectura-modificación-escritura del bloque físico.
     fn write_sector(&mut self, lba: u64, buf: &[u8; SECTOR_SIZE]) -> io::Result<()>;
 
+    /// Durabilidad: fuerza a que las escrituras ya hechas en el
+    /// destino queden persistentes. Con `full=true` pide la máxima garantía
+    /// disponible en ese destino (sonda de laboratorio): en
+    /// fichero, fsync + `F_FULLFSYNC` (baja la caché interna del medio); en
+    /// nodos crudos `F_FULLFSYNC` responde ENOTTY, así que solo fsync.
+    /// Default: no-op — solo los backends que escriben deben implementarlo.
+    fn sync_to_media(&mut self, _full: bool) -> io::Result<()> {
+        Ok(())
+    }
+
+    /// Garantía de durabilidad REALMENTE aplicada en este destino (panel
+    /// honesto, RF-6).
+    fn durability_note(&self) -> &'static str {
+        "sin escrituras"
+    }
+
     /// Lectura bulk de `count` sectores contiguos en `buf` (longitud
     /// count×512). Implementación por defecto: sector a sector; los backends
     /// la sobrescriben con una sola llamada cuando es seguro.
@@ -227,6 +243,32 @@ impl SectorSource for FileImage {
         }
         self.file.seek(SeekFrom::Start(lba * SECTOR_SIZE as u64))?;
         self.file.write_all(&buf[..need])
+    }
+
+    fn sync_to_media(&mut self, full: bool) -> io::Result<()> {
+        self.file.sync_all()?;
+        #[cfg(target_os = "macos")]
+        if full {
+            use std::os::unix::io::AsRawFd;
+            // F_FULLFSYNC (cmd 51): fuerza la caché de escritura del propio
+            // disco (~21 ms, sonda de laboratorio). Si el destino no lo soporta, se
+            // degrada a fsync sin abortar (caso límite).
+            if unsafe { fcntl(self.file.as_raw_fd(), 51 /* F_FULLFSYNC */, 0) } != 0 {
+                let e = io::Error::last_os_error();
+                if e.raw_os_error() != Some(25) /* ENOTTY */ {
+                    return Err(e);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn durability_note(&self) -> &'static str {
+        if cfg!(target_os = "macos") {
+            "fichero: fsync + F_FULLFSYNC al cierre"
+        } else {
+            "fichero: fsync"
+        }
     }
 }
 
@@ -701,6 +743,29 @@ impl RawDisk {
 impl SectorSource for RawDisk {
     fn sector_count(&self) -> u64 {
         self.sectors
+    }
+
+    fn sync_to_media(&mut self, full: bool) -> io::Result<()> {
+        self.file.sync_all()?;
+        #[cfg(target_os = "macos")]
+        if full {
+            use std::os::unix::io::AsRawFd;
+            // En nodos crudos F_FULLFSYNC responde ENOTTY (sonda de laboratorio): la
+            // máxima garantía POSIX disponible aquí es fsync. Se intenta y se
+            // degrada sin abortar; la caché interna del medio solo se bajaría
+            // con pass-through ATA (diferido por plan).
+            if unsafe { fcntl(self.file.as_raw_fd(), 51 /* F_FULLFSYNC */, 0) } != 0 {
+                let e = io::Error::last_os_error();
+                if e.raw_os_error() != Some(25) /* ENOTTY */ {
+                    return Err(e);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn durability_note(&self) -> &'static str {
+        "nodo crudo: fsync (F_FULLFSYNC no aplica; caché interna del medio fuera de alcance POSIX)"
     }
 
     fn phys_block(&self) -> usize {

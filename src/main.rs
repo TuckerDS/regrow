@@ -3132,7 +3132,12 @@ pub(crate) fn process_run(
         }
     }
 
-    if report.aborted {
+    if let Some(e) = &report.error {
+        // RF-5: aborto limpio por fallo de escritura de
+        // infraestructura (descarga del destino).
+        eprintln!("error: {e}");
+    }
+    if report.aborted || report.error.is_some() {
         // Los registros de una pasada interrumpida NO se pierden: se escribe
         // el log parcial a la cadena (S + runs parciales, SIN L — igual que
         // los registros históricos interrumpidos, que se iban escribiendo
