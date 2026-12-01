@@ -3,9 +3,6 @@
 //!   nombre cabecera_hex[@offset] [pie_hex[@offset]] [max=SIZE] [align=N]
 //! `|` = alternativas de cabecera (o de pie). Registro mal formado ⇒ aviso,
 //! se ignora: un archivo de firmas nunca aborta una recuperación (RF-4).
-// El escáner y la CLI consumirá esta gramática en las tareas siguientes del
-// bloque; mientras, el módulo está completo pero sus entradas no se usan.
-#![allow(dead_code)]
 
 /// Firma de tallado: cabecera (con alternativas y offset), pie opcional,
 /// tope de tamaño y alineación opcional.
@@ -354,12 +351,15 @@ where
     Ok(out)
 }
 
-/// Objeto tallado: posición inicial (ya con head_offset aplicado) y longitud.
+/// Objeto tallado: posición inicial (ya con head_offset aplicado), longitud
+/// y cómo se cerró: "pie" (pie de la propia firma), "hit" (acortado por el
+/// siguiente hit) o "max" (tope max/fin de rango).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CarveObject {
     pub sig: usize,
     pub start: u64,
     pub len: u64,
+    pub closed: &'static str,
 }
 
 /// Resultado de escaneo de un chunk: (índice de chunk, hits o error).
@@ -501,8 +501,9 @@ pub fn carve_scope(
 ///   start+max, lo que llegue antes, con tope en `total`;
 /// - align ⇒ objetos cuyo inicio no cuadra con la alineación se descartan.
 pub fn resolve_objects(sigs: &[Signature], hits: &[Hit], total: u64) -> Vec<CarveObject> {
-    // (sig, inicio, fin) de cada objeto; los abiertos esperan pie o frontera
-    let mut recs: Vec<(usize, u64, u64)> = Vec::new();
+    // (sig, inicio, fin, cómo cerró) de cada objeto; los abiertos esperan
+    // pie o frontera
+    let mut recs: Vec<(usize, u64, u64, &'static str)> = Vec::new();
     let mut open: Vec<usize> = Vec::new();
     for h in hits {
         let s = match sigs.get(h.sig) {
@@ -521,13 +522,16 @@ pub fn resolve_objects(sigs: &[Signature], hits: &[Hit], total: u64) -> Vec<Carv
             for &i in &open {
                 if start > recs[i].1 {
                     recs[i].2 = recs[i].2.min(start);
+                    if recs[i].3 != "pie" {
+                        recs[i].3 = "hit";
+                    }
                 }
             }
             let end0 = match s.max_len {
                 Some(m) => start.saturating_add(m).min(total),
                 None => total,
             };
-            recs.push((h.sig, start, end0.max(start)));
+            recs.push((h.sig, start, end0.max(start), "max"));
             open.push(recs.len() - 1);
         } else {
             // pie: cierra la cabecera abierta más reciente de su firma
@@ -548,6 +552,7 @@ pub fn resolve_objects(sigs: &[Signature], hits: &[Hit], total: u64) -> Vec<Carv
                     }
                 }
                 recs[i].2 = end.min(total).max(recs[i].1);
+                recs[i].3 = "pie";
                 open.swap_remove(k);
                 break;
             }
@@ -555,11 +560,12 @@ pub fn resolve_objects(sigs: &[Signature], hits: &[Hit], total: u64) -> Vec<Carv
     }
     recs
         .into_iter()
-        .filter(|(_, st, en)| *en > *st)
-        .map(|(sig, start, end)| CarveObject {
+        .filter(|(_, st, en, _)| *en > *st)
+        .map(|(sig, start, end, closed)| CarveObject {
             sig,
             start,
             len: end - start,
+            closed,
         })
         .collect()
 }
@@ -705,11 +711,18 @@ mod tests {
         // jpeg(1500): sin pie ⇒ lo recorta el siguiente hit (zip en 1800).
         let j = objs.iter().find(|o| o.start == 1500).unwrap();
         assert_eq!(j.start + j.len, 1800);
-        // mp4(904→objeto en 900): sin pie ni siguiente ⇒ hasta el tope del rango.
+        assert_eq!(j.closed, "hit");
+        // mp4(904→objeto en 900): sin pie ⇒ lo cierra el siguiente hit.
         let mp4i = sigs.iter().position(|s| s.name == "mp4").unwrap();
         let mp4 = objs.iter().find(|o| o.sig == mp4i).unwrap();
         assert_eq!(mp4.start, 900); // head_offset 4 desplazado hacia atrás
         assert!(mp4.len > 0);
+        assert_eq!(mp4.closed, "hit");
+        // el zip abierto sin pie ni siguiente cierra por tope ("max").
+        let z = objs.iter().find(|o| o.start == 1800).unwrap();
+        assert_eq!(z.closed, "max");
+        assert_eq!(objs[0].closed, "pie");
+        assert_eq!(objs[1].closed, "pie");
     }
 
     #[test]

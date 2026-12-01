@@ -8,10 +8,6 @@
 //!      dc:title (ZIP/OOXML), Info /Title o XMP dc:title (PDF) → slug.
 //! Nada aquí adivina: si la señal no está en los bytes, no hay nombre.
 
-// El bucket y la adjudicación de nombres se cablean en la siguiente tarea;
-// mientras, el módulo está completo pero sin uso en el build normal.
-#![allow(dead_code)]
-
 use crate::carve::Signature;
 
 #[derive(Debug)]
@@ -36,16 +32,16 @@ pub const MAKERS: [MakerRule; 1] = [MakerRule {
 /// Señales de nombre encontradas en los bytes del objeto.
 #[derive(Debug, Default)]
 pub struct Hint {
-    maker: Option<&'static MakerRule>,
-    make: Option<String>,
-    model: Option<String>,
-    number: Option<u64>,
+    pub(crate) maker: Option<&'static MakerRule>,
+    pub(crate) make: Option<String>,
+    pub(crate) model: Option<String>,
+    pub(crate) number: Option<u64>,
     /// Fecha ya en forma AAAAMMDD_HHMMSS.
-    datetime: Option<String>,
-    subsec: Option<String>,
+    pub(crate) datetime: Option<String>,
+    pub(crate) subsec: Option<String>,
     /// Extensión sugerida por el brand ftyp (qt → mov).
-    brand_ext: Option<&'static str>,
-    title: Option<String>,
+    pub(crate) brand_ext: Option<&'static str>,
+    pub(crate) title: Option<String>,
 }
 
 /// Busca señales según la firma del objeto. `data` comienza en el inicio del
@@ -447,7 +443,7 @@ fn pdf_title(data: &[u8]) -> Option<String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     enum Val {
@@ -514,7 +510,7 @@ mod tests {
         out.extend_from_slice(&pool);
     }
 
-    fn canon_jpeg() -> Vec<u8> {
+    pub(crate) fn canon_jpeg() -> Vec<u8> {
         // MakerNote Canon: TIFF anidado con FileNumber «IMG_1234.JPG».
         let note = build_tiff(true, &[(0x0927, 2, Val::Bytes(b"IMG_1234.JPG\0"))]);
         // El pool del MakerNote vive tras IFD0: su offset se conoce aquí.

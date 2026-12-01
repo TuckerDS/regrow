@@ -47,6 +47,7 @@ pub fn cli_recover(args: &[String]) -> ExitCode {
             dfx: &dfx_path,
             partition: a.partition,
             max_entries: a.max_entries,
+            carve: a.carve,
         },
         &|| crate::tui::interrupted(),
     )
@@ -61,6 +62,7 @@ struct RunCtx<'a> {
     dfx: &'a Path,
     partition: Option<usize>,
     max_entries: usize,
+    carve: crate::carve::CarveMode,
 }
 
 /// Pipeline completo sobre la imagen: abrir→caminar→extraer→comitar.
@@ -85,6 +87,12 @@ fn extract_run(ctx: &RunCtx, interrupt: &dyn Fn() -> bool) -> ExitCode {
     };
     let mut view = PartitionView { src: &mut *src, base };
     let mut objs: Vec<ObjRecord> = Vec::new();
+    // Datos de alcance para el tallado: bitmap y reclamado solo existen con
+    // metadatos; FAT32 aporta el reclamado desde sus cadenas; sin FS el
+    // tallado queda a ciegas sobre la imagen entera (degradación declarada).
+    let mut bitmap: Vec<(u64, u64)> = Vec::new();
+    let mut claimed: Vec<(u64, u64)> = Vec::new();
+    let mut sin_fs = false;
     let aborted = match ntfs_layout_for(&mut view) {
         Ok(layout) => {
             let w = match walk_mft_merged(&mut view, Some(&map), &layout, ctx.max_entries) {
@@ -95,10 +103,13 @@ fn extract_run(ctx: &RunCtx, interrupt: &dyn Fn() -> bool) -> ExitCode {
             if let Err(e) = fs::create_dir_all(ctx.out) {
                 return rec_err(format!("no se puede crear --out {}: {e}", ctx.out.display()));
             }
-            match extract_guided(&mut view, &map, &w, &ovs, ctx.out, &mut objs, interrupt) {
+            let a = match extract_guided(&mut view, &map, &w, &ovs, ctx.out, &mut objs, interrupt) {
                 Ok(a) => a,
                 Err(e) => return rec_err(e),
-            }
+            };
+            bitmap = crate::fsops::bitmap_alloc(&mut view, &layout, &w).unwrap_or_default();
+            claimed = crate::fsops::claimed_runs(&w, &layout);
+            a
         }
         Err(ntfs_err) => match fat32_layout_for(&mut view) {
             Ok(bpb) => {
@@ -109,14 +120,39 @@ fn extract_run(ctx: &RunCtx, interrupt: &dyn Fn() -> bool) -> ExitCode {
                 if let Err(e) = fs::create_dir_all(ctx.out) {
                     return rec_err(format!("no se puede crear --out {}: {e}", ctx.out.display()));
                 }
-                match extract_fat(&mut view, &map, &w, ctx.out, &mut objs, interrupt) {
+                let a = match extract_fat(&mut view, &map, &w, ctx.out, &mut objs, interrupt) {
                     Ok(a) => a,
                     Err(e) => return rec_err(e),
+                };
+                for e in &w.entries {
+                    claimed.extend(e.runs.iter().copied());
                 }
+                claimed = crate::carve::merge_ranges(claimed);
+                a
             }
-            Err(fat_err) => return rec_err(format!("la imagen no presenta NTFS ni FAT32 reconocibles (NTFS: {ntfs_err} · FAT32: {fat_err})")),
+            Err(fat_err) => {
+                if ctx.carve == crate::carve::CarveMode::Off {
+                    return rec_err(format!("la imagen no presenta NTFS ni FAT32 reconocibles (NTFS: {ntfs_err} · FAT32: {fat_err})"));
+                }
+                eprintln!(
+                    "aviso: sin NTFS ni FAT32 reconocibles la parte guiada se degrada a tallado de imagen completa: se pierden nombres y rutas ({ntfs_err} · {fat_err})"
+                );
+                sin_fs = true;
+                false
+            }
         },
     };
+    // fase de tallado (si no se abortó y hay alcance): último recurso sobre
+    // lo que los metadatos no cubren o no reclaman
+    if !aborted && ctx.carve != crate::carve::CarveMode::Off {
+        let mode = if sin_fs { crate::carve::CarveMode::Full } else { ctx.carve };
+        let sigs = crate::carve::baseline_sigs();
+        let ranges = crate::carve::carve_scope(mode, &map, &bitmap, &claimed, &[]);
+        let plan = CarvePlan { sigs: &sigs, ranges: &ranges, jobs: 1 };
+        if let Err(e) = extract_carved(&mut view, &map, &plan, &mut objs, ctx.out, interrupt) {
+            return rec_err(e);
+        }
+    }
     // checkpoint: manifiesto y DFXML se comitan al cerrar (tmp+fsync+rename),
     // también cuando el cierre fue por interrupción — con los estados reales.
     let jsonl = objs.iter().map(manifest_line).collect::<Vec<_>>().join("\n");
@@ -199,6 +235,7 @@ fn extract_guided(
                     huecos: 1,
                     runs: vec![(0, e.real_size, "pending", None)],
                     razon: format!("la metadata promete {} B sin runlist $DATA localizable", e.real_size),
+                    ..Default::default()
                 });
             }
             continue;
@@ -221,6 +258,7 @@ fn extract_guided(
                         huecos: 1,
                         runs: vec![(0, e.real_size, "pending", None)],
                         razon: "registro residente con sectores pendientes: el valor $DATA no es recuperable todavía".into(),
+                        ..Default::default()
                     });
                 }
             }
@@ -262,6 +300,7 @@ fn extract_guided(
             huecos: nh,
             runs,
             razon,
+            ..Default::default()
         });
     }
     println!(
@@ -400,6 +439,7 @@ fn extract_fat(
                     huecos: 1,
                     runs: vec![(0, e.size, "pending", None)],
                     razon: format!("la entrada FAT promete {} B sin clústeres asignados", e.size),
+                    ..Default::default()
                 });
             }
             continue;
@@ -449,6 +489,7 @@ fn extract_fat(
             huecos: nh,
             runs,
             razon,
+            ..Default::default()
         });
     }
     println!(
@@ -512,8 +553,284 @@ fn extract_resident(
         huecos: 0,
         runs,
         razon: String::new(),
+        ..Default::default()
     });
     true
+}
+
+// ------------------------------------------------- tallado con dueños ------
+
+/// Materializa el rango de bytes de un objeto tallado `[start, start+len)`
+/// (posiciones absolutas en la imagen): tramos confirmados leídos de la
+/// imagen, pendientes y agotados en ceros declarados. Respeta la alineación
+/// a nivel de byte del hit y jamás lee tramos no confirmados.
+fn materialize_carve(
+    src: &mut dyn SectorSource,
+    mapa: &SortedMap,
+    start: u64,
+    len: u64,
+) -> Result<(Vec<u8>, Vec<ByteRun>), String> {
+    let start_sec = start / 512;
+    let lead = (start % 512) as usize;
+    let nsec = (start % 512 + len).div_ceil(512);
+    let mut bytes = vec![0u8; len as usize];
+    let mut runs: Vec<ByteRun> = Vec::new();
+    for (cstart, clen, kind) in mapa.classify(start_sec, nsec) {
+        // byte del objeto donde empieza este tramo físico
+        let base = (cstart - start_sec) as i64 * 512 - lead as i64;
+        let d0 = base.max(0) as u64;
+        let d1 = (base + clen as i64 * 512).min(len as i64).max(0) as u64;
+        if d0 >= d1 {
+            continue;
+        }
+        push_run(&mut runs, d0, d1 - d0, kind, Some(cstart));
+        if kind == "good" {
+            let mut buf = vec![0u8; clen as usize * 512];
+            src.read_chunk(cstart, clen as usize, &mut buf)
+                .map_err(|er| format!("no se pudo leer el sector {cstart}: {er}"))?;
+            let s0 = (d0 as i64 - base) as usize;
+            bytes[d0 as usize..d1 as usize].copy_from_slice(&buf[s0..s0 + (d1 - d0) as usize]);
+        }
+    }
+    Ok((bytes, runs))
+}
+
+/// Nombre heredado: (carpeta con barra final o vacía, stem sin extensión).
+fn split_name(rel: &str) -> (String, String) {
+    let (dir, file) = match rel.rfind('/') {
+        Some(i) => (&rel[..i + 1], &rel[i + 1..]),
+        None => ("", rel),
+    };
+    let stem = match file.rfind('.') {
+        Some(i) => &file[..i],
+        None => file,
+    };
+    (dir.to_string(), stem.to_string())
+}
+
+/// Tallado con adjudicación: hits → objetos → nombres. Un tallado que solapa
+/// a un objeto guiado con nombre hereda su nombre (dueño por solape máximo)
+/// y sale bajo `_tallados/`; el dueño registra en `tambien_toca` lo que le
+/// toca. Un huérfano toma el nombre que sus propios bytes declaran (niveles
+/// 2–4) bajo `_sin_nombre/`; si no declara nada va al bucket de nivel 5:
+/// `_sin_nombre/<ext>/<ventana><sector inicial hex><seq>`, con ventana =
+/// fecha en su propia señal o `sin-fecha` explícito. Un rango ilegible se
+/// declara con aviso y se omite: el resultado guiado jamás se pierde por el
+/// tallado.
+/// Plan de tallado para una corrida: firmas, tramos y hilos.
+struct CarvePlan<'a> {
+    sigs: &'a [crate::carve::Signature],
+    ranges: &'a [(u64, u64)],
+    jobs: usize,
+}
+
+fn extract_carved(
+    src: &mut dyn SectorSource,
+    map: &MapFile,
+    plan: &CarvePlan,
+    objs: &mut Vec<ObjRecord>,
+    out: &Path,
+    interrupt: &dyn Fn() -> bool,
+) -> Result<(), String> {
+    let (sigs, ranges, jobs) = (plan.sigs, plan.ranges, plan.jobs);
+    if ranges.is_empty() {
+        return Ok(());
+    }
+    fs::create_dir_all(out).map_err(|e| format!("no se puede crear --out {}: {e}", out.display()))?;
+    let auto = crate::carve::SigAutomaton::from_sigs(sigs);
+    // Fase 1: escaneo y resolución por rango (las lecturas van por mutex
+    // para que varios jobs compartan una fuente; el orden final es por
+    // inicio de objeto, no por hilos).
+    let mut tallados: Vec<crate::carve::CarveObject> = Vec::new();
+    let mut avisos = 0usize;
+    {
+        let cell = std::sync::Mutex::new(&mut *src);
+        for &(rs, rl) in ranges {
+            if rs >= map.sector_count || rl == 0 {
+                avisos += 1;
+                eprintln!(
+                    "aviso: rango {rs}..{} fuera del dominio de la imagen; se declara y se omite",
+                    rs.saturating_add(rl)
+                );
+                continue;
+            }
+            let from = rs.saturating_mul(512);
+            let to = rs.saturating_add(rl).min(map.sector_count).saturating_mul(512);
+            if to <= from {
+                continue;
+            }
+            let read = |start: u64, len: usize| -> Result<Vec<u8>, String> {
+                let s0 = start / 512;
+                let nsec = ((start % 512) as usize + len).div_ceil(512);
+                let mut buf = vec![0u8; nsec * 512];
+                let mut s = cell.lock().unwrap();
+                s.read_chunk(s0, nsec, &mut buf).map_err(|e| e.to_string())?;
+                let lead = (start % 512) as usize;
+                Ok(buf[lead..lead + len].to_vec())
+            };
+            match crate::carve::scan_hits(&read, &auto, from, to, 32 * 1024 * 1024, jobs) {
+                Ok(hits) => tallados.extend(crate::carve::resolve_objects(sigs, &hits, to)),
+                Err(e) => {
+                    avisos += 1;
+                    eprintln!(
+                        "aviso: rango {}..{} no escaneable ({e}); se declara y se omite",
+                        rs,
+                        rs + rl
+                    );
+                }
+            }
+        }
+        drop(cell.into_inner());
+    }
+    tallados.sort_by_key(|o| (o.start, o.sig));
+    // Dueños guiados: su huella física en sectores.
+    let guided_n = objs.len();
+    let owners: Vec<Vec<(u64, u64)>> = objs[..guided_n]
+        .iter()
+        .map(|o| {
+            let mut rng: Vec<(u64, u64)> = o
+                .runs
+                .iter()
+                .filter_map(|(_, bl, _, ph)| ph.map(|p| (p, bl.div_ceil(512).max(1))))
+                .collect();
+            rng.sort_unstable();
+            rng
+        })
+        .collect();
+    let mapa = SortedMap::new(map);
+    let mut usados: std::collections::HashSet<String> =
+        objs.iter().map(|o| o.rel.to_lowercase()).collect();
+    let mut seq_bucket: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
+    let mut ok = 0usize;
+    let mut completos = 0usize;
+    for obj in &tallados {
+        if interrupt() {
+            break; // aborto limpio: ningún tallado empieza a medias
+        }
+        let sig = &sigs[obj.sig];
+        let ext = if sig.name == "jpeg" { "jpg" } else { sig.name.as_str() };
+        let (bytes, runs) = materialize_carve(src, &mapa, obj.start, obj.len)?;
+        let start_sec = obj.start / 512;
+        let end_sec = (obj.start + obj.len).div_ceil(512);
+        // adjudicación: dueño por solape máximo; empate ⇒ id menor
+        let mut best: Option<(u64, usize)> = None;
+        for (oi, rngs) in owners.iter().enumerate() {
+            let mut ov = 0u64;
+            for &(s, l) in rngs {
+                let a = s.max(start_sec);
+                let b = (s + l).min(end_sec);
+                if b > a {
+                    ov += b - a;
+                }
+            }
+            if ov == 0 {
+                continue;
+            }
+            let better = match best {
+                None => true,
+                Some((bo, bi)) => ov > bo || (ov == bo && objs[oi].id < objs[bi].id),
+            };
+            if better {
+                best = Some((ov, oi));
+            }
+        }
+        let head = &bytes[..(obj.len.min(65536)) as usize];
+        let hint = namer::probe(head, sig);
+        let (regla, mut rel, dueo, confianza, mut razon) = if let Some((_, oi)) = best {
+            let (dir, stem) = split_name(&objs[oi].rel);
+            let oid = objs[oi].id.clone();
+            (
+                "heredado",
+                format!("_tallados/{dir}{stem}.{ext}"),
+                oid.clone(),
+                "media",
+                format!("nombre heredado del dueño {oid}"),
+            )
+        } else {
+            match namer::candidate_name(&hint, ext) {
+                Some((name, regla)) => (
+                    regla,
+                    format!("_sin_nombre/{name}"),
+                    String::new(),
+                    "media",
+                    String::new(),
+                ),
+                None => {
+                    let ventana = hint.datetime.unwrap_or_else(|| "sin-fecha".to_string());
+                    let n = seq_bucket.entry(ext.to_string()).or_insert(0);
+                    *n += 1;
+                    (
+                        "bucket",
+                        format!("_sin_nombre/{ext}/{ventana}_{start_sec:08x}_{n}.{ext}"),
+                        String::new(),
+                        "baja",
+                        String::new(),
+                    )
+                }
+            }
+        };
+        if !usados.insert(rel.to_lowercase()) {
+            let con_sufijo = format!("{rel}~{start_sec}");
+            usados.insert(con_sufijo.to_lowercase());
+            rel = con_sufijo;
+        }
+        let nh = runs.iter().filter(|(_, _, k, _)| *k != "good").count();
+        let estado = if obj.closed == "pie" && nh == 0 { "completo" } else { "parcial" };
+        if estado == "parcial" {
+            let mal: u64 = runs
+                .iter()
+                .filter(|(_, _, k, _)| *k != "good")
+                .map(|(_, l, _, _)| l.div_ceil(512))
+                .sum();
+            let cierre = match obj.closed {
+                "pie" => "cerrado por pie",
+                "hit" => "acortado por la siguiente firma anunciada",
+                _ => "tope de tamaño o de alcance",
+            };
+            razon.push_str(&format!(
+                "{}; {} sectores pendientes o agotados de {} tallados",
+                cierre,
+                mal,
+                obj.len.div_ceil(512)
+            ));
+        }
+        // id anclado al byte inicial del objeto (los tallados son byte-exactos)
+        // y a su rel, que la regla de colisión ya hace único: dos tallados del
+        // mismo dueño y sector no se funden en un solo id.
+        let id = stable_id(regla, &rel.to_lowercase(), obj.start);
+        let cand = out.join(&rel);
+        if let Some(par) = cand.parent() {
+            fs::create_dir_all(par).map_err(|er| format!("no se puede crear {}: {er}", par.display()))?;
+        }
+        write_atomic(&cand, &bytes)?;
+        if let Some((_, oi)) = best {
+            objs[oi].toca.push(id.clone());
+        }
+        objs.push(ObjRecord {
+            id,
+            rel,
+            estado,
+            origen: "tallado",
+            regla,
+            confianza,
+            tamano: obj.len,
+            huecos: nh,
+            runs,
+            razon,
+            dueo,
+            toca: Vec::new(),
+            firma: sig.name.clone(),
+        });
+        ok += 1;
+        if estado == "completo" {
+            completos += 1;
+        }
+    }
+    println!(
+        "tallado: {} objetos (completos: {}) · rangos no escaneables declarados: {}",
+        ok, completos, avisos
+    );
+    Ok(())
 }
 
 /// Instantánea ordenada del mapa para clasificar runs por tramos sin
@@ -624,7 +941,7 @@ fn stable_id(rule: &str, owner: &str, anchor: u64) -> String {
 /// firma/también_toca los añade el tallado). Cada byte_run lleva además el
 /// sector físico de origen (None si el tramo no tiene posición real: hueco
 /// sparse o promesa de metadata sin runlist).
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct ObjRecord {
     id: String,
     rel: String,
@@ -636,6 +953,12 @@ struct ObjRecord {
     huecos: usize,
     runs: Vec<ByteRun>,
     razon: String,
+    /// Tallados: id del objeto guiado dueño de la zona (vacío si huérfano).
+    dueo: String,
+    /// Dueños: ids de tallados que les tocan (`tambien_toca` del plan).
+    toca: Vec<String>,
+    /// Nombre de la firma que produjo un tallado.
+    firma: String,
 }
 
 /// Una línea del manifiesto JSONL (RF-10). El estado HUERFANO queda
@@ -652,11 +975,23 @@ fn manifest_line(o: &ObjRecord) -> String {
     } else {
         format!(",\"razon\":\"{}\"", crate::fsops::json_escape(&o.razon))
     };
+    // campos de tallado: dueño, toca (dueño) y firma; vacíos ⇒ omitidos
+    let mut extra = String::new();
+    if !o.dueo.is_empty() {
+        extra.push_str(&format!(",\"dueo\":\"{}\"", o.dueo));
+    }
+    if !o.toca.is_empty() {
+        let list = o.toca.iter().map(|t| format!("\"{t}\"")).collect::<Vec<_>>().join(",");
+        extra.push_str(&format!(",\"tambien_toca\":[{list}]"));
+    }
+    if !o.firma.is_empty() {
+        extra.push_str(&format!(",\"firma\":\"{}\"", o.firma));
+    }
     let esc = crate::fsops::json_escape(&o.rel);
     format!(
         "{{\"id\":\"{}\",\"ruta\":\"{esc}\",\"estado\":\"{}\",\"origen\":\"{}\",\
          \"regla\":\"{}\",\"confianza\":\"{}\",\"dono\":\"{esc}\",\"tamano\":{},\
-         \"huecos\":{},\"byte_runs\":[{br}]{rz}}}",
+         \"huecos\":{},\"byte_runs\":[{br}]{rz}{extra}}}",
         o.id, o.estado, o.origen, o.regla, o.confianza, o.tamano, o.huecos
     )
 }
@@ -766,6 +1101,7 @@ struct RecoverArgs {
     dfxml: Option<PathBuf>,
     partition: Option<usize>,
     max_entries: usize,
+    carve: crate::carve::CarveMode,
 }
 
 fn parse_recover_args(rest: &[String]) -> Result<RecoverArgs, String> {
@@ -776,6 +1112,7 @@ fn parse_recover_args(rest: &[String]) -> Result<RecoverArgs, String> {
     let mut dfxml: Option<PathBuf> = None;
     let mut partition: Option<usize> = None;
     let mut max_entries = 1_000_000usize;
+    let mut carve = crate::carve::CarveMode::Auto;
     let mut i = 0usize;
     while i < rest.len() {
         let flag = rest[i].as_str();
@@ -794,6 +1131,11 @@ fn parse_recover_args(rest: &[String]) -> Result<RecoverArgs, String> {
             "--dfxml" => dfxml = Some(PathBuf::from(next("--dfxml")?)),
             "--partition" => partition = Some(next("--partition")?.parse().map_err(|_| "--partition necesita un número".to_string())?),
             "--max-entries" => max_entries = next("--max-entries")?.parse().map_err(|_| "--max-entries necesita un número".to_string())?,
+            "--carve" => {
+                let v = next("--carve")?;
+                carve = crate::carve::CarveMode::parse(&v)
+                    .ok_or_else(|| format!("--carve necesita off|auto|full (recibido: {v})"))?;
+            }
             _ if flag.starts_with('-') => return Err(format!("flag desconocido: {flag}")),
             _ => {
                 if image.is_some() {
@@ -812,6 +1154,7 @@ fn parse_recover_args(rest: &[String]) -> Result<RecoverArgs, String> {
         dfxml,
         partition,
         max_entries,
+        carve,
     })
 }
 
@@ -825,6 +1168,7 @@ fn usage_recover() -> ExitCode {
          opciones:\n\
          \x20 --partition N    trabajar sobre la partición N (1.ª, 2.ª…)\n\
          \x20 --max-entries N  tope de entradas del recorrido (defecto 1.000.000)\n\
+         \x20 --carve M        tallado de último recurso: off|auto|full (defecto auto)\n\
          \x20 --manifest F     manifiesto JSONL (defecto: <out>/MANIFIESTO.jsonl)\n\
          \x20 --dfxml F        DFXML de recuperación (defecto: <out>/MANIFIESTO.xml)\n"
     );
@@ -1238,6 +1582,7 @@ mod tests {
                 dfx: &out.join("MANIFIESTO.xml"),
                 partition: None,
                 max_entries: 100_000,
+                carve: crate::carve::CarveMode::Off,
             },
             &hook,
         );
@@ -1391,8 +1736,216 @@ mod tests {
             mp.to_string_lossy().into_owned(),
             "--out".into(),
             out.to_string_lossy().into_owned(),
+            "--carve".into(),
+            "off".into(),
         ]);
         assert_ne!(code, ExitCode::SUCCESS);
-        assert!(!out.exists()); // sin sistema de archivos reconocido, nada se crea
+        assert!(!out.exists()); // sin FS y sin tallado, nada se crea
+    }
+
+    #[test]
+    fn recover_sin_ntfs_ni_fat32_degrada_a_tallado_de_imagen() {
+        // Con el tallado activo (auto, el defecto) la imagen sin FS se talla
+        // entera: se declaran los nombres y rutas perdidos, pero el resultado
+        // existe. Aquí el jpeg plantado no declara nada propio ⇒ bucket.
+        let dir = dir_tmp("nofs_auto");
+        let mut data = vec![0xABu8; 128 * 512];
+        data[10 * 512..10 * 512 + 3].copy_from_slice(&[0xFF, 0xD8, 0xFF]);
+        data[10 * 512 + 3..10 * 512 + 60].fill(0x11);
+        data[10 * 512 + 60..10 * 512 + 62].copy_from_slice(&[0xFF, 0xD9]);
+        let img = dir.join("img.raw");
+        std::fs::write(&img, &data).unwrap();
+        let mut map = MapFile::new(128);
+        map.set(0, 128, MapStatus::Good, 0);
+        let mp = dir.join("m.map");
+        map.save(&mp).unwrap();
+        let out = dir.join("out");
+        let code = cli_recover(&[
+            img.to_string_lossy().into_owned(),
+            "--map".into(),
+            mp.to_string_lossy().into_owned(),
+            "--out".into(),
+            out.to_string_lossy().into_owned(),
+        ]);
+        assert_eq!(code, ExitCode::SUCCESS);
+        let man = std::fs::read_to_string(out.join("MANIFIESTO.jsonl")).unwrap();
+        assert!(man.contains("\"regla\":\"bucket\""));
+        assert!(man.contains("\"ruta\":\"_sin_nombre/jpg/sin-fecha_0000000a_1.jpg\""));
+        let f = std::fs::read(out.join("_sin_nombre/jpg/sin-fecha_0000000a_1.jpg")).unwrap();
+        assert_eq!(f.len(), 62);
+    }
+
+    // ---- T17: huérfanos → salidas nombradas + adjudicación -------------------
+
+    #[test]
+    fn recover_talla_huerfanos_con_dueo_escalera_y_bucket() {
+        let dir = dir_tmp("talla");
+        let (mut mem, _) = crate::fsops::tests::fat_volume();
+        // Huérfano con nombre propio (nivel 2): JPEG Canon en sector 40,
+        // cerrado por su pie FFD9.
+        let blob = crate::recover::namer::tests::canon_jpeg();
+        mem.data[20480..20480 + blob.len()].copy_from_slice(&blob);
+        mem.data[20620..20622].copy_from_slice(&[0xFF, 0xD9]);
+        // JPEG plantado dentro del clúster sano de HOLA.TXT: hereda su nombre.
+        mem.data[1544..1547].copy_from_slice(&[0xFF, 0xD8, 0xFF]);
+        mem.data[1547..1589].fill(0x42);
+        mem.data[1589..1591].copy_from_slice(&[0xFF, 0xD9]);
+        // PNG sin ninguna señal propia (nivel 5): bucket en sector 60.
+        mem.data[30720..30728].copy_from_slice(&[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]);
+        mem.data[30728..30780].fill(0x77);
+        mem.data[30780..30788].copy_from_slice(&[0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82]);
+        let img = dir.join("img.raw");
+        std::fs::write(&img, &mem.data).unwrap();
+        let mut map = MapFile::new(128);
+        map.set(0, 128, MapStatus::Good, 0);
+        map.set(4, 1, MapStatus::Failed, 0);
+        map.set(11, 1, MapStatus::Scraped, 0);
+        let mp = dir.join("m.map");
+        map.save(&mp).unwrap();
+        let out = dir.join("out");
+        let code = cli_recover(&[
+            img.to_string_lossy().into_owned(),
+            "--map".into(),
+            mp.to_string_lossy().into_owned(),
+            "--out".into(),
+            out.to_string_lossy().into_owned(),
+            "--carve".into(),
+            "full".into(),
+        ]);
+        assert_eq!(code, ExitCode::SUCCESS);
+        // El resultado guiado sigue intacto: el tallado no lo desplaza.
+        assert_eq!(std::fs::read(out.join("HOLA.TXT")).unwrap().len(), 1500);
+        assert_eq!(std::fs::read(out.join("DOCS/LEEME.TXT")).unwrap().len(), 100);
+        // Nivel 2: el huérfano Canon toma su nombre del MakerNote.
+        let jpg = std::fs::read(out.join("_sin_nombre/IMG_1234.jpg")).unwrap();
+        assert_eq!(&jpg[..3], &[0xFF, 0xD8, 0xFF]);
+        assert_eq!(&jpg[jpg.len() - 2..], &[0xFF, 0xD9]);
+        assert_eq!(jpg.len(), 20622 - 20480);
+        // Heredado: lo plantado en el clúster de HOLA.TXT sale con su nombre.
+        let hj = std::fs::read(out.join("_tallados/HOLA.jpg")).unwrap();
+        assert_eq!(hj.len(), 1591 - 1544);
+        assert_eq!(&hj[..3], &[0xFF, 0xD8, 0xFF]);
+        // Nivel 5: el png sin señal va al bucket con ventana, sector y seq.
+        let png = std::fs::read(out.join("_sin_nombre/png/sin-fecha_0000003c_1.png")).unwrap();
+        assert_eq!(png.len(), 30788 - 30720);
+        let man = std::fs::read_to_string(out.join("MANIFIESTO.jsonl")).unwrap();
+        let linea = |n: &str| {
+            man.lines()
+                .find(|l| l.contains(&format!("\"ruta\":\"{n}\"")))
+                .unwrap_or_else(|| panic!("{n} sin línea en el manifiesto"))
+                .to_string()
+        };
+        let n_tallados = man.lines().filter(|l| l.contains("\"origen\":\"tallado\"")).count();
+        assert_eq!(n_tallados, 3, "tallados: {man}");
+        let l1 = linea("_sin_nombre/IMG_1234.jpg");
+        assert!(l1.contains("\"regla\":\"makernote\""));
+        assert!(l1.contains("\"estado\":\"completo\""));
+        assert!(l1.contains("\"firma\":\"jpeg\""));
+        assert!(!l1.contains("\"dueo\"")); // huérfano legítimo: sin dueño
+        let l2 = linea("_tallados/HOLA.jpg");
+        assert!(l2.contains("\"regla\":\"heredado\""));
+        assert!(l2.contains("\"dueo\":\""));
+        assert!(l2.contains("\"firma\":\"jpeg\""));
+        // El dueño registra en el manifiesto lo que le toca.
+        assert!(linea("HOLA.TXT").contains("\"tambien_toca\":["));
+        let l3 = linea("_sin_nombre/png/sin-fecha_0000003c_1.png");
+        assert!(l3.contains("\"regla\":\"bucket\""));
+        assert!(l3.contains("\"confianza\":\"baja\""));
+        assert!(l3.contains("\"estado\":\"completo\""));
+    }
+
+    #[test]
+    fn extract_carved_declara_omisiones_y_huecos() {
+        let dir = dir_tmp("carve_directo");
+        let out = dir.join("out");
+        let mut mem = crate::fsops::tests::Mem { data: vec![0u8; 64 * 512] };
+        // jpeg plantado en sectores 10..11, cerrado por su pie
+        mem.data[10 * 512..10 * 512 + 3].copy_from_slice(&[0xFF, 0xD8, 0xFF]);
+        mem.data[10 * 512 + 3..11 * 512 + 300].fill(0x21);
+        mem.data[11 * 512 + 300..11 * 512 + 302].copy_from_slice(&[0xFF, 0xD9]);
+        let sigs = crate::carve::baseline_sigs();
+        let mut mapa_ok = MapFile::new(64);
+        mapa_ok.set(0, 64, MapStatus::Good, 0);
+        let mut objs = Vec::new();
+        // rango fuera del dominio: se declara con aviso y se omite; Ok(())
+        let plan = CarvePlan { sigs: &sigs, ranges: &[(200, 50)], jobs: 1 };
+        extract_carved(&mut mem, &mapa_ok, &plan, &mut objs, &out, &|| false)
+            .expect("el omitir un rango no aborta el tallado");
+        assert!(objs.is_empty());
+        // sector herido sobre el blob: parcial con hueco declarado en ceros
+        let mut mapa_malo = MapFile::new(64);
+        mapa_malo.set(0, 64, MapStatus::Good, 0);
+        mapa_malo.set(11, 1, MapStatus::Failed, 0);
+        let plan = CarvePlan { sigs: &sigs, ranges: &[(10, 2)], jobs: 1 };
+        extract_carved(&mut mem, &mapa_malo, &plan, &mut objs, &out, &|| false).unwrap();
+        assert_eq!(objs.len(), 1);
+        let o = &objs[0];
+        assert_eq!(o.estado, "parcial");
+        assert_eq!(o.huecos, 1);
+        assert!(o.razon.contains("cerrado por pie"));
+        assert!(o.razon.contains("pendientes o agotados"));
+        let file = std::fs::read(out.join(&o.rel)).unwrap();
+        assert_eq!(file.len(), 5934 - 5120);
+        assert_eq!(&file[..3], &[0xFF, 0xD8, 0xFF]);
+        assert!(file[3..512].iter().all(|b| *b == 0x21), "el tramo bueno llega desde su offset");
+        assert!(file[512..].iter().all(|b| *b == 0), "el sector herido va en ceros");
+    }
+
+    #[test]
+    fn tallado_heredado_es_determinista_y_sufija_colisiones() {
+        let mut mem = crate::fsops::tests::Mem { data: vec![0u8; 64 * 512] };
+        // dueño guiado: sectores 5..7
+        mem.data[5 * 512..7 * 512].fill(0x07);
+        // dos jpegs plantados dentro de la huella del dueño
+        mem.data[6 * 512 + 8..6 * 512 + 11].copy_from_slice(&[0xFF, 0xD8, 0xFF]);
+        mem.data[6 * 512 + 11..6 * 512 + 200].fill(0x33);
+        mem.data[6 * 512 + 200..6 * 512 + 202].copy_from_slice(&[0xFF, 0xD9]);
+        mem.data[6 * 512 + 320..6 * 512 + 323].copy_from_slice(&[0xFF, 0xD8, 0xFF]);
+        mem.data[6 * 512 + 323..6 * 512 + 420].fill(0x34);
+        mem.data[6 * 512 + 420..6 * 512 + 422].copy_from_slice(&[0xFF, 0xD9]);
+        let mapa = {
+            let mut m = MapFile::new(64);
+            m.set(0, 64, MapStatus::Good, 0);
+            m
+        };
+        let guided = || {
+            vec![ObjRecord {
+                id: "g0000000000".into(),
+                rel: "docs/NOTAS.TXT".into(),
+                estado: "completo",
+                origen: "guiada",
+                regla: "guiada",
+                confianza: "alta",
+                tamano: 1024,
+                huecos: 0,
+                runs: vec![(0, 1024, "good", Some(5))],
+                ..Default::default()
+            }]
+        };
+        let sigs = crate::carve::baseline_sigs();
+        let mut run = |tag: &str| -> Vec<(String, String, &'static str)> {
+            let out = dir_tmp(&format!("talla_det_{tag}"));
+            let mut objs = guided();
+            let plan = CarvePlan { sigs: &sigs, ranges: &[(0, 64)], jobs: 1 };
+            extract_carved(&mut mem, &mapa, &plan, &mut objs, &out, &|| false).unwrap();
+            let tallados: Vec<(String, String, &'static str)> = objs[1..]
+                .iter()
+                .map(|o| (o.id.clone(), o.rel.clone(), o.estado))
+                .collect();
+            // la colisión de nombres toma sufijo determinista por sector
+            assert!(out.join("_tallados/docs/NOTAS.jpg").is_file());
+            assert!(out.join("_tallados/docs/NOTAS.jpg~6").is_file());
+            tallados
+        };
+        let a = run("a");
+        let b = run("b");
+        assert_eq!(a.len(), 2);
+        assert_eq!(a, b, "el tallado debe ser reproducible");
+        for t in &a {
+            assert!(t.1.starts_with("_tallados/docs/NOTAS.jpg"));
+            assert_eq!(t.2, "completo");
+        }
+        let ids: std::collections::HashSet<&str> = a.iter().map(|t| t.0.as_str()).collect();
+        assert_eq!(ids.len(), 2, "el mismo dueño y sector no debe fundir dos objetos en un id");
     }
 }

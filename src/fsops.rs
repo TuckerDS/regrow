@@ -2253,9 +2253,6 @@ pub(crate) fn fat32_layout_for(src: &mut dyn SectorSource) -> Result<Fat32Bpb, S
 /// residente o no residente. `None` si el volumen no tiene `$Bitmap` o sus
 /// datos no pueden leerse: el alcance de tallado se reduce entonces a
 /// pendientes ∪ `--where`, sin inventar un bitmap.
-// Consumido por el alcance de tallado en la tarea de cableo; mientras, la
-// gramática está completa pero sin uso en el build normal.
-#[allow(dead_code)]
 pub fn bitmap_alloc(
     src: &mut dyn SectorSource,
     layout: &NtfsBpb,
@@ -2306,7 +2303,6 @@ pub fn bitmap_alloc(
 /// Sectores que el recorrido ya reclama (registros y runlists de cada
 /// entrada), fusionados y ordenados: lo que la guía «tiene con dueño» y el
 /// tallado automático no debe pisar.
-#[allow(dead_code)]
 pub fn claimed_runs(w: &MftWalk, layout: &NtfsBpb) -> Vec<(u64, u64)> {
     let spc = layout.sectors_per_cluster.max(1) as u64;
     let mut ranges: Vec<(u64, u64)> = Vec::new();

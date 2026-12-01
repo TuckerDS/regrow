@@ -56,7 +56,7 @@ impl MediaKind {
     }
 }
 
-pub trait SectorSource {
+pub trait SectorSource: Send {
     /// Número total de sectores accesibles (gramática lógica de 512 B).
     fn sector_count(&self) -> u64;
 
