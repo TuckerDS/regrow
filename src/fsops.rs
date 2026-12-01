@@ -468,6 +468,8 @@ pub struct MftRecord {
     pub data_runs: Vec<Run>,
     /// El registro tiene atributo $BITMAP residente (caso $MFT).
     pub has_bitmap: bool,
+    /// Tiene $DATA residente: los bytes viven dentro del propio registro.
+    pub resident_data: bool,
 }
 
 fn le16(b: &[u8], at: usize) -> u16 {
@@ -580,6 +582,7 @@ pub fn parse_mft_record(_number: u64, raw: &[u8]) -> Option<MftRecord> {
         real_size: 0,
         data_runs: Vec::new(),
         has_bitmap: false,
+        resident_data: false,
     };
     let mut pos = attrs_off;
     while pos + 16 <= buf.len() {
@@ -650,6 +653,7 @@ pub fn parse_mft_record(_number: u64, raw: &[u8]) -> Option<MftRecord> {
                 if rec.real_size == 0 {
                     rec.real_size = vlen as u64;
                 }
+                rec.resident_data = true;
             }
             ATTR_DATA => {
                 // Runlist: desplazamiento declarado en la cabecera. En la
@@ -756,6 +760,138 @@ pub fn status_label(g: u64, f: u64, s: u64) -> &'static str {
     "mixto"
 }
 
+// ------------------------------------- solape de runs por entrada (spec 004) --
+
+/// Un tramo de datos de una entrada, con su estado según el mapfile.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RunOverlap {
+    pub start: u64,
+    pub len: u64,
+    pub good: u64,
+    pub pending: u64,
+    pub exhausted: u64,
+    /// Agujero sparse del propio runlist: contenido cero conocido, no hay
+    /// nada que rescatar. Su `start` no tiene posición real (sentinela u64::MAX).
+    pub sparse: bool,
+}
+
+/// Vista por entrada: todos sus tramos de datos con estado agregado.
+/// `state`: "completo" | "parcial" | "sin datos" (vacío) | "sin runs" (tamaño
+/// declarado sin $DATA localizable) | "directorio".
+#[derive(Debug)]
+pub struct EntryOverlap {
+    pub idx: usize,
+    pub number: u64,
+    /// Residente: el tramo evaluado es el sector del propio registro.
+    pub resident: bool,
+    /// Runs ignorados por basura (LCN negativo o fuera del dominio).
+    pub skipped_runs: u32,
+    pub runs: Vec<RunOverlap>,
+    pub total: u64,
+    pub good: u64,
+    pub pending: u64,
+    pub exhausted: u64,
+    /// Porcentaje de los datos mordido por pendientes+agotados.
+    pub hurt_pct: u64,
+    pub state: &'static str,
+}
+
+fn push_run(ov: &mut EntryOverlap, start: u64, len: u64, map: &MapFile) {
+    let (g, f, s) = range_status(map, start, len);
+    ov.runs.push(RunOverlap {
+        start,
+        len,
+        good: g,
+        pending: f,
+        exhausted: s,
+        sparse: false,
+    });
+    ov.total += len;
+    ov.good += g;
+    ov.pending += f;
+    ov.exhausted += s;
+}
+
+/// Solape exacto de los datos de cada entrada con el mapfile (RF-1 de la
+/// spec forense): clusters→sectores con el `sectors_per_cluster` del layout,
+/// huecos sparse contabilizados como contenido cero, runs con LCN basura
+/// anotados sin inventar posición. Los huecos SIN mapear cuentan como
+/// pendientes (igual que `range_status`).
+pub fn entry_overlap(w: &MftWalk, layout: &NtfsBpb, map: &MapFile) -> Vec<EntryOverlap> {
+    let spc = layout.sectors_per_cluster as u64;
+    let mut out = Vec::with_capacity(w.entries.len());
+    for (i, e) in w.entries.iter().enumerate() {
+        let mut ov = EntryOverlap {
+            idx: i,
+            number: e.number,
+            resident: e.resident,
+            skipped_runs: 0,
+            runs: Vec::new(),
+            total: 0,
+            good: 0,
+            pending: 0,
+            exhausted: 0,
+            hurt_pct: 0,
+            state: "completo",
+        };
+        if e.is_directory {
+            ov.state = "directorio";
+            out.push(ov);
+            continue;
+        }
+        if e.resident {
+            // Los bytes viven en el registro: su salud es la del registro.
+            push_run(&mut ov, e.sector_start, e.sectors, map);
+        } else if !e.data_runs.is_empty() {
+            for r in &e.data_runs {
+                if r.hole {
+                    let len = r.clusters.saturating_mul(spc);
+                    ov.runs.push(RunOverlap {
+                        start: u64::MAX,
+                        len,
+                        good: len,
+                        pending: 0,
+                        exhausted: 0,
+                        sparse: true,
+                    });
+                    ov.total += len;
+                    ov.good += len;
+                    continue;
+                }
+                if r.lcn < 0 {
+                    ov.skipped_runs += 1;
+                    continue;
+                }
+                let start = r.lcn as u64 * spc;
+                let len = r.clusters.saturating_mul(spc);
+                if start >= map.sector_count {
+                    ov.skipped_runs += 1;
+                    continue;
+                }
+                push_run(&mut ov, start, len.min(map.sector_count - start), map);
+            }
+        } else if e.real_size > 0 {
+            ov.state = "sin runs";
+        } else {
+            ov.state = "sin datos";
+        }
+        if !ov.runs.is_empty() {
+            ov.state = if ov.pending + ov.exhausted == 0 {
+                "completo"
+            } else {
+                "parcial"
+            };
+        }
+        ov.hurt_pct = if ov.total > 0 {
+            (ov.pending + ov.exhausted) * 100 / ov.total
+        } else {
+            0
+        };
+        out.push(ov);
+    }
+    out
+}
+
 // ------------------------------------------------------------------ tests ----
 
 // ------------------------------------------------------------------- fuente --
@@ -813,6 +949,9 @@ pub struct MftEntry {
     pub map_status: &'static str,
     pub fixups_ok: bool,
     pub data_runs: Vec<Run>,
+    /// $DATA residente: los datos del fichero son los bytes del propio
+    /// registro (su solape con el mapfile es el sector del registro).
+    pub resident: bool,
 }
 
 #[derive(Debug)]
@@ -944,6 +1083,7 @@ pub fn walk_mft(
                         map_status: st,
                         fixups_ok: rec.fixups_ok,
                         data_runs: rec.data_runs,
+                        resident: rec.resident_data,
                     });
                     if w.entries.len() >= max_entries {
                         w.truncated = true;
@@ -2405,6 +2545,159 @@ mod tests {
         assert!(lineas[1].contains("\"nombre\":\"borrado.txt\""));
         assert!(lineas[2].contains("\"tramos_con_metadatos\":1"));
         assert!(lineas[2].contains("\"registros_no_parseables\":27"));
+    }
+
+    // ---- Spec 004 T1: runs por entrada con solape mapfile ------------------
+
+    fn resident_data_attr(value: &[u8]) -> Vec<u8> {
+        // $DATA residente con la cabecera MS observada: val_len u32 @+16,
+        // val_off u32 @+20, valor @+24. Relleno hasta múltiplo de 8: el
+        // parser exige atributos alineados (guarda de registros corruptos).
+        let total = (24 + value.len() + 7) & !7;
+        let mut a = vec![0u8; total];
+        a[0..4].copy_from_slice(&0x80u32.to_le_bytes());
+        let total = total as u32;
+        a[4..8].copy_from_slice(&total.to_le_bytes());
+        a[8] = 0; // no_resident = 0
+        a[16..20].copy_from_slice(&(value.len() as u32).to_le_bytes());
+        a[20..24].copy_from_slice(&24u32.to_le_bytes());
+        a[24..24 + value.len()].copy_from_slice(value);
+        a
+    }
+
+    #[test]
+    fn overlap_estado_por_tramos_en_fixture() {
+        let (mut mem, layout) = mini_imagen();
+        assert_eq!(layout.sectors_per_cluster, 8);
+        let map = mini_mapa();
+        let w = walk_mft(&mut mem, Some(&map), &layout, 100_000).unwrap();
+        let ov = entry_overlap(&w, &layout, &map);
+        assert_eq!(ov.len(), w.entries.len());
+        let find = |n: &str| w.entries.iter().position(|e| e.name == n).unwrap();
+        // hola.txt: 4 clusters @LCN10 ⇒ sectores 80..112, todo sin mapear.
+        let h = &ov[find("hola.txt")];
+        assert_eq!(h.runs.len(), 1);
+        assert_eq!(h.runs[0].start, 80);
+        assert_eq!(h.total, 32);
+        assert_eq!(h.pending, 32);
+        assert_eq!(h.exhausted, 0);
+        assert_eq!(h.good, 0);
+        assert_eq!(h.state, "parcial");
+        assert_eq!(h.hurt_pct, 100);
+        // $MFT: 8 clusters @LCN2 con spc=8 ⇒ sectores 16..80: 4 buenos,
+        // 2 agotados (rascados), 2 pendientes del Failed y 56 del hueco sin mapear.
+        let m = &ov[find("$MFT")];
+        assert_eq!(m.total, 64);
+        assert_eq!(m.good, 4);
+        assert_eq!(m.exhausted, 2);
+        assert_eq!(m.pending, 58);
+        assert_eq!(m.state, "parcial");
+        assert_eq!(m.hurt_pct, 93); // (58+2)·100/64, entero
+        // Los informes posteriores consumen idx/number: deben seguir el orden del walk.
+        assert!(ov.iter().enumerate().all(|(i, o)| o.idx == i));
+        assert_eq!(ov[find("$MFT")].number, 0);
+        assert_eq!(ov[find("hola.txt")].number, 2); // el slot 1 es basura
+        assert_eq!(ov[find(".")].number, 5);
+        // borrado.txt: tamaño declarado sin $DATA encontrada; datos/: directorio.
+        assert_eq!(ov[find("borrado.txt")].state, "sin runs");
+        assert_eq!(ov[find("datos")].state, "directorio");
+        assert_eq!(ov[find("datos")].total, 0);
+    }
+
+    #[test]
+    fn overlap_residente_use_el_registro_propio() {
+        let (_, layout) = mini_imagen();
+        let mut map = MapFile::new(64);
+        map.set(0, 17, MapStatus::Good, 0);
+        map.set(17, 1, MapStatus::Failed, 0);
+        map.set(18, 46, MapStatus::Good, 0);
+        let w = MftWalk {
+            entries: vec![MftEntry {
+                number: 9,
+                name: "mini.txt".into(),
+                parent: Some(5),
+                is_directory: false,
+                deleted: false,
+                real_size: 4,
+                sector_start: 16,
+                sectors: 2,
+                map_status: "mixto",
+                fixups_ok: true,
+                data_runs: vec![],
+                resident: true,
+            }],
+            mft_start: 16,
+            mft_sectors: 2,
+            records_scanned: 1,
+            records_bad: 0,
+            window_reads_failed: 0,
+            truncated: false,
+        };
+        let ov = entry_overlap(&w, &layout, &map);
+        assert!(ov[0].resident);
+        assert_eq!(ov[0].runs.len(), 1);
+        assert_eq!(ov[0].runs[0].start, 16);
+        assert_eq!(ov[0].total, 2);
+        assert_eq!(ov[0].good, 1);
+        assert_eq!(ov[0].pending, 1);
+        assert_eq!(ov[0].state, "parcial");
+        assert_eq!(ov[0].hurt_pct, 50);
+    }
+
+    #[test]
+    fn overlap_residente_detectado_por_parseo() {
+        // $DATA residente ⇒ flag resident en el registro y en la entrada.
+        let mut img = vec![0u8; 64 * 512];
+        img[0..512].copy_from_slice(&ntfs_bpb_fixture());
+        assert!(parse_ntfs_bpb(&img[0..512]).is_some());
+        let rec = rec_bytes(
+            1,
+            &[fn_attr("mini.txt", 5, false, 0), resident_data_attr(b"hola")],
+        );
+        let parsed = parse_mft_record(1, &rec).expect("residente parseable");
+        assert!(parsed.resident_data);
+        assert_eq!(parsed.real_size, 4);
+    }
+
+    #[test]
+    fn overlap_sparse_cuenta_y_runs_malformados_se_anotan() {
+        let (_, layout) = mini_imagen();
+        let mut map = MapFile::new(4096);
+        map.set(0, 4096, MapStatus::Good, 0);
+        let w = MftWalk {
+            entries: vec![MftEntry {
+                number: 7,
+                name: "frag".into(),
+                parent: Some(5),
+                is_directory: false,
+                deleted: false,
+                real_size: 5120,
+                sector_start: 0,
+                sectors: 2,
+                map_status: "terminado",
+                fixups_ok: true,
+                data_runs: vec![
+                    Run { clusters: 4, lcn: 5, hole: false },
+                    Run { clusters: 2, lcn: 0, hole: true },  // sparse: contenido cero conocido
+                    Run { clusters: 1, lcn: -3, hole: false }, // LCN negativo: basura
+                ],
+                resident: false,
+            }],
+            mft_start: 16,
+            mft_sectors: 2,
+            records_scanned: 1,
+            records_bad: 0,
+            window_reads_failed: 0,
+            truncated: false,
+        };
+        let ov = entry_overlap(&w, &layout, &map);
+        assert_eq!(ov[0].runs.len(), 2); // el malformado no entra como run
+        assert_eq!(ov[0].skipped_runs, 1);
+        assert!(ov[0].runs[1].sparse);
+        assert_eq!(ov[0].total, 32 + 16);
+        assert_eq!(ov[0].good, 32 + 16);
+        assert_eq!(ov[0].pending, 0);
+        assert_eq!(ov[0].state, "completo");
     }
 
     #[test]
