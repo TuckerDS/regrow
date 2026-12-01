@@ -30,6 +30,7 @@ mod log;
 mod mapfile;
 mod mapops;
 mod menu;
+mod recover;
 mod rescue;
 mod smart;
 mod source;
@@ -681,6 +682,7 @@ pub fn main() -> ExitCode {
         "surfmap" => cli_surfmap(&parse_common(&args[1..])),
         "maps" => mapops::cli_maps(&args[1..]),
         "fs" => fsops::cli_fs(&args[1..]),
+        "recover" => recover::cli_recover(&args[1..]),
         "prescan" => cli_prescan(&parse_common(&args[1..])),
         "speedtest" => cli_speedtest(&parse_common(&args[1..])),
         "scan" => cli_pass(&parse_common(&args[1..]), RunMode::Scan),

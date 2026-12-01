@@ -899,9 +899,9 @@ pub fn entry_overlap(w: &MftWalk, layout: &NtfsBpb, map: &MapFile) -> Vec<EntryO
 /// Vista de partición: los LBA lógicos (512 B) se cuentan desde el inicio de
 /// la partición. Las lecturas se desplazan; las escrituras están prohibidas
 /// (esta capa es de solo lectura, RF-7).
-struct PartitionView<'a> {
-    src: &'a mut dyn SectorSource,
-    base: u64,
+pub(crate) struct PartitionView<'a> {
+    pub(crate) src: &'a mut dyn SectorSource,
+    pub(crate) base: u64,
 }
 
 impl SectorSource for PartitionView<'_> {
@@ -1878,7 +1878,7 @@ fn cmd_status(a: &FsArgs) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn ntfs_layout_for(src: &mut dyn SectorSource) -> Result<NtfsBpb, String> {
+pub(crate) fn ntfs_layout_for(src: &mut dyn SectorSource) -> Result<NtfsBpb, String> {
     let sec0 = read_sectors(src, 0, 1).ok_or("no se pudo leer el sector de arranque")?;
     if detect_boot(&sec0) != BootKind::Ntfs {
         return Err("no hay firma NTFS en esta base (fs ls/report solo soporta NTFS por ahora)".into());
@@ -1965,7 +1965,7 @@ fn cmd_ls(a: &FsArgs) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn partition_base(src: &mut dyn SectorSource, n: usize) -> Result<u64, String> {
+pub(crate) fn partition_base(src: &mut dyn SectorSource, n: usize) -> Result<u64, String> {
     let s0 = read_sectors(src, 0, 1).ok_or("no se pudo leer el sector 0")?;
     if src.sector_count() > 1 {
         if let Some(h) = read_sectors(src, 1, 1) {
@@ -2085,7 +2085,7 @@ pub fn cli_fs(args: &[String]) -> ExitCode {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::mapfile::MapFile;
 
@@ -2612,8 +2612,8 @@ mod tests {
 
     // ---- caminante de $MFT e informes (fuente en memoria) ------------------
 
-    struct Mem {
-        data: Vec<u8>,
+    pub(crate) struct Mem {
+        pub(crate) data: Vec<u8>,
     }
 
     impl crate::source::SectorSource for Mem {
@@ -2635,7 +2635,7 @@ mod tests {
 
     /// Mini-imagen NTFS: BPB del fixture, $MFT en el sector 16 con 6 registros
     /// (1024 B): $MFT, basura, hola.txt, datos/, borrado.txt (borrado) y raíz.
-    fn mini_imagen() -> (Mem, NtfsBpb) {
+    pub(crate) fn mini_imagen() -> (Mem, NtfsBpb) {
         let mut img = vec![0u8; 4096 * 512];
         img[0..512].copy_from_slice(&ntfs_bpb_fixture());
         let layout = parse_ntfs_bpb(&img[0..512]).unwrap();
@@ -2654,7 +2654,7 @@ mod tests {
         (Mem { data: img }, layout)
     }
 
-    fn mini_mapa() -> MapFile {
+    pub(crate) fn mini_mapa() -> MapFile {
         // $MFT terminada hasta el registro herido; hola pendiente; datos agotado.
         let mut m = MapFile::new(4096);
         m.set(16, 4, MapStatus::Good, 0);
