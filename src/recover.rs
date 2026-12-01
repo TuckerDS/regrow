@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use crate::fsops::{entry_overlap, ntfs_layout_for, partition_base, path_of, walk_mft_merged, PartitionView};
-use crate::mapfile::MapFile;
+use crate::mapfile::{MapEntry, MapFile, MapStatus};
 use crate::source::{FileImage, SectorSource};
 
 pub fn cli_recover(args: &[String]) -> ExitCode {
@@ -53,7 +53,7 @@ pub fn cli_recover(args: &[String]) -> ExitCode {
     if let Err(e) = fs::create_dir_all(&a.out) {
         return rec_err(format!("no se puede crear --out {}: {e}", a.out.display()));
     }
-    match extract_guided(&mut view, &w, &ovs, &a.out) {
+    match extract_guided(&mut view, &map, &w, &ovs, &a.out) {
         Ok(()) => {}
         Err(e) => return rec_err(e),
     }
@@ -65,19 +65,26 @@ pub fn cli_recover(args: &[String]) -> ExitCode {
 }
 
 /// Inventario guiado: cada entrada nombrada con su ruta; directorios se
-/// crean, ficheros COMPLETOS no residentes se extraen tramo a tramo.
-/// PARCIALES y residentes quedan anotados como pendientes (su extracción
-/// con huecos declarados es la siguiente tarea); borrados bajo _borrados/.
+/// crean, ficheros se extraen preservando su tamaño real: los tramos
+/// confirmados buenos traen bytes de la imagen, los pendientes/agotados se
+/// materializan en ceros y quedan declarados en el manifiesto (jamás se
+/// leen tramos no confirmados). PARCIALES, residentes y borrados se anotan.
 fn extract_guided(
     src: &mut dyn SectorSource,
+    map: &MapFile,
     w: &crate::fsops::MftWalk,
     ovs: &[crate::fsops::EntryOverlap],
     out: &Path,
 ) -> Result<(), String> {
-    let mut usados: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let usados: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut usados = usados;
     let mut dirs = 0usize;
     let mut extraidos = 0usize;
+    let mut completos = 0usize;
     let mut pospuestos = 0usize;
+    let mut huecos = 0usize;
+    let mut manifest = Vec::new();
+    let mapa = SortedMap::new(map);
     for (ov, e) in ovs.iter().zip(w.entries.iter()) {
         let mut rel = path_of(w, ov.idx).trim_start_matches('/').to_string();
         if rel.is_empty() {
@@ -98,48 +105,192 @@ fn extract_guided(
             cand = out.join(&con_sufijo);
             usados.insert(con_sufijo.to_lowercase());
         }
-        if ov.state != "completo" {
-            pospuestos += 1; // su reconstrucción parcial llega con los huecos declarados
+        if ov.state == "sin runs" || ov.state == "sin datos" {
+            pospuestos += 1;
             continue;
         }
         if ov.resident {
-            pospuestos += 1; // $DATA residente: extracción desde el registro, próxima tarea
+            if extract_resident(src, e, ov, &cand, &rel, &mut manifest) {
+                extraidos += 1;
+                completos += 1;
+            } else {
+                pospuestos += 1;
+            }
             continue;
         }
-        let mut bytes = Vec::new();
+        let tamano = if e.real_size > 0 { e.real_size } else { ov.total.saturating_mul(512) };
+        let mut bytes = vec![0u8; tamano as usize];
+        let mut runs: Vec<(u64, u64, &'static str)> = Vec::new();
+        let mut off = 0u64;
         for r in &ov.runs {
-            bytes.extend_from_slice(&read_good(src, r)?);
+            if r.sparse {
+                // hueco sparse del propio runlist: ceros conocidos, verdad
+                // de contenido; no hay nada que rescatar.
+                let blen = r.len.saturating_mul(512);
+                if off < tamano {
+                    push_run(&mut runs, off, blen.min(tamano - off), "good");
+                }
+                off += blen;
+                continue;
+            }
+            for (cstart, clen, kind) in mapa.classify(r.start, r.len) {
+                let blen = clen.saturating_mul(512);
+                if off < tamano {
+                    push_run(&mut runs, off, blen.min(tamano - off), kind);
+                    if kind == "good" {
+                        let need = (tamano - off).min(blen).div_ceil(512);
+                        let mut buf = vec![0u8; (need as usize) * 512];
+                        src.read_chunk(cstart, need as usize, &mut buf)
+                            .map_err(|er| format!("no se pudo leer el sector {cstart}: {er}"))?;
+                        let take = ((tamano - off).min(blen)) as usize;
+                        bytes[off as usize..off as usize + take].copy_from_slice(&buf[..take]);
+                    }
+                }
+                off += blen;
+            }
+        }
+        if off < tamano {
+            // la metadata promete más bytes de los que el runlist cubre
+            push_run(&mut runs, off, tamano - off, "pending");
         }
         write_atomic(&cand, &bytes)?;
+        let nh = runs.iter().filter(|(_, _, k)| *k != "good").count();
+        huecos += nh;
         extraidos += 1;
+        if ov.state == "completo" {
+            completos += 1;
+        }
+        manifest.push(manifest_line(&rel, ov.state, e.source, tamano, nh, &runs));
     }
     println!(
-        "inventoriado: {} entradas · directorios creados: {} · ficheros completos extraídos: {} · pospuestos (parciales/residentes/sin datos): {}",
+        "inventoriado: {} entradas · directorios creados: {} · ficheros extraídos: {} (completos: {}) · huecos declarados: {} · pospuestos: {}",
         w.entries.len(),
         dirs,
         extraidos,
+        completos,
+        huecos,
         pospuestos
     );
     if w.truncated {
         eprintln!("aviso: recorrido truncado en {} entradas (--max-entries)", w.entries.len());
     }
+    // checkpoint: el manifiesto se comita al cerrar (tmp+fsync+rename).
+    write_atomic(&out.join("MANIFIESTO.jsonl"), manifest.join("\n").as_bytes())?;
     Ok(())
 }
 
-/// Bytes de un tramo bueno de la imagen, en ventanas de 1 MiB como el walk.
-fn read_good(src: &mut dyn SectorSource, r: &crate::fsops::RunOverlap) -> Result<Vec<u8>, String> {
-    let mut out = Vec::with_capacity((r.len as usize) * 512);
-    let mut at = r.start;
-    let mut left = r.len;
-    while left > 0 {
-        let n = left.min(2048) as usize;
-        let mut buf = vec![0u8; n * 512];
-        src.read_chunk(at, n, &mut buf).map_err(|e| format!("no se pudo leer el sector {at}: {e}"))?;
-        out.extend_from_slice(&buf);
-        at += n as u64;
-        left -= n as u64;
+/// $DATA residente: si el registro está sano, el valor se vuelca desde él;
+/// si su sector está herido, se materializa el tamaño en ceros con todo el
+/// valor declarado como pendiente.
+fn extract_resident(
+    src: &mut dyn SectorSource,
+    e: &crate::fsops::MftEntry,
+    ov: &crate::fsops::EntryOverlap,
+    cand: &Path,
+    rel: &str,
+    manifest: &mut Vec<String>,
+) -> bool {
+    let tamano = if e.real_size > 0 { e.real_size } else { 0 };
+    if tamano == 0 || ov.state != "completo" {
+        return false; // residente herido: pendiente hasta poder leer el registro sano
     }
-    Ok(out)
+    let mut raw = vec![0u8; (e.sectors as usize) * 512];
+    if src.read_chunk(e.sector_start, e.sectors as usize, &mut raw).is_err() {
+        return false;
+    }
+    let rec = match crate::fsops::parse_mft_record(e.number, &raw) {
+        Some(r) => r,
+        None => return false,
+    };
+    let mut valor = rec.resident_bytes;
+    if valor.is_empty() {
+        return false;
+    }
+    valor.resize(tamano as usize, 0); // promesa de la metadata cumplida
+    if write_atomic(cand, &valor).is_err() {
+        return false;
+    }
+    let runs = vec![(0u64, tamano, "good")];
+    manifest.push(manifest_line(rel, "completo", e.source, tamano, 0, &runs));
+    true
+}
+
+/// Instantánea ordenada del mapa para clasificar runs por tramos sin
+/// recorrer el mapa entero por cada tramo.
+struct SortedMap {
+    ents: Vec<MapEntry>,
+}
+
+impl SortedMap {
+    fn new(map: &MapFile) -> Self {
+        let mut ents = map.entries().to_vec();
+        ents.sort_by_key(|e| e.start);
+        SortedMap { ents }
+    }
+
+    /// [start, start+len) clasificado en good / pending / hole. Un hueco sin
+    /// mapear es pendiente (misma semántica que `range_status`); agotado
+    /// (`Scraped`) es hueco sin esperanza de rescate.
+    fn classify(&self, start: u64, len: u64) -> Vec<(u64, u64, &'static str)> {
+        let mut out = Vec::new();
+        if len == 0 {
+            return out;
+        }
+        let end = start.saturating_add(len);
+        let mut cur = start;
+        let mut i = self.ents.partition_point(|e| e.start.saturating_add(e.len) <= cur);
+        while i < self.ents.len() && self.ents[i].start < end {
+            let en = self.ents[i];
+            if en.start > cur {
+                push_run(&mut out, cur, en.start - cur, "pending");
+                cur = en.start;
+            }
+            let s = cur.max(en.start);
+            let e2 = end.min(en.start.saturating_add(en.len));
+            if e2 > s {
+                let kind = match en.status {
+                    MapStatus::Good => "good",
+                    MapStatus::Scraped => "hole",
+                    MapStatus::Failed => "pending",
+                };
+                push_run(&mut out, s, e2 - s, kind);
+                cur = e2;
+            }
+            i += 1;
+        }
+        if cur < end {
+            push_run(&mut out, cur, end - cur, "pending");
+        }
+        out
+    }
+}
+
+/// Acumula un tramo fusionando vecinos del mismo kind (manifiesto compacto).
+fn push_run(runs: &mut Vec<(u64, u64, &'static str)>, off: u64, len: u64, kind: &'static str) {
+    if len == 0 {
+        return;
+    }
+    if let Some(last) = runs.last_mut() {
+        if last.2 == kind && last.0.saturating_add(last.1) == off {
+            last.1 += len;
+            return;
+        }
+    }
+    runs.push((off, len, kind));
+}
+
+/// Una línea del manifiesto JSONL (RF-10): el ID estable y la regla de
+/// nombre llegan con su tarea; el esqueleto ya fija ruta/estado/byte_runs.
+fn manifest_line(rel: &str, estado: &str, origen: &str, tamano: u64, huecos: usize, runs: &[(u64, u64, &str)]) -> String {
+    let br = runs
+        .iter()
+        .map(|(o, l, k)| format!("{{\"off\":{o},\"len\":{l},\"kind\":\"{k}\"}}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    format!(
+        "{{\"ruta\":\"{}\",\"estado\":\"{estado}\",\"origen\":\"{origen}\",\"tamano\":{tamano},\"huecos\":{huecos},\"byte_runs\":[{br}]}}",
+        crate::fsops::json_escape(rel)
+    )
 }
 
 /// Escritura atómica: tmp en el mismo directorio + fsync + rename.
@@ -255,7 +406,7 @@ fn rec_err(msg: String) -> ExitCode {
 mod tests {
     use super::*;
     use crate::fsops::tests::{mini_imagen, mini_mapa};
-    use crate::mapfile::MapStatus;
+    use crate::mapfile::{MapFile, MapStatus};
     use std::path::Path;
 
     fn dir_tmp(tag: &str) -> PathBuf {
@@ -299,10 +450,10 @@ mod tests {
             out.to_string_lossy().into_owned(),
         ]);
         assert_eq!(code, ExitCode::SUCCESS);
-        // hola.txt: 4 clusters × 8 sectores × 512 = 16384 B con el patrón.
+        // hola.txt: tamaño real preservado (2048 B) con el patrón completo.
         let hola = out.join("hola.txt");
         let bytes = std::fs::read(&hola).expect("hola.txt extraído");
-        assert_eq!(bytes.len(), 16384);
+        assert_eq!(bytes.len(), 2048);
         assert!(bytes.iter().all(|b| *b == 0xA5));
         // El directorio datos/ existe en el árbol.
         assert!(out.join("datos").is_dir());
@@ -345,5 +496,74 @@ mod tests {
         assert!(bad(&f), "aceptó --out que es fichero");
         // Y falta de map: error claro, no crash.
         assert!(cli_recover(&[img.to_string_lossy().into_owned(), "--out".into(), dir.join("o2").to_string_lossy().into_owned()]) != ExitCode::SUCCESS);
+    }
+
+    // ---- T6: PARCIALES con huecos declarados + residentes ------------------
+
+    #[test]
+    fn recover_parcial_preserva_tamano_con_huecos_en_ceros() {
+        let dir = dir_tmp("parcial");
+        let (mut mem, _) = mini_imagen();
+        for s in 80..112 {
+            mem.data[s * 512..s * 512 + 512].fill(0xA5);
+        }
+        let img = dir.join("img.raw");
+        std::fs::write(&img, &mem.data).unwrap();
+        let mut map = mini_mapa();
+        // Solo 80..83 confirmado bueno; el resto del run queda pendiente.
+        map.set(80, 3, MapStatus::Good, 0);
+        let mp = dir.join("m.map");
+        map.save(&mp).unwrap();
+        let out = dir.join("out");
+        let code = cli_recover(&[
+            img.to_string_lossy().into_owned(),
+            "--map".into(),
+            mp.to_string_lossy().into_owned(),
+            "--out".into(),
+            out.to_string_lossy().into_owned(),
+        ]);
+        assert_eq!(code, ExitCode::SUCCESS);
+        let bytes = std::fs::read(out.join("hola.txt")).expect("parcial extraído");
+        assert_eq!(bytes.len(), 2048); // tamaño real preservado, no recortado
+        assert!(bytes[..1536].iter().all(|b| *b == 0xA5)); // lo confirmado
+        assert!(bytes[1536..].iter().all(|b| *b == 0)); // hueco en ceros, no basura
+        // El registro del objeto declara el hueco con su tramo exacto.
+        let man = std::fs::read_to_string(out.join("MANIFIESTO.jsonl")).unwrap();
+        let linea = man.lines().find(|l| l.contains("\"ruta\":\"hola.txt\"")).expect("hola.txt en el manifiesto");
+        assert!(linea.contains("\"estado\":\"parcial\""));
+        assert!(linea.contains("\"tamano\":2048"));
+        assert!(linea.contains("{\"off\":0,\"len\":1536,\"kind\":\"good\"}"));
+        assert!(linea.contains("{\"off\":1536,\"len\":512,\"kind\":\"pending\"}"));
+    }
+
+    #[test]
+    fn recover_residente_vuelca_el_valor_del_registro() {
+        use crate::fsops::tests::{fn_attr, rec_bytes, resident_data_attr};
+        let dir = dir_tmp("residente");
+        let (mut mem, _) = mini_imagen();
+        // Slot 10 (sectores 36..38): fichero residente "mini.txt" con $DATA en el registro.
+        let rec = rec_bytes(1, &[fn_attr("mini.txt", 5, false, 5), resident_data_attr(b"hola!")]);
+        mem.data[(16 + 10 * 2) * 512..(16 + 10 * 2) * 512 + 1024].copy_from_slice(&rec);
+        let img = dir.join("img.raw");
+        std::fs::write(&img, &mem.data).unwrap();
+        let mut map = MapFile::new(4096);
+        map.set(0, 4096, MapStatus::Good, 0); // todo sano: el residente es COMPLETO
+        let mp = dir.join("m.map");
+        map.save(&mp).unwrap();
+        let out = dir.join("out");
+        let code = cli_recover(&[
+            img.to_string_lossy().into_owned(),
+            "--map".into(),
+            mp.to_string_lossy().into_owned(),
+            "--out".into(),
+            out.to_string_lossy().into_owned(),
+        ]);
+        assert_eq!(code, ExitCode::SUCCESS);
+        let bytes = std::fs::read(out.join("mini.txt")).expect("residente extraído");
+        assert_eq!(bytes, b"hola!");
+        let man = std::fs::read_to_string(out.join("MANIFIESTO.jsonl")).unwrap();
+        let linea = man.lines().find(|l| l.contains("\"ruta\":\"mini.txt\"")).unwrap();
+        assert!(linea.contains("\"estado\":\"completo\""));
+        assert!(linea.contains("{\"off\":0,\"len\":5,\"kind\":\"good\"}"));
     }
 }

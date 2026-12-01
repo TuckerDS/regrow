@@ -470,6 +470,8 @@ pub struct MftRecord {
     pub has_bitmap: bool,
     /// Tiene $DATA residente: los bytes viven dentro del propio registro.
     pub resident_data: bool,
+    /// Valor $DATA residente capturado (vacío si la ventana no cuadró).
+    pub resident_bytes: Vec<u8>,
 }
 
 fn le16(b: &[u8], at: usize) -> u16 {
@@ -583,6 +585,7 @@ pub fn parse_mft_record(_number: u64, raw: &[u8]) -> Option<MftRecord> {
         data_runs: Vec::new(),
         has_bitmap: false,
         resident_data: false,
+        resident_bytes: Vec::new(),
     };
     let mut pos = attrs_off;
     while pos + 16 <= buf.len() {
@@ -654,6 +657,12 @@ pub fn parse_mft_record(_number: u64, raw: &[u8]) -> Option<MftRecord> {
                     rec.real_size = vlen as u64;
                 }
                 rec.resident_data = true;
+                // Cabecera MS residente estándar: val_off u32 @+20. Capturar
+                // el valor solo si la ventana cuadra dentro del atributo.
+                let voff = le32(&buf, pos + 20) as usize;
+                if voff <= alen && vlen <= alen - voff && pos + voff + vlen <= buf.len() {
+                    rec.resident_bytes = buf[pos + voff..pos + voff + vlen].to_vec();
+                }
             }
             ATTR_DATA => {
                 // Runlist: desplazamiento declarado en la cabecera. En la
@@ -1366,7 +1375,7 @@ pub fn pending_ranges(m: &MapFile) -> Vec<(u64, u64, &'static str)> {
         .collect()
 }
 
-fn json_escape(s: &str) -> String {
+pub(crate) fn json_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 8);
     for c in s.chars() {
         match c {
@@ -2411,7 +2420,7 @@ pub(crate) mod tests {
 
     // ---- registros MFT -------------------------------------------------------
 
-    fn fn_attr(name: &str, parent: u64, dir: bool, real: u64) -> Vec<u8> {
+    pub(crate) fn fn_attr(name: &str, parent: u64, dir: bool, real: u64) -> Vec<u8> {
         // Cabecera como la escribe el volumen verificado: val_len u32 @+16,
         // val_off u16 @+20; valor en +24 con nombre en +64 (sin
         // max_compression).
@@ -2463,7 +2472,7 @@ pub(crate) mod tests {
         a
     }
 
-    fn rec_bytes(flags: u16, attrs: &[Vec<u8>]) -> Vec<u8> {
+    pub(crate) fn rec_bytes(flags: u16, attrs: &[Vec<u8>]) -> Vec<u8> {
         // Cabecera base real (MS-NTFS, verificada contra la imagen):
         // usa_off 0x30, attrs_offset 0x14, flags 0x16, colas raw == USA[0].
         let mut r = vec![0u8; 1024];
@@ -2728,7 +2737,7 @@ pub(crate) mod tests {
 
     // ---- Spec 004 T1: runs por entrada con solape mapfile ------------------
 
-    fn resident_data_attr(value: &[u8]) -> Vec<u8> {
+    pub(crate) fn resident_data_attr(value: &[u8]) -> Vec<u8> {
         // $DATA residente con la cabecera MS observada: val_len u32 @+16,
         // val_off u32 @+20, valor @+24. Relleno hasta múltiplo de 8: el
         // parser exige atributos alineados (guarda de registros corruptos).
