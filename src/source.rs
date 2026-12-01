@@ -75,7 +75,8 @@ pub trait SectorSource: Send {
 
     /// Escribe un sector LBA completo (el mecanismo de regeneración:
     /// reescritura que fuerza reasignación/remapeo en discos reales).
-    /// En 4Kn es lectura-modificación-escritura del bloque físico.
+    /// Con físico > lógico (4Kn/512e) es lectura-modificación-escritura del
+    /// bloque físico.
     fn write_sector(&mut self, lba: u64, buf: &[u8; SECTOR_SIZE]) -> io::Result<()>;
 
     /// Durabilidad: fuerza a que las escrituras ya hechas en el
@@ -110,7 +111,7 @@ pub trait SectorSource: Send {
     /// Escritura bulk de `count` sectores contiguos (el camino del clonado).
     /// Implementación por defecto: sector a sector. `FileImage` la sobrescribe
     /// con una sola escritura contigua; `RawDisk` la hace por cargas alineadas
-    /// (o lectura-modificación-escritura por bloque físico en 4Kn, preservando
+    /// (o lectura-modificación-escritura por bloque físico en 4Kn/512e, preservando
     /// los sectores vecinos de los bordes del chunk).
     fn write_chunk(&mut self, lba: u64, count: usize, buf: &[u8]) -> io::Result<()> {
         debug_assert_eq!(buf.len(), count * SECTOR_SIZE);
@@ -641,6 +642,10 @@ const LINUX_O_SYNC: i32 = 0o4010000; // __O_SYNC (0o4000000) | O_DSYNC (0o10000)
 const LINUX_BLKFLSBUF: u64 = 0x1261; // _IO(0x12, 97)
 #[cfg(target_os = "linux")]
 const LINUX_BLKROGET: u64 = 0x127D; // _IO(0x12, 125)
+#[cfg(target_os = "linux")]
+const LINUX_BLKSSZGET: u64 = 0x1268; // _IO(0x12, 104): tamaño lógico
+#[cfg(target_os = "linux")]
+const LINUX_BLKPBSZGET: u64 = 0x127B; // _IO(0x12, 123): tamaño físico real
 
 /// Linux: convierte el EBUSY (16) de la apertura exclusiva en un mensaje
 /// útil — el disco está montado o retenido en exclusivo por otro usuario.
@@ -978,7 +983,8 @@ impl SectorSource for RawDisk {
             buf.copy_from_slice(&self.bulk.0[..SECTOR_SIZE]);
             Ok(())
         } else {
-            // 4Kn: leer el bloque físico completo y extraer el sector lógico.
+            // Físico > lógico (4Kn/512e): leer el bloque físico completo y
+            // extraer el sector lógico.
             let byte = lba * SECTOR_SIZE as u64;
             let blk = byte / self.phys as u64;
             let off = (byte % self.phys as u64) as usize;
@@ -1001,7 +1007,8 @@ impl SectorSource for RawDisk {
             self.file.seek(SeekFrom::Start(lba * SECTOR_SIZE as u64))?;
             self.file.write_all(&self.bulk.0[..SECTOR_SIZE])?;
         } else {
-            // 4Kn: lectura-modificación-escritura del bloque físico: los
+            // Físico > lógico (4Kn/512e): lectura-modificación-escritura del
+            // bloque físico: los
             // sectores lógicos vecinos se preservan. Si el bloque está
             // ilegible se rechaza la escritura (destruiría vecinos legibles).
             let byte = lba * SECTOR_SIZE as u64;
@@ -1047,7 +1054,8 @@ impl SectorSource for RawDisk {
     /// Escritura bulk (el camino del `clone`). En modo búfer: una escritura
     /// contigua (O_SYNC ya garantiza la llegada al medio). En modo estricto
     /// (O_DIRECT / NO_BUFFERING / 4Kn): por cargas a través del búfer alineado.
-    /// En 4Kn los bloques físicos de los bordes se someten a
+    /// Con físico > lógico (4Kn/512e) los bloques físicos de los bordes se
+    /// someten a
     /// lectura-modificación-escritura para preservar los sectores vecinos.
     fn write_chunk(&mut self, lba: u64, count: usize, buf: &[u8]) -> io::Result<()> {
         let need = count * SECTOR_SIZE;
@@ -1072,7 +1080,8 @@ impl SectorSource for RawDisk {
                 done += n;
             }
         } else {
-            // 4Kn: bloque físico a bloque físico; los bordes preservan vecinos.
+            // Físico > lógico (4Kn/512e): bloque físico a bloque físico; los
+            // bordes preservan vecinos.
             let phys = self.phys;
             let byte_lo = lba * SECTOR_SIZE as u64;
             let byte_hi = byte_lo + need as u64;
@@ -1348,6 +1357,49 @@ fn diskutil_device_path(path: &Path) -> Option<String> {
     None
 }
 
+/// Tamaño físico frente a lógico: la ventana segura de escritura usa el
+/// tamaño FÍSICO que reporta el medio (4Kn y 512e). Un tamaño es plausible si
+/// es un múltiplo de potencia de dos de 512 (512..4096), la misma puerta que
+/// acepta la apertura del nodo crudo. Sin físico plausible manda el lógico;
+/// sin ninguno, 512 (la gramática lógica del motor). Pura y testeada: cada SO
+/// recolecta sus sondas y pasa por aquí.
+pub(crate) fn pick_phys_size(physical: Option<usize>, logical: Option<usize>) -> usize {
+    const PLAUSIBLE: [usize; 4] = [512, 1024, 2048, 4096];
+    let plausible = |v: Option<usize>| v.is_some_and(|v| PLAUSIBLE.contains(&v));
+    if plausible(physical) {
+        physical.unwrap()
+    } else if plausible(logical) {
+        logical.unwrap()
+    } else {
+        SECTOR_SIZE
+    }
+}
+
+/// Campos del `STORAGE_ACCESS_ALIGNMENT_DESCRIPTOR`, obtenido con
+/// `IOCTL_STORAGE_QUERY_PROPERTY` y `PropertyId = StorageAccessAlignmentProperty`
+/// (=6): es la fuente directa del tamaño FÍSICO de sector en un nodo crudo
+/// Windows (el `IOCTL_DISK_GET_DRIVE_GEOMETRY` clásico solo reporta el lógico
+/// — ahí vive el tamaño con el que este motor jamás debe conformarse en 512e).
+/// Diseño (MS-FSCC): Version@0 (contiene su propio tamaño), Size@4,
+/// BytesPerCacheLine@8, BytesOffsetForCacheAlignment@12,
+/// BytesPerLogicalSector@16, BytesPerPhysicalSector@20,
+/// BytesOffsetForSectorAlignment@24 (los respondores viejos cortan ahí).
+/// Devuelve (físico, lógico), `None` por campo implausible o ausente.
+#[allow(dead_code)] // helper puro: lo consume solo la ruta Windows
+pub(crate) fn parse_windows_alignment_descriptor(buf: &[u8]) -> (Option<usize>, Option<usize>) {
+    if buf.len() < 24 {
+        return (None, None);
+    }
+    let field = |o: usize| u32::from_le_bytes([buf[o], buf[o + 1], buf[o + 2], buf[o + 3]]) as usize;
+    const PLAUSIBLE: [usize; 4] = [512, 1024, 2048, 4096];
+    let logical = field(16);
+    let physical = field(20);
+    (
+        PLAUSIBLE.contains(&physical).then_some(physical),
+        PLAUSIBLE.contains(&logical).then_some(logical),
+    )
+}
+
 /// Campos del `STORAGE_DEVICE_DESCRIPTOR` (winioctl.h) que interesan:
 /// Version@0 (0x500 clásico; 0x600 = Win8+ añade SeekPenalty tras
 /// RawPropertiesLength), BusType@28 (BusTypeNvme = 0x11) y SeekPenalty@36
@@ -1535,37 +1587,50 @@ fn device_size(file: &File, path: &Path) -> io::Result<u64> {
     ))
 }
 
-/// Tamaño de sector físico (512 esperado; ≠512 ⇒ el llamador rechaza 4Kn).
+/// Tamaño de bloque del medio: se consulta el FÍSICO primero
+/// (DKIOCGETPHYSICALBLOCKSIZE detecta 4Kn/512e en nodos de disco completo; el
+/// legado responde ENOTTY ahí) y el lógico como respaldo; `pick_phys_size`
+/// decide. ≠512 abre la ventana RMW en las escrituras.
 #[cfg(target_os = "macos")]
 fn device_sector_size(file: &File, _path: &Path) -> io::Result<usize> {
     use std::os::unix::io::AsRawFd;
     let fd = file.as_raw_fd();
-    // DKIOCGETPHYSICALBLOCKSIZE (_IOR('d',77,uint32)): tamaño físico real,
-    // detecta 4Kn en nodos de disco completo (el legado responde ENOTTY ahí).
     let mut size: u32 = 0;
-    if unsafe { ioctl(fd, 0x4004_644D, &mut size) } == 0 && size >= 512 {
-        return Ok(size as usize);
-    }
+    let physical = if unsafe { ioctl(fd, 0x4004_644D, &mut size) } == 0 && size >= 512 {
+        Some(size as usize)
+    } else {
+        None
+    };
     size = 0;
     const REQ: u64 = 0x4004_6441; // DIOCGSECTORSIZE (_IOR('d', 65, uint32))
-    let r = unsafe { ioctl(fd, REQ, &mut size) };
-    if r == 0 && size >= 512 {
-        return Ok(size as usize);
-    }
-    // ioctl no soportado (p. ej. imágenes de archivo): asumir 512.
-    Ok(SECTOR_SIZE)
+    let logical = if unsafe { ioctl(fd, REQ, &mut size) } == 0 && size >= 512 {
+        Some(size as usize)
+    } else {
+        None
+    };
+    // ioctl no soportado (p. ej. imágenes de archivo): pick asume 512.
+    Ok(pick_phys_size(physical, logical))
 }
 
 #[cfg(target_os = "linux")]
 fn device_sector_size(file: &File, _path: &Path) -> io::Result<usize> {
     use std::os::unix::io::AsRawFd;
+    let fd = file.as_raw_fd();
+    // BLKPBSZGET: tamaño físico real (4Kn y 512e). Kernels viejos o medios sin
+    // respuesta decente devuelven error/0: el lógico de BLKSSZGET respalda.
     let mut size: i32 = 0;
-    const REQ: u64 = 0x1268; // BLKSSZGET
-    let r = unsafe { ioctl(file.as_raw_fd(), REQ, &mut size) };
-    if r == 0 && size >= 512 {
-        return Ok(size as usize);
-    }
-    Ok(SECTOR_SIZE)
+    let physical = if unsafe { ioctl(fd, LINUX_BLKPBSZGET, &mut size) } == 0 && size >= 512 {
+        Some(size as usize)
+    } else {
+        None
+    };
+    size = 0;
+    let logical = if unsafe { ioctl(fd, LINUX_BLKSSZGET, &mut size) } == 0 && size >= 512 {
+        Some(size as usize)
+    } else {
+        None
+    };
+    Ok(pick_phys_size(physical, logical))
 }
 
 #[cfg(windows)]
@@ -1573,11 +1638,22 @@ fn device_sector_size(file: &File, _path: &Path) -> io::Result<usize> {
     use std::ffi::c_void;
     use std::os::windows::io::AsRawHandle;
 
+    const IOCTL_STORAGE_QUERY_PROPERTY: u32 = 0x002D_1400;
     const IOCTL_DISK_GET_DRIVE_GEOMETRY: u32 = 0x0007_0010;
+    const STORAGE_ACCESS_ALIGNMENT_PROPERTY: u32 = 6; // StorageAccessAlignmentProperty
 
     #[repr(C)]
+    struct StoragePropertyQuery {
+        property_id: u32,
+        query_id: u32, // StandardQuery = 0
+    }
+
+    // DISK_GEOMETRY (winioctl.h): Cylinders es LARGE_INTEGER, así que
+    // BytesPerSector vive en el offset 16 (leerlo más atrás era un bug
+    // latente de esta sonda: devolvía SectorsPerTrack).
+    #[repr(C)]
     struct DriveGeometry {
-        cylinders: u32,
+        cylinders: i64,
         tracks_per_cylinder: u32,
         sectors_per_track: u32,
         bytes_per_sector: u32,
@@ -1596,6 +1672,34 @@ fn device_sector_size(file: &File, _path: &Path) -> io::Result<usize> {
         ) -> i32;
     }
 
+    // 1) Tamaño FÍSICO real: STORAGE_ACCESS_ALIGNMENT_DESCRIPTOR.
+    let mut buf = [0u8; 64];
+    let mut written: u32 = 0;
+    let q = StoragePropertyQuery {
+        property_id: STORAGE_ACCESS_ALIGNMENT_PROPERTY,
+        query_id: 0,
+    };
+    let ok = unsafe {
+        DeviceIoControl(
+            file.as_raw_handle(),
+            IOCTL_STORAGE_QUERY_PROPERTY,
+            &q as *const StoragePropertyQuery as *mut c_void,
+            std::mem::size_of::<StoragePropertyQuery>() as u32,
+            buf.as_mut_ptr() as *mut c_void,
+            buf.len() as u32,
+            &mut written,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok != 0 && written >= 24 {
+        let (physical, logical) = parse_windows_alignment_descriptor(&buf[..written as usize]);
+        if physical.is_some() || logical.is_some() {
+            return Ok(pick_phys_size(physical, logical));
+        }
+    }
+
+    // 2) Legado: el geometry solo da el tamaño lógico; con él la ventana
+    // 512e/4Kn no se abre, pero al menos el ancho lógico queda fiel.
     let mut geo = DriveGeometry {
         cylinders: 0,
         tracks_per_cylinder: 0,
@@ -1615,10 +1719,12 @@ fn device_sector_size(file: &File, _path: &Path) -> io::Result<usize> {
             std::ptr::null_mut(),
         )
     };
-    if ok != 0 && geo.bytes_per_sector >= 512 {
-        return Ok(geo.bytes_per_sector as usize);
-    }
-    Ok(SECTOR_SIZE)
+    let logical = if ok != 0 && geo.bytes_per_sector >= 512 {
+        Some(geo.bytes_per_sector as usize)
+    } else {
+        None
+    };
+    Ok(pick_phys_size(None, logical))
 }
 
 /// Fallback fuera de Unix/Linux: asumir 512.
@@ -1786,7 +1892,8 @@ mod tests {
         // _IOR = _IOC_READ (2)<<30 | sizeof(t)<<16 | major<<8 | nr
         let io = |major: u64, nr: u64| (major << 8) | nr;
         let ior = |major: u64, nr: u64, size: u64| (2u64 << 30) | (size << 16) | io(major, nr);
-        assert_eq!(io(0x12, 104), 0x1268); // BLKSSZGET (device_sector_size)
+        assert_eq!(io(0x12, 104), LINUX_BLKSSZGET); // BLKSSZGET (tamaño lógico)
+        assert_eq!(io(0x12, 123), LINUX_BLKPBSZGET); // BLKPBSZGET (tamaño físico real)
         assert_eq!(ior(0x12, 114, 8), 0x8008_1272); // BLKGETSIZE64 (device_size)
         assert_eq!(io(0x12, 97), LINUX_BLKFLSBUF); // BLKFLSBUF
         assert_eq!(io(0x12, 125), LINUX_BLKROGET); // BLKROGET
@@ -2093,6 +2200,46 @@ mod tests {
         // Version clásica 0x500 (sin SeekPenalty válido): bus ATA ⇒ Unknown.
         assert_eq!(media_from_windows_descriptor(&mk(0x500, 3, 0)), MediaKind::Unknown);
         assert_eq!(media_from_windows_descriptor(&[0u8; 16]), MediaKind::Unknown);
+    }
+
+    #[test]
+    fn pick_phys_size_prefiere_el_fisico_plausible() {
+        // 512e: físico 4096 manda sobre lógico 512 (la ventana RMW debe abrirse).
+        assert_eq!(pick_phys_size(Some(4096), Some(512)), 4096);
+        assert_eq!(pick_phys_size(Some(4096), Some(4096)), 4096); // 4Kn
+        assert_eq!(pick_phys_size(Some(512), Some(512)), 512); // convencional
+        assert_eq!(pick_phys_size(Some(1024), Some(512)), 1024); // raro pero válido
+        // Sin físico plausible manda el lógico; nada plausible ⇒ gramática 512.
+        assert_eq!(pick_phys_size(None, Some(512)), 512);
+        assert_eq!(pick_phys_size(None, None), 512);
+        assert_eq!(pick_phys_size(Some(4160), Some(512)), 512); // 4160: puerta de apertura lo rechaza
+        assert_eq!(pick_phys_size(Some(4096), None), 4096);
+    }
+
+    #[test]
+    fn parse_windows_alignment_descriptor_fixtures() {
+        // STORAGE_ACCESS_ALIGNMENT_DESCRIPTOR medido según MS-FSCC:
+        // BytesPerLogicalSector@16, BytesPerPhysicalSector@20.
+        let mut buf = vec![0u8; 28];
+        buf[0..4].copy_from_slice(&28u32.to_le_bytes()); // Version = su propio tamaño
+        buf[4..8].copy_from_slice(&28u32.to_le_bytes()); // Size
+        buf[8..12].copy_from_slice(&65536u32.to_le_bytes()); // BytesPerCacheLine
+        buf[12..16].copy_from_slice(&0u32.to_le_bytes()); // BytesOffsetForCacheAlignment
+        buf[16..20].copy_from_slice(&512u32.to_le_bytes()); // BytesPerLogicalSector
+        buf[20..24].copy_from_slice(&4096u32.to_le_bytes()); // BytesPerPhysicalSector
+        assert_eq!(parse_windows_alignment_descriptor(&buf), (Some(4096), Some(512)));
+        // Un respondedor viejo de 24 bytes (sin BytesOffsetForSectorAlignment):
+        // los campos útiles siguen alcanzando.
+        assert_eq!(parse_windows_alignment_descriptor(&buf[..24]), (Some(4096), Some(512)));
+        // Respuesta truncada: no se inventa nada.
+        assert_eq!(parse_windows_alignment_descriptor(&buf[..16]), (None, None));
+        // Físico 0 (medio que no lo reporta): solo el lógico queda firme.
+        buf[20..24].copy_from_slice(&0u32.to_le_bytes());
+        assert_eq!(parse_windows_alignment_descriptor(&buf), (None, Some(512)));
+        // Basura implausible: None en ambos campos.
+        buf[16..20].copy_from_slice(&3000u32.to_le_bytes());
+        buf[20..24].copy_from_slice(&4160u32.to_le_bytes());
+        assert_eq!(parse_windows_alignment_descriptor(&buf), (None, None));
     }
 
     /// Snippet medido del contenedor APFS sintetizado (disk1 en el Mac de

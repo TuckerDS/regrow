@@ -2150,6 +2150,15 @@ mod tests {
 
         fn write_sector(&mut self, lba: u64, buf: &[u8; SECTOR_SIZE]) -> io::Result<()> {
             self.attempts.push(lba);
+            if self.phys > SECTOR_SIZE {
+                // Físico > lógico (4Kn/512e): escribir un sector es reescribir el
+                // bloque físico completo (RMW que preserva vecinos). Bloque
+                // muerto ⇒ la ventana está ilegible y la escritura se rechaza.
+                let blk = lba * SECTOR_SIZE as u64 / self.phys as u64;
+                if self.dead_blocks.contains(&blk) {
+                    return Err(io::Error::other("ventana física ilegible (simulación)"));
+                }
+            }
             if Some(lba) == self.noop {
                 return Err(io::Error::new(io::ErrorKind::Other, "write prohibido"));
             }
@@ -2169,6 +2178,17 @@ mod tests {
             self.chunk_writes.push((lba, count));
             if self.fail_chunk == Some(lba) {
                 return Err(io::Error::other("fallo bulk inyectado"));
+            }
+            if self.phys > SECTOR_SIZE {
+                // Como el backend real: el chunk toca bloques físicos completos;
+                // si alguno está muerto, el vuelco entero se rechaza.
+                let phys = self.phys as u64;
+                let byte_lo = lba * SECTOR_SIZE as u64;
+                let blk_lo = byte_lo / phys;
+                let blk_hi = (byte_lo + count as u64 * SECTOR_SIZE as u64 - 1) / phys;
+                if (blk_lo..=blk_hi).any(|b| self.dead_blocks.contains(&b)) {
+                    return Err(io::Error::other("chunk toca una ventana física muerta (simulación)"));
+                }
             }
             if self.noop.is_some_and(|s| (lba..lba + count as u64).contains(&s)) {
                 return Err(io::Error::new(io::ErrorKind::Other, "write prohibido"));
@@ -3511,6 +3531,36 @@ mod tests {
             src.chunk_writes,
             vec![(2, 4), (10, 3)],
             "la ruptura entre tramos fuerza su propio vuelco"
+        );
+    }
+
+    #[test]
+    fn regenerate_4kn_rechaza_escrituras_cuya_ventana_fisica_esta_muerta() {
+        // Físico 4096 > lógico 512: escribir un sector es reescribir el bloque
+        // físico completo (RMW que preserva vecinos). Si la ventana está
+        // ilegible la escritura se rechaza — el bulk degrada y los sectores del
+        // bloque muerto quedan B honestos, nunca escritos a ciegas.
+        let mut src = MockSource::new(32);
+        src.phys = 4096; // 8 sectores lógicos por bloque físico
+        src.dead_blocks.insert(1); // LBA 8..15 mueren con su bloque
+        let mut o = fast_opts(RunMode::Regenerate, 0, 32);
+        o.allow_data_loss = true; // los ilegibles se reescriben con permiso explícito
+        let rep = run(&mut src, &o, hooks_empty(), collect());
+        // Bloque muerto: intentado pero jamás escrito (los vecinos quedan intactos).
+        for s in 8..16u64 {
+            assert!(src.attempts.contains(&s), "sector {s} se intentó");
+            assert!(
+                !src.writes.contains(&s),
+                "ventana ilegible: {s} no se escribe a ciegas"
+            );
+        }
+        assert_eq!(rep.stats.bad, 8);
+        assert_eq!(rep.stats.data_lost, 8);
+        assert_eq!(rep.stats.regenerated_ok, 24, "el resto del rango se escribe y verifica");
+        assert_eq!(
+            rep.records.iter().filter(|r| r.flag == Flag::B).count(),
+            1,
+            "los ocho B contiguos fusionan en un run"
         );
     }
 
