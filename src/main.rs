@@ -2537,6 +2537,7 @@ fn live_rows(
     stats: &EngineStats,
     span: u64,
     elapsed: u64,
+    dur: &str,
     paint: &tui::Paint,
 ) -> Vec<String> {
     let pct = stats.scanned.saturating_mul(100) / span.max(1);
@@ -2595,6 +2596,16 @@ fn live_rows(
             r
         }
     };
+    // RF-6: última fila del panel — declara la garantía REAL del
+    // destino y su coste medido (descargas y ya-buenas), sin promesas.
+    let mut sync_tail = String::new();
+    if stats.already_good > 0 {
+        sync_tail.push_str(&format!(" · ya-buenas {}", stats.already_good));
+    }
+    if stats.sync_writes > 0 {
+        sync_tail.push_str(&format!(" · descargas {} ({} ms)", stats.sync_writes, stats.sync_ms));
+    }
+    let dur_line: String = format!("{dur}{sync_tail}").chars().take(paint.width()).collect();
     vec![
         format!("|{bar}{tail}"),
         format!("{} sectores inspeccionados", stats.scanned),
@@ -2604,6 +2615,7 @@ fn live_rows(
             linea_danados
         },
         ultima,
+        dur_line,
     ]
 }
 
@@ -2676,6 +2688,14 @@ pub(crate) fn process_run(
     // --compare auto solo enciende en refresh/regenerate sobre
     // medio sólido detectado.
     opts.compare = resolve_compare(src.media(), mode, o.compare);
+    // Panel honesto (RF-6): garantía efectivamente aplicada en este destino
+    // (resultado de la sonda de laboratorio), nada más que eso.
+    let dur_panel = format!(
+        "sync {} · compare {} · {}",
+        opts.sync.word(),
+        if opts.compare { "on" } else { "off" },
+        src.durability_note(),
+    );
 
     // Red de seguridad: una pasada quirúrgica interrumpida NO se reanuda como
     // barrido continuo (el menú no trae plan). Barrer el rango volvería a leer
@@ -2901,9 +2921,10 @@ pub(crate) fn process_run(
 
     let t_start = Instant::now();
 
-    // Panel vivo: en tty reescribe 4 filas (barra+%, ETA, contadores
-    // coloreados) sondeando ESC con poll(0) en cada tick; sin tty degrada a
-    // la barra simple con \r (pipes/tests no ven códigos ANSI). El raw de
+    // Panel vivo: en tty reescribe 5 filas (barra+%, ETA, contadores
+    // coloreados y durabilidad aplicada) sondeando ESC con poll(0) en cada
+    // tick; sin tty degrada a la barra simple con \r (pipes/tests no ven
+    // códigos ANSI). El raw de
     // stdin dura solo la pasada: los menús de línea vuelven en modo cooked.
     // Orden corregido (bug de campo 2026-11-19): la cabecera se imprime ANTES
     // de entrar en raw, y el RawGuard se crea y destruye DENTRO del bloque de
@@ -2920,6 +2941,7 @@ pub(crate) fn process_run(
             &EngineStats::default(),
             sparse_total.unwrap_or((end - start) as u64),
             0,
+            &dur_panel,
             &paint,
         );
         paint.rows(0, &rows);
@@ -2988,8 +3010,15 @@ pub(crate) fn process_run(
                 } else {
                     String::new()
                 };
+                // RF-6: en modo degradado la línea de estado también declara
+                // la actividad de durabilidad (descargas y ya-buenas).
+                let sync_extra = if stats.sync_writes > 0 || stats.already_good > 0 {
+                    format!(" · descargas {} · ya-buenas {}", stats.sync_writes, stats.already_good)
+                } else {
+                    String::new()
+                };
                 println!(
-                    "── sector {sector} ({pct:.2} %) · T{} U{} V{} X{} · ilegibles {}{battery} · {:.1} MB · transcurrido {} · ETA ~{eta}",
+                    "── sector {sector} ({pct:.2} %) · T{} U{} V{} X{} · ilegibles {}{battery}{sync_extra} · {:.1} MB · transcurrido {} · ETA ~{eta}",
                     stats.slow1,
                     stats.slow2,
                     stats.slow3,
@@ -3006,6 +3035,7 @@ pub(crate) fn process_run(
                     stats,
                     sparse_total.unwrap_or((end - start) as u64),
                     t_start.elapsed().as_secs(),
+                    &dur_panel,
                     &paint,
                 );
                 let n = rows.len();
@@ -3180,7 +3210,17 @@ pub(crate) fn process_run(
         match smart_query(p) {
             Ok(after) => {
                 if let Some(d) = smart::delta_note(before, &after) {
-                    say(format!("SMART durante la pasada: {d}"));
+                    // RF-3: en los modos quirúrgicos con sync, el
+                    // delta va junto al contador de escrituras forzosas: es la
+                    // prueba documental del efecto remapeante (5/197/198).
+                    let fw = if matches!(mode, RunMode::Repair | RunMode::Refresh)
+                        && totals.sync_writes > 0
+                    {
+                        format!(" · escrituras forzosas con descarga: {}", totals.sync_writes)
+                    } else {
+                        String::new()
+                    };
+                    say(format!("SMART durante la pasada: {d}{fw}"));
                 }
             }
             Err(_) => {}
@@ -3768,14 +3808,21 @@ mod tests {
             bad: 3,
             recovered: 1,
             delays: 2,
+            // contadores de durabilidad inflados a propósito: la fila extra
+            // debe recortarse al ancho del terminal (RF-6 sin romper el panel)
+            sync_writes: 999,
+            sync_ms: 123456,
+            already_good: 7777777,
             ..Default::default()
         };
+        let dur = "sync off · compare off · nodo crudo: fsync (caché del medio n/a)";
         let rows = live_rows(
             RunMode::Scan,
             &[Cell::Scan; GRID_CELLS],
             &stats,
             15_974_400,
             4500,
+            &dur,
             &paint,
         );
         for r in &rows {
@@ -3786,6 +3833,8 @@ mod tests {
                 paint.width()
             );
         }
+        assert_eq!(rows.len(), 5, "el panel añade la fila de durabilidad");
+        assert!(rows[4].contains("sync off"), "durabilidad declarada en el panel: {}", rows[4]);
         // Con 72 cols la barra debe comprimirse por debajo de 50 celdas.
         let bar_len = rows[0].split('|').nth(1).unwrap().chars().count();
         assert!(bar_len < GRID_CELLS, "barra no comprimida: {}", rows[0]);
@@ -3800,6 +3849,7 @@ mod tests {
             &stats,
             15_974_400,
             4500,
+            &dur,
             &wide,
         );
         assert!(rows_w[0].starts_with(&format!("|{}", "\u{2588}".repeat(GRID_CELLS))));

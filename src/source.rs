@@ -265,7 +265,7 @@ impl SectorSource for FileImage {
 
     fn durability_note(&self) -> &'static str {
         if cfg!(target_os = "macos") {
-            "fichero: fsync + F_FULLFSYNC al cierre"
+            "fichero: fsync; cierre F_FULLFSYNC"
         } else {
             "fichero: fsync"
         }
@@ -765,7 +765,7 @@ impl SectorSource for RawDisk {
     }
 
     fn durability_note(&self) -> &'static str {
-        "nodo crudo: fsync (F_FULLFSYNC no aplica; caché interna del medio fuera de alcance POSIX)"
+        "nodo crudo: fsync (caché del medio n/a)"
     }
 
     fn phys_block(&self) -> usize {
