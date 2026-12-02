@@ -38,6 +38,8 @@ mod source;
 mod speed;
 mod state;
 mod surfmap;
+#[cfg(feature = "ui")]
+mod ui;
 mod tui;
 
 use std::fs;
@@ -772,7 +774,7 @@ pub fn main() -> ExitCode {
             println!("{}", version_line());
             ExitCode::SUCCESS
         }
-        "menu" => menu::run(&parse_common(&args[1..])),
+        "menu" => run_menu(&parse_common(&args[1..])),
         "smart" => cli_smart(&args[1..]),
         "selftest" => cli_selftest(&args[1..]),
         "sanitize" => cli_sanitize(&args[1..]),
@@ -856,6 +858,17 @@ pub(crate) fn ata_forensics_lines(src: &dyn SectorSource, compacto: bool) -> Vec
         "  regrow no modifica HPA/DCO ni el configuration overlay: forense puro de lectura",
     ));
     out
+}
+
+fn run_menu(o: &CommonOpts) -> ExitCode {
+    #[cfg(feature = "ui")]
+    {
+        ui::menu_entry(o)
+    }
+    #[cfg(not(feature = "ui"))]
+    {
+        menu::run(o)
+    }
 }
 
 fn cli_smart(args: &[String]) -> ExitCode {
