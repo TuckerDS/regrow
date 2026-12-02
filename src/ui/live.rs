@@ -8,8 +8,10 @@
 //! gramática y el Ctrl+C con checkpoint son exactamente los de 0.7.0. El
 //! panel vivo de progreso con hilo llega en T12/T13.
 
+use std::cell::RefCell;
 use std::io::{self, BufRead, Write};
 use std::process::ExitCode;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crossterm::cursor::MoveTo;
@@ -18,7 +20,7 @@ use crossterm::terminal::{
 };
 use crossterm::{execute, queue};
 
-use crate::menucore::app::Key;
+use crate::menucore::app::{from_mouse, FrameLayout, Key, MouseTap};
 use crate::menucore::render_text::{key_from_line, KeyIO, View};
 use crate::CommonOpts;
 
@@ -45,17 +47,24 @@ pub struct Live {
 
 impl Live {
     pub fn new() -> Self {
-        Live { keys: KeyReader::new(), screen: ScreenPainter }
+        // el painter publica el layout del último frame; el lector de
+        // teclas lo consulta para la paridad click≡tecla (RF-3)
+        let layout = Rc::new(RefCell::new(FrameLayout { body: Vec::new(), body_top: 1 }));
+        Live {
+            keys: KeyReader::new(layout.clone()),
+            screen: ScreenPainter { layout },
+        }
     }
 }
 
 struct KeyReader {
     stdin: Box<dyn BufRead>,
+    layout: Rc<RefCell<FrameLayout>>,
 }
 
 impl KeyReader {
-    fn new() -> Self {
-        KeyReader { stdin: Box::new(io::stdin().lock()) }
+    fn new(layout: Rc<RefCell<FrameLayout>>) -> Self {
+        KeyReader { stdin: Box::new(io::stdin().lock()), layout }
     }
 
     /// Lee una tecla de menú en pantalla alternativa. Bloquea hasta que
@@ -68,6 +77,16 @@ impl KeyReader {
                 Ok(ev) => ev,
                 Err(_) => return None, // terminal cerrada: como EOF en texto
             };
+            if let crossterm::event::Event::Mouse(m) = ev {
+                // paridad click≡tecla (RF-3): solo el botón izquierdo sobre
+                // una fila de opción; lo demás se ignora sin romper la sesión
+                if m.kind == crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left) {
+                    if let Some(k) = from_mouse(&MouseTap { col: m.column, row: m.row }, &self.layout.borrow()) {
+                        return Some(k);
+                    }
+                }
+                continue;
+            }
             if let Some(k) = key_from_event(&ev) {
                 return Some(k);
             }
@@ -152,12 +171,28 @@ impl KeyIO for KeyReader {
     }
 }
 
-struct ScreenPainter;
+struct ScreenPainter {
+    layout: Rc<RefCell<FrameLayout>>,
+}
 
 impl View for ScreenPainter {
     fn show_screen(&mut self, title: &str, lines: &[String]) {
         let (w, h) = crossterm::terminal::size().unwrap_or((80, 24));
         let f = layout::frame(title, lines, w, h);
+        // publicar el cuerpo real SIN bordes para la paridad del ratón
+        let body: Vec<String> = if f.len() >= 2 {
+            f[1..f.len() - 1]
+                .iter()
+                .map(|r| {
+                    r.trim_start_matches('║')
+                        .trim_end_matches('║')
+                        .to_string()
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        *self.layout.borrow_mut() = FrameLayout { body, body_top: 1 };
         let mut out = io::stdout();
         let _ = queue!(out, MoveTo(0, 0), Clear(ClearType::All));
         for row in &f {

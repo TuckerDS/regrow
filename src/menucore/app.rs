@@ -334,8 +334,7 @@ impl AppState {
         }
     }
 
-    pub fn next(&mut self, key: Key) -> Transition {
-        use Screen::{
+    pub fn next(&mut self, key: Key) -> Transition {        use Screen::{
             Ajuste, Cierre, DriveMap, Estado, HomeExpert, HomeSimple, Islotes, IslotesVentana,
             Launch, Objetivo, Pause, Reanudar, Run, ViewerFs, ViewerMaps, ViewerSmart,
         };
@@ -517,6 +516,44 @@ impl AppState {
             },
         }
     }
+}
+
+/// Pulso de ratón normalizado por el renderer (solo el botón izquierdo
+/// tiene paridad; lo demás se ignora).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct MouseTap {
+    pub col: u16,
+    pub row: u16,
+}
+
+/// Layout del frame pintado: las filas de SU cuerpo (ya envueltas, tal y
+/// como salieron a la terminal) y la fila de terminal donde empieza el
+/// cuerpo (el borde superior ocupa la 0).
+#[derive(Clone, Debug)]
+pub struct FrameLayout {
+    pub body: Vec<String>,
+    pub body_top: u16,
+}
+
+/// Click ≡ tecla (RF-3): una pulsación sobre una fila de opción numerada
+/// equivale a la tecla de esa opción. Una fila de opción es `N.` al
+/// principio (con o sin marcado ▶). Cualquier otra fila —títulos, frases
+/// con números como «10.5 Gb» o «128/256», continuaciones de envoltura—
+/// no es clicable: NINGÚN flujo requiere ratón, el teclado siempre basta.
+pub fn from_mouse(ev: &MouseTap, layout: &FrameLayout) -> Option<Key> {
+    let body_row = (ev.row >= layout.body_top).then(|| ev.row - layout.body_top)? as usize;
+    let raw = layout.body.get(body_row)?.trim();
+    let t = raw.trim_start_matches('▶').trim_start();
+    let digits: String = t.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        return None;
+    }
+    let after = &t[digits.len()..];
+    // `N.` seguido de espacio o fin de fila; «10.5» o «128/256» no cuentan
+    if after != "." && !after.starts_with(". ") {
+        return None;
+    }
+    Some(Key::Num(digits.parse().ok()?))
 }
 
 fn home_of(m: Modo) -> Screen {
@@ -817,5 +854,135 @@ mod tests {
         // RunMode del motor → acción de la interfaz (para REANUDAR)
         assert_eq!(Action::from_run_mode(RunMode::Repair), Action::Repair);
         assert_eq!(Action::from_run_mode(RunMode::TestWrite), Action::Testwrite);
+    }
+
+    // ---------- T8: paridad click ≡ tecla (RF-3) ----------
+
+    /// El renderer construye este layout al pintar el frame (borde superior
+    /// en la fila 0 de la terminal: el cuerpo empieza en la 1).
+    fn layout_of(body: &[&str]) -> FrameLayout {
+        FrameLayout {
+            body: body.iter().map(|s| s.to_string()).collect(),
+            body_top: 1,
+        }
+    }
+
+    fn tap(row: u16) -> MouseTap {
+        MouseTap { col: 10, row }
+    }
+
+    #[test]
+    fn click_en_home_simple_equivale_a_su_tecla() {
+        // cuerpo igual al que pinta el bucle: barra de objetivo + casa simple
+        let body = [
+            "regrow · objetivo x · [o]bjetivo [q]salir",
+            "MENÚ SIMPLE",
+            " 1. Escanear y reparar",
+            " 2. Solo escanear",
+            " 3. Regenerar rango (con las advertencias del original)",
+            " 4. Estado y estadísticas",
+            " 5. Reanudar donde quedó",
+            " 9. Modo experto",
+            " 0. Salir (checkpoint garantizado)",
+        ];
+        let l = layout_of(&body);
+        // fila de terminal → tecla que la máquina debe recibir
+        assert_eq!(from_mouse(&tap(1), &l), None, "la barra de objetivo no es clicable");
+        assert_eq!(from_mouse(&tap(2), &l), None, "el título no es clicable");
+        for (row, n) in [(3u16, 1u8), (4, 2), (5, 3), (6, 4), (7, 5), (8, 9), (9, 0)] {
+            assert_eq!(from_mouse(&tap(row), &l), Some(Key::Num(n)), "fila {row}");
+        }
+        // y la equivalencia es REAL: el mismo next() produce la misma transición
+        let mut a = app();
+        a.screen = Screen::HomeSimple;
+        let k = from_mouse(&tap(6), &l).unwrap(); // "4. Estado"
+        assert_eq!(a.next(k), Transition::Ir(Screen::Estado));
+        assert_eq!(from_mouse(&tap(11), &l), None, "click fuera del cuerpo: nada");
+    }
+
+    #[test]
+    fn click_en_home_experto_y_grupos_equivale_a_su_tecla() {
+        let home = [
+            "MENÚ EXPERTO",
+            " 1. Pasadas (scan · repair · refresh · regenerate · prescan · speedtest)",
+            " 2. Rescate / copia",
+            " 3. Forense (solo lectura): capa lógica fs · recuperar desde imagen",
+            " 4. Mapas y visualización",
+            " 5. Medio",
+            " 6. Ajuste de la pasada",
+            " 7. Islotes",
+            " 9. Modo simple",
+            " 0. Salir (checkpoint garantizado)",
+        ];
+        let l = layout_of(&home);
+        assert_eq!(from_mouse(&tap(2), &l), Some(Key::Num(1)));
+        assert_eq!(from_mouse(&tap(6), &l), Some(Key::Num(5)));
+        assert_eq!(from_mouse(&tap(7), &l), Some(Key::Num(6)));
+        let mut a = app();
+        a.screen = Screen::HomeExpert;
+        assert_eq!(a.next(from_mouse(&tap(2), &l).unwrap()), Transition::Ir(Screen::Group(Group::Pasadas)));
+
+        let grupo = [
+            "GRUPO · PASADAS",
+            " 1. Solo escanear",
+            " 2. Escanear y reparar",
+            " 3. Refrescar sectores lentos",
+            " 4. Regenerar rango",
+            " 5. Prescan (por ahora desde la CLI)",
+            " 6. Speedtest (por ahora desde la CLI)",
+            "Esc: volver",
+        ];
+        let lg = layout_of(&grupo);
+        assert_eq!(from_mouse(&tap(2), &lg), Some(Key::Num(1)));
+        assert_eq!(from_mouse(&tap(7), &lg), Some(Key::Num(6)));
+        assert_eq!(from_mouse(&tap(8), &lg), None, "la fila 'Esc: volver' no es una opción numerada");
+        let mut a = app();
+        a.screen = Screen::Group(Group::Pasadas);
+        assert_eq!(a.next(from_mouse(&tap(3), &lg).unwrap()), Transition::Ir(Screen::Launch(Action::Repair)));
+    }
+
+    #[test]
+    fn click_en_objetivo_y_lanzamiento() {
+        let body = [
+            "SELECCIÓN DE OBJETIVO (desde cualquier pantalla con 'o')",
+            "▶ 1. /dev/rdisk9 — 1000 · HDD mecánico · reanudable",
+            "  2. fase3.img — 64 · medio desconocido · imagen: aviso (gate G)",
+            "(o r + ruta para un objetivo explicito · Esc volver al menú)",
+        ];
+        let l = layout_of(&body);
+        assert_eq!(from_mouse(&tap(2), &l), Some(Key::Num(1)), "el marcado ▶ sigue siendo clicable");
+        assert_eq!(from_mouse(&tap(3), &l), Some(Key::Num(2)));
+        assert_eq!(from_mouse(&tap(4), &l), None);
+        let mut a = app();
+        assert_eq!(a.next(from_mouse(&tap(3), &l).unwrap()), Transition::Volver);
+        assert_eq!(a.objetivo, 1);
+
+        // Lanzamiento: sin filas numeradas; el click no inventa ejecuciones
+        let launch = [
+            "Objetivo: x — 64 sectores",
+            "  barrido bulk       128/256/512/1024", // texto con números NO es opción
+            "  10.5 Gb — no es una fila de opción",
+            "Enter: ejecutar · Esc: volver · o: cambiar objetivo",
+        ];
+        let ll = layout_of(&launch);
+        for row in 1..=4 {
+            assert_eq!(from_mouse(&tap(row), &ll), None, "lanzamiento sin numeración: {row}");
+        }
+    }
+
+    #[test]
+    fn flujo_completo_sin_raton() {
+        // RF-3: ningún flujo requiere ratón — selector→simple→lanzamiento→
+        // ejecución→checkpoint→casa, solo teclas.
+        let mut a = AppState::nuevo(vec![ficha_raw("/dev/rdisk9")], vec![]);
+        assert_eq!(a.next(Key::Num(1)), Transition::Volver); // elegir objetivo
+        assert_eq!(a.screen, Screen::HomeSimple);
+        assert_eq!(a.next(Key::Num(1)), Transition::Ir(Screen::Launch(Action::Repair)));
+        assert_eq!(a.next(Key::Enter), Transition::Ejecutar(Action::Repair));
+        // el ejecutor pone la app en Run:
+        a.screen = Screen::Run;
+        assert_eq!(a.next(Key::Esc), Transition::TerminarCheckpoint);
+        assert_eq!(a.screen, Screen::HomeSimple);
+        assert_eq!(a.next(Key::Num(0)), Transition::Salir);
     }
 }
