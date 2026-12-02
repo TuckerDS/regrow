@@ -1,0 +1,812 @@
+//! Máquina de estados del menú (spec 006, RF-1/RF-3): el flujo
+//! objetivo → (menú) → lanzamiento → ejecución → cierre como función pura
+//! `next(state, key)`. Sin render, sin IO, sin crossterm: los dos renderers
+//! (vivo y degradado) consumen ESTA misma máquina.
+//!
+//! Reglas del flujo que aquí son código:
+//! - `[O]` alcanza el selector desde TODAS las pantallas; `q` sale desde
+//!   todas (el checkpoint lo garantiza quien ejecuta, siempre antes de salir).
+//! - Ninguna pantalla lanza lo que la CLI rechazaría: las † se piden aquí.
+//! - El modo NO se recuerda: toda sesión arranca en simple.
+//! - Transición que lanza una pasada no hace nada por sí sola: entrega la
+//!   decisión y el ejecutor (renderer) hace checkpoint/thread según toque.
+
+// Los dos renderers (bloques B/C) consumen esta máquina en el binario;
+// hasta entonces solo la ejercitan los tests.
+#![allow(dead_code)]
+
+use super::model::MediaInfo;
+
+use crate::engine::RunMode;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Modo {
+    Simple,
+    Expert,
+}
+
+/// Acción del catálogo (los verbos que la interfaz puede lanzar).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Action {
+    Repair,     // escanear y reparar
+    Scan,       // solo escanear
+    Refresh,
+    Regenerate, // regenerar rango (advertencias del original, sin palabra)
+    Prescan,
+    Speedtest,
+    Rescue,     // † solo si la imagen destino ya existe
+    Clone,      // † COPIAR
+    Recover,
+    Testwrite,  // † ESCRIBIR
+    Sanitize,   // † BORRAR
+    Surfmap,    // lanzamiento ligero (no pasa por EJECUCIÓN VIVA)
+    Reanudar,   // desde DISKn.state detectado
+}
+
+impl Action {
+    pub fn from_run_mode(m: RunMode) -> Self {
+        match m {
+            RunMode::Repair => Action::Repair,
+            RunMode::Scan => Action::Scan,
+            RunMode::Refresh => Action::Refresh,
+            RunMode::Regenerate => Action::Regenerate,
+            RunMode::TestWrite => Action::Testwrite,
+        }
+    }
+
+    /// Palabra † exigida ANTES de ejecutar (flujo §2) y su equivalente
+    /// inglés; la interfaz acepta cualquiera de las dos, en cualquier caso.
+    pub fn gate_word(&self) -> Option<(&'static str, &'static str)> {
+        match self {
+            Action::Clone => Some(("COPIAR", "COPY")),
+            Action::Testwrite => Some(("ESCRIBIR", "WRITE")),
+            Action::Sanitize => Some(("BORRAR", "ERASE")),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Group {
+    Pasadas,
+    Rescate,
+    Forense,
+    Mapas,
+    Medio,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum MapasItem {
+    Stats,
+    Diff,
+    Export,
+    Import,
+    Annotate,
+    Surfmap,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SmartItem {
+    Smart,
+    Selftest,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Screen {
+    Objetivo,
+    HomeSimple,
+    HomeExpert,
+    Group(Group),
+    Launch(Action),
+    Run,
+    Pause,
+    Ajuste,
+    Estado,
+    DriveMap,
+    Reanudar,
+    Islotes,
+    IslotesVentana,
+    ViewerFs,
+    ViewerMaps(MapasItem),
+    ViewerSmart(SmartItem),
+    /// Resumen al terminar una pasada: sin pendientes lleva al menú; con
+    /// pendientes abre ISLOTES (M17).
+    Cierre { pendientes: bool },
+}
+
+/// Tecla normalizada por el renderer (ratón y teclado llegan aquí igual).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Key {
+    Num(u8),
+    Char(char),
+    Enter,
+    Esc,
+}
+
+/// Decisión pura que la máquina entrega al renderer.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Transition {
+    /// Navegar dentro de la app (el estado ya cambió).
+    Ir(Screen),
+    /// Volver a la pantalla previa (pila).
+    Volver,
+    /// Lanzar pasada larga (el renderer arranca el motor de siempre).
+    Ejecutar(Action),
+    /// Lectura corta cuya pantalla ES el resultado (maps/fs/smart/surfmap).
+    EjecutarLigero(Action),
+    /// †: pedir palabra escrita; (esperada ES, equivalente EN).
+    PedirPalabra { accion: Action, es: &'static str, en: &'static str },
+    /// rescue: pregunta de sobrescritura SOLO si la imagen destino existe.
+    PedirSobreescritura(Action),
+    /// Objetivo: pedir ruta cruda o imagen explicita (`r`).
+    PedirRuta,
+    /// Terminar la pasada con checkpoint garantizado y volver al menú.
+    TerminarCheckpoint,
+    /// Salir de la app; el checkpoint se escribe ANTES de salir, siempre.
+    Salir,
+    /// Tecla sin efecto en esta pantalla.
+    Nada,
+}
+
+/// checkpoint `DISKn.state` detectado (inyectado por el renderer desde
+/// `state::list_pending`; aquí es solo dato).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Pendiente {
+    pub unit: u32,
+    pub accion: Action,
+}
+
+/// islote del mapa (M17; inyectado por el renderer desde el mapfile).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Islote {
+    pub start: u64,
+    pub end: u64,
+}
+
+/// Ajuste global de la pasada (lo que el panel muestra ES lo que se aplica).
+/// Las puertas REALES (qué puede activarse para este medio) las calcula
+/// `effective_options` (T10); aquí solo los valores declarados.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Ajuste {
+    pub bulk: usize, // 128 | 256 | 512 | 1024
+    pub prefetch: bool,
+    pub jobs: Option<usize>,
+    pub sync_on: Option<bool>, // None = auto (fsync→mapfile SIEMPRE antes)
+    pub verify: bool,
+    pub bloque: usize,     // rescue/clone
+    pub reintentos: u32,   // rescue/clone
+    pub ventana: Option<(u64, u64)>,
+}
+
+impl Default for Ajuste {
+    fn default() -> Self {
+        Ajuste {
+            bulk: 1024,
+            prefetch: true,
+            jobs: None,
+            sync_on: None,
+            verify: false,
+            bloque: 128,
+            reintentos: 3,
+            ventana: None,
+        }
+    }
+}
+
+pub fn bulk_valido(n: usize) -> bool {
+    matches!(n, 128 | 256 | 512 | 1024)
+}
+
+#[derive(Clone, Debug)]
+pub struct AppState {
+    pub screen: Screen,
+    pub modo: Modo,
+    pub objetivos: Vec<MediaInfo>,
+    pub objetivo: usize, // índice en objetivos
+    back: Vec<Screen>,
+    pub ajuste: Ajuste,
+    pub pendientes: Vec<Pendiente>,
+    pub islotes: Vec<Islote>,
+    pub marcados: Vec<usize>,
+    /// inyectado: la imagen destino de rescue YA existe ⇒ gate de pregunta
+    pub destino_rescue_existe: bool,
+    /// † pendiente tras PedirPalabra
+    confirmacion: Option<(Action, &'static str, &'static str)>,
+    pub reanudar_unit: Option<u32>,
+    /// pasada larga en curso (la pausa la usa para cambiar rango/modo)
+    pub ejecutando: Option<Action>,
+}
+
+impl AppState {
+    /// Toda sesión: primero OBJETIVO, y el menú siempre abre en SIMPLE.
+    pub fn nuevo(objetivos: Vec<MediaInfo>, pendientes: Vec<Pendiente>) -> Self {
+        AppState {
+            screen: Screen::Objetivo,
+            modo: Modo::Simple,
+            objetivos,
+            objetivo: 0,
+            back: vec![Screen::HomeSimple],
+            ajuste: Ajuste::default(),
+            pendientes,
+            islotes: Vec::new(),
+            marcados: Vec::new(),
+            destino_rescue_existe: false,
+            confirmacion: None,
+            reanudar_unit: None,
+            ejecutando: None,
+        }
+    }
+
+    pub fn objetivo_actual(&self) -> Option<&MediaInfo> {
+        self.objetivos.get(self.objetivo)
+    }
+
+    fn ir(&mut self, s: Screen) -> Transition {
+        self.back.push(self.screen);
+        self.screen = s;
+        Transition::Ir(s)
+    }
+
+    fn volver(&mut self) -> Transition {
+        match self.back.pop() {
+            Some(s) => {
+                self.screen = s;
+                Transition::Volver
+            }
+            // pila vacía (defensivo): volver al menú del modo actual
+            None => {
+                let home = home_of(self.modo);
+                self.screen = home;
+                Transition::Ir(home)
+            }
+        }
+    }
+
+    fn confirmar(&mut self, texto: &str) -> Transition {
+        let t = texto.trim().to_uppercase();
+        if let Some((a, es, en)) = self.confirmacion {
+            if t == es || t == en {
+                self.confirmacion = None;
+                self.ejecutando = Some(a);
+                return Transition::Ejecutar(a);
+            }
+        }
+        Transition::Nada
+    }
+
+    /// Respuesta a PedirSobreescritura (rescue con destino existente).
+    pub fn confirmar_sobreescritura(&mut self, yes: bool) -> Transition {
+        if yes {
+            self.ejecutando = Some(Action::Rescue);
+            Transition::Ejecutar(Action::Rescue)
+        } else {
+            Transition::Nada
+        }
+    }
+
+    /// Decisión de lanzar una pasada larga: registra qué está en curso
+    /// (la pausa lo necesita para ofrecer cambiar rango/modo).
+    fn lanzar(&mut self, a: Action) -> Transition {
+        self.ejecutando = Some(a);
+        self.confirmacion = None;
+        Transition::Ejecutar(a)
+    }
+
+    /// El motor terminó: la pantalla pasa a CIERRE, que decide el destino.
+    pub fn fin_pasada(&mut self, pendientes: bool) -> Transition {
+        let s = Screen::Cierre { pendientes };
+        self.screen = s;
+        Transition::Ir(s)
+    }
+
+    /// Ajuste: valor bulk solo se acepta si es de la lista del motor.
+    pub fn set_bulk(&mut self, n: usize) -> bool {
+        if bulk_valido(n) {
+            self.ajuste.bulk = n;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Islotes: marcar/desmarcar (el número de la lista, 1-based).
+    pub fn marcar_islote(&mut self, n: usize) -> bool {
+        if n >= 1 && n <= self.islotes.len() {
+            let i = n - 1;
+            match self.marcados.iter().position(|m| *m == i) {
+                Some(p) => {
+                    self.marcados.remove(p);
+                }
+                None => self.marcados.push(i),
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn next(&mut self, key: Key) -> Transition {
+        use Screen::{
+            Ajuste, Cierre, DriveMap, Estado, HomeExpert, HomeSimple, Islotes, IslotesVentana,
+            Launch, Objetivo, Pause, Reanudar, Run, ViewerFs, ViewerMaps, ViewerSmart,
+        };
+        // Transversales (flujo §4): q sale desde todas; O alcanza el selector
+        // desde todas; E cambia de modo salvo mientras hay pasada en curso.
+        if matches!(key, Key::Char('q') | Key::Char('Q')) {
+            return Transition::Salir;
+        }
+        if key == Key::Char('o') && self.screen != Objetivo {
+            return self.ir(Objetivo);
+        }
+        if key == Key::Char('e') {
+            match self.screen {
+                Run | Pause => return Transition::Nada,
+                _ => {
+                    self.modo = match self.modo {
+                        Modo::Simple => Modo::Expert,
+                        Modo::Expert => Modo::Simple,
+                    };
+                    self.confirmacion = None;
+                    return self.ir(home_of(self.modo));
+                }
+            }
+        }
+        match self.screen {
+            Objetivo => match key {
+                Key::Num(n) if n >= 1 && (n as usize) <= self.objetivos.len() => {
+                    self.objetivo = n as usize - 1;
+                    self.volver()
+                }
+                Key::Char('r') => Transition::PedirRuta,
+                Key::Esc => self.volver(),
+                _ => Transition::Nada,
+            },
+            HomeSimple => match key {
+                Key::Num(1) => self.ir(Launch(Action::Repair)),
+                Key::Num(2) => self.ir(Launch(Action::Scan)),
+                Key::Num(3) => self.ir(Launch(Action::Regenerate)),
+                Key::Num(4) => self.ir(Estado),
+                Key::Num(5) => self.ir(Reanudar),
+                Key::Num(9) => {
+                    self.modo = Modo::Expert;
+                    self.ir(HomeExpert)
+                }
+                Key::Num(0) => Transition::Salir,
+                _ => Transition::Nada,
+            },
+            HomeExpert => match key {
+                Key::Num(1) => self.ir(Screen::Group(Group::Pasadas)),
+                Key::Num(2) => self.ir(Screen::Group(Group::Rescate)),
+                Key::Num(3) => self.ir(Screen::Group(Group::Forense)),
+                Key::Num(4) => self.ir(Screen::Group(Group::Mapas)),
+                Key::Num(5) => self.ir(Screen::Group(Group::Medio)),
+                Key::Num(6) => self.ir(Ajuste),
+                Key::Num(7) => self.ir(Islotes),
+                Key::Num(9) => {
+                    self.modo = Modo::Simple;
+                    self.ir(HomeSimple)
+                }
+                Key::Num(0) => Transition::Salir,
+                _ => Transition::Nada,
+            },
+            Screen::Group(g) => match key {
+                Key::Esc => self.volver(),
+                Key::Num(n) => match (g, n) {
+                    (Group::Pasadas, 1) => self.ir(Launch(Action::Scan)),
+                    (Group::Pasadas, 2) => self.ir(Launch(Action::Repair)),
+                    (Group::Pasadas, 3) => self.ir(Launch(Action::Refresh)),
+                    (Group::Pasadas, 4) => self.ir(Launch(Action::Regenerate)),
+                    (Group::Pasadas, 5) => self.ir(Launch(Action::Prescan)),
+                    (Group::Pasadas, 6) => self.ir(Launch(Action::Speedtest)),
+                    (Group::Rescate, 1) => self.ir(Launch(Action::Rescue)),
+                    (Group::Rescate, 2) => self.ir(Launch(Action::Clone)),
+                    (Group::Forense, 1) => self.ir(ViewerFs),
+                    (Group::Forense, 2) => self.ir(Launch(Action::Recover)),
+                    (Group::Mapas, 1) => self.ir(ViewerMaps(MapasItem::Stats)),
+                    (Group::Mapas, 2) => self.ir(ViewerMaps(MapasItem::Diff)),
+                    (Group::Mapas, 3) => self.ir(ViewerMaps(MapasItem::Export)),
+                    (Group::Mapas, 4) => self.ir(ViewerMaps(MapasItem::Import)),
+                    (Group::Mapas, 5) => self.ir(ViewerMaps(MapasItem::Annotate)),
+                    (Group::Mapas, 6) => self.ir(ViewerMaps(MapasItem::Surfmap)),
+                    (Group::Medio, 1) => self.ir(ViewerSmart(SmartItem::Smart)),
+                    (Group::Medio, 2) => self.ir(ViewerSmart(SmartItem::Selftest)),
+                    (Group::Medio, 3) => self.ir(Launch(Action::Testwrite)),
+                    (Group::Medio, 4) => self.ir(Launch(Action::Sanitize)),
+                    _ => Transition::Nada,
+                },
+                _ => Transition::Nada,
+            },
+            Launch(a) => match key {
+                Key::Enter => match a.gate_word() {
+                    Some((es, en)) => {
+                        self.confirmacion = Some((a, es, en));
+                        Transition::PedirPalabra { accion: a, es, en }
+                    }
+                    None if a == Action::Rescue && self.destino_rescue_existe => {
+                        Transition::PedirSobreescritura(a)
+                    }
+                    // regen-rango y el resto: las advertencias se LEEN en el
+                    // panel; no hay palabra que teclear (no son †)
+                    None => self.lanzar(a),
+                },
+                Key::Esc => {
+                    self.confirmacion = None;
+                    self.volver()
+                }
+                _ => Transition::Nada,
+            },
+            Run => match key {
+                Key::Char('p') => self.ir(Pause),
+                // Esc: checkpoint ≤60 s garantizado y al menú (flujo §2)
+                Key::Esc => {
+                    self.ejecutando = None;
+                    self.confirmacion = None;
+                    self.back.clear();
+                    self.screen = home_of(self.modo);
+                    Transition::TerminarCheckpoint
+                }
+                _ => Transition::Nada,
+            },
+            Pause => match key {
+                Key::Num(1) | Key::Esc => self.volver(),
+                Key::Num(2) => self.ir(DriveMap),
+                Key::Num(3) => match self.ejecutando {
+                    Some(a) => self.ir(Launch(a)), // cambiar rango, mantiene checkpoint
+                    None => Transition::Nada,
+                },
+                Key::Num(4) => self.ir(Screen::Group(Group::Pasadas)), // cambiar modo de pasada
+                Key::Num(5) => Transition::Salir, // checkpoint primero, siempre
+                _ => Transition::Nada,
+            },
+            Ajuste => match key {
+                Key::Esc => self.volver(),
+                // la edición de valores es del ajuste puro (set_bulk & Cía.),
+                // no de la navegación
+                _ => Transition::Nada,
+            },
+            Estado | DriveMap | IslotesVentana | ViewerFs | ViewerMaps(_) | ViewerSmart(_) => {
+                match key {
+                    Key::Esc => self.volver(),
+                    _ if self.screen == IslotesVentana && key == Key::Enter => {
+                        // artefacto DERIVADO de la ventana marcada (flujo §2)
+                        self.lanzar(Action::Regenerate)
+                    }
+                    _ if self.screen == ViewerMaps(MapasItem::Surfmap) && key == Key::Enter => {
+                        Transition::EjecutarLigero(Action::Surfmap)
+                    }
+                    _ => Transition::Nada,
+                }
+            }
+            Reanudar => match key {
+                Key::Num(n) if n >= 1 && (n as usize) <= self.pendientes.len() => {
+                    self.reanudar_unit = Some(self.pendientes[n as usize - 1].unit);
+                    self.ir(Launch(Action::Reanudar))
+                }
+                Key::Esc => self.volver(),
+                _ => Transition::Nada,
+            },
+            Islotes => match key {
+                Key::Num(n) => {
+                    // marcar/desmarcar es toggle; la pantalla no cambia
+                    self.marcar_islote(n as usize);
+                    Transition::Nada
+                }
+                Key::Char('l') => self.ir(IslotesVentana),
+                Key::Esc => self.volver(),
+                _ => Transition::Nada,
+            },
+            Cierre { pendientes } => match key {
+                Key::Enter | Key::Esc => {
+                    if pendientes {
+                        self.ir(Islotes)
+                    } else {
+                        self.ejecutando = None;
+                        self.ir(home_of(self.modo))
+                    }
+                }
+                _ => Transition::Nada,
+            },
+        }
+    }
+}
+
+fn home_of(m: Modo) -> Screen {
+    match m {
+        Modo::Simple => Screen::HomeSimple,
+        Modo::Expert => Screen::HomeExpert,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::model::Objective;
+    use super::*;
+    use std::path::PathBuf;
+
+    fn ficha_img(name: &str) -> MediaInfo {
+        let p = PathBuf::from(name);
+        MediaInfo {
+            objective: Objective::Image(p.clone()),
+            path: p,
+            label: name.to_string(),
+            sectors: Some(64),
+            media: crate::source::MediaKind::Unknown,
+            resumable: false,
+        }
+    }
+
+    fn ficha_raw(name: &str) -> MediaInfo {
+        let p = PathBuf::from(name);
+        MediaInfo {
+            objective: Objective::Raw(p.clone()),
+            path: p,
+            label: name.to_string(),
+            sectors: Some(1000),
+            media: crate::source::MediaKind::Hdd,
+            resumable: true,
+        }
+    }
+
+    fn app() -> AppState {
+        AppState::nuevo(vec![ficha_raw("/dev/rdisk9"), ficha_img("fase3.img")], vec![])
+    }
+
+    #[test]
+    fn entrada_objetivo_y_menu_simple_sin_recordar() {
+        let mut a = app();
+        assert_eq!(a.screen, Screen::Objetivo, "toda sesión abre en OBJETIVO");
+        assert_eq!(a.modo, Modo::Simple, "el modo no se recuerda: simple");
+        // `r` pide ruta explicita (desde el propio selector)
+        assert_eq!(a.next(Key::Char('r')), Transition::PedirRuta);
+        // elegir el segundo objetivo con su número y volver
+        assert_eq!(a.next(Key::Num(2)), Transition::Volver);
+        assert_eq!(a.objetivo, 1);
+        assert_eq!(a.objetivo_actual().unwrap().label, "fase3.img");
+        assert_eq!(a.screen, Screen::HomeSimple);
+        // Esc también vuelve
+        let mut b = app();
+        assert_eq!(b.next(Key::Esc), Transition::Volver);
+        assert_eq!(b.screen, Screen::HomeSimple);
+        // q sale incluso desde el propio selector
+        assert_eq!(app().next(Key::Char('q')), Transition::Salir);
+    }
+
+    #[test]
+    fn simple_lanza_repair_scan_y_regen_sin_palabra() {
+        let mut a = app();
+        a.screen = Screen::HomeSimple;
+        assert_eq!(a.next(Key::Num(1)), Transition::Ir(Screen::Launch(Action::Repair)));
+        assert_eq!(a.next(Key::Enter), Transition::Ejecutar(Action::Repair));
+        // regen-rango: advertencias sí, palabra NO (no es †)
+        let mut a = app();
+        a.screen = Screen::HomeSimple;
+        a.next(Key::Num(3));
+        assert_eq!(a.next(Key::Enter), Transition::Ejecutar(Action::Regenerate));
+        // Esc desde lanzamiento vuelve al menú
+        let mut a = app();
+        a.screen = Screen::HomeSimple;
+        a.next(Key::Num(2));
+        assert_eq!(a.next(Key::Esc), Transition::Volver);
+        assert_eq!(a.screen, Screen::HomeSimple);
+    }
+
+    #[test]
+    fn simple_experto_ida_y_vuelta_y_salir() {
+        let mut a = app();
+        a.screen = Screen::HomeSimple;
+        assert_eq!(a.next(Key::Num(9)), Transition::Ir(Screen::HomeExpert));
+        assert_eq!(a.modo, Modo::Expert);
+        assert_eq!(a.next(Key::Char('e')), Transition::Ir(Screen::HomeSimple));
+        assert_eq!(a.modo, Modo::Simple);
+        // 0 sale desde ambas casas; q también
+        assert_eq!(a.next(Key::Num(0)), Transition::Salir);
+        let mut b = app();
+        b.screen = Screen::HomeExpert;
+        assert_eq!(b.next(Key::Char('q')), Transition::Salir);
+    }
+
+    #[test]
+    fn puertas_palabra_clon_testwrite_sanitize() {
+        let mut a = app();
+        a.screen = Screen::Launch(Action::Clone);
+        assert_eq!(
+            a.next(Key::Enter),
+            Transition::PedirPalabra { accion: Action::Clone, es: "COPIAR", en: "COPY" }
+        );
+        // palabra equivocada: no ejecuta y la † sigue pendiente
+        assert_eq!(a.confirmar("sí"), Transition::Nada);
+        // en cualquier idioma y en minúsculas vale
+        assert_eq!(a.confirmar("copiar"), Transition::Ejecutar(Action::Clone));
+        assert_eq!(a.confirmar("COPY"), Transition::Nada, "ya no hay † pendiente");
+
+        let mut a = app();
+        a.screen = Screen::Launch(Action::Testwrite);
+        assert_eq!(a.next(Key::Enter), Transition::PedirPalabra { accion: Action::Testwrite, es: "ESCRIBIR", en: "WRITE" });
+        let mut a = app();
+        a.screen = Screen::Launch(Action::Sanitize);
+        assert_eq!(a.next(Key::Enter), Transition::PedirPalabra { accion: Action::Sanitize, es: "BORRAR", en: "ERASE" });
+    }
+
+    #[test]
+    fn rescue_pregunta_solo_si_el_destino_ya_existe() {
+        let mut a = app();
+        a.screen = Screen::Launch(Action::Rescue);
+        a.destino_rescue_existe = false;
+        assert_eq!(a.next(Key::Enter), Transition::Ejecutar(Action::Rescue));
+
+        let mut a = app();
+        a.screen = Screen::Launch(Action::Rescue);
+        a.destino_rescue_existe = true;
+        assert_eq!(a.next(Key::Enter), Transition::PedirSobreescritura(Action::Rescue));
+        assert_eq!(a.confirmar_sobreescritura(false), Transition::Nada);
+        assert_eq!(a.confirmar_sobreescritura(true), Transition::Ejecutar(Action::Rescue));
+    }
+
+    /// Llegar (O) y salir (q) desde TODAS las pantallas, y el retorno de O.
+    /// (Objetivo se prueba aparte: él ES la pantalla de selección.)
+    #[test]
+    fn o_y_q_desde_todas_las_pantallas() {
+        let todas = [
+            Screen::HomeSimple,
+            Screen::HomeExpert,
+            Screen::Group(Group::Pasadas),
+            Screen::Group(Group::Rescate),
+            Screen::Group(Group::Forense),
+            Screen::Group(Group::Mapas),
+            Screen::Group(Group::Medio),
+            Screen::Launch(Action::Scan),
+            Screen::Ajuste,
+            Screen::Estado,
+            Screen::DriveMap,
+            Screen::Reanudar,
+            Screen::Islotes,
+            Screen::IslotesVentana,
+            Screen::ViewerFs,
+            Screen::ViewerMaps(MapasItem::Stats),
+            Screen::ViewerSmart(SmartItem::Smart),
+            Screen::Cierre { pendientes: true },
+        ];
+        for s in todas {
+            let mut a = app();
+            a.screen = s;
+            assert_eq!(a.next(Key::Char('q')), Transition::Salir, "q sale desde {s:?}");
+            a.screen = s;
+            assert_eq!(a.next(Key::Char('o')), Transition::Ir(Screen::Objetivo), "O alcanza objetivo desde {s:?}");
+            // elegir objetivo ⇒ volver a la pantalla previa
+            a.next(Key::Num(1));
+            assert_eq!(a.screen, s, "O vuelve a {s:?}");
+        }
+    }
+
+    #[test]
+    fn ejecucion_esc_checkpoint_p_pausa_y_salir() {
+        let mut a = app();
+        a.screen = Screen::Run;
+        assert_eq!(a.next(Key::Char('p')), Transition::Ir(Screen::Pause));
+        a.next(Key::Esc); // volver de la pausa
+        // E NO cambia el modo mientras hay pasada en curso
+        assert_eq!(a.next(Key::Char('e')), Transition::Nada);
+        // Esc: checkpoint garantizado y al menú (no a lanzamiento)
+        assert_eq!(a.next(Key::Esc), Transition::TerminarCheckpoint);
+        assert_eq!(a.screen, Screen::HomeSimple);
+        // q también sale (el renderer checkpointa antes)
+        assert_eq!(a.next(Key::Char('q')), Transition::Salir);
+
+        // pausa: continuar, volver, drive map y volver a pausa, salir
+        let mut a = app();
+        a.screen = Screen::Run;
+        a.next(Key::Char('p'));
+        assert_eq!(a.next(Key::Num(1)), Transition::Volver);
+        assert_eq!(a.screen, Screen::Run);
+        a.next(Key::Char('p'));
+        assert_eq!(a.next(Key::Esc), Transition::Volver, "Esc continúa");
+        assert_eq!(a.screen, Screen::Run);
+        a.next(Key::Char('p'));
+        assert_eq!(a.next(Key::Num(2)), Transition::Ir(Screen::DriveMap));
+        assert_eq!(a.next(Key::Esc), Transition::Volver);
+        assert_eq!(a.screen, Screen::Pause, "el drive map de la pausa vuelve a la pausa");
+        assert_eq!(a.next(Key::Num(5)), Transition::Salir);
+    }
+
+    #[test]
+    fn grupos_navegan_a_lanzamientos_y_vistas() {
+        let mut a = app();
+        a.screen = Screen::HomeExpert;
+        assert_eq!(a.next(Key::Num(1)), Transition::Ir(Screen::Group(Group::Pasadas)));
+        assert_eq!(a.next(Key::Num(1)), Transition::Ir(Screen::Launch(Action::Scan)));
+        assert_eq!(a.next(Key::Esc), Transition::Volver);
+        assert_eq!(a.screen, Screen::Group(Group::Pasadas));
+        assert_eq!(a.next(Key::Num(2)), Transition::Ir(Screen::Launch(Action::Repair)));
+        a.next(Key::Esc);
+        assert_eq!(a.next(Key::Num(6)), Transition::Ir(Screen::Launch(Action::Speedtest)));
+        a.next(Key::Esc); // a home
+        a.screen = Screen::HomeExpert;
+        a.next(Key::Num(2)); // rescate
+        assert_eq!(a.next(Key::Num(2)), Transition::Ir(Screen::Launch(Action::Clone)));
+        a.screen = Screen::Group(Group::Forense);
+        assert_eq!(a.next(Key::Num(1)), Transition::Ir(Screen::ViewerFs));
+        a.screen = Screen::Group(Group::Forense);
+        assert_eq!(a.next(Key::Num(2)), Transition::Ir(Screen::Launch(Action::Recover)));
+        a.screen = Screen::Group(Group::Mapas);
+        assert_eq!(a.next(Key::Num(6)), Transition::Ir(Screen::ViewerMaps(MapasItem::Surfmap)));
+        a.screen = Screen::Group(Group::Medio);
+        assert_eq!(a.next(Key::Num(1)), Transition::Ir(Screen::ViewerSmart(SmartItem::Smart)));
+        a.screen = Screen::Group(Group::Medio);
+        assert_eq!(a.next(Key::Num(4)), Transition::Ir(Screen::Launch(Action::Sanitize)));
+        // surfmap: pantalla = resultado, Enter = lectura corta (no EJECUCIÓN VIVA)
+        a.screen = Screen::ViewerMaps(MapasItem::Surfmap);
+        assert_eq!(a.next(Key::Enter), Transition::EjecutarLigero(Action::Surfmap));
+        // forense fs: su pantalla ES el resultado; Enter no lanza nada
+        a.screen = Screen::ViewerFs;
+        assert_eq!(a.next(Key::Enter), Transition::Nada);
+    }
+
+    #[test]
+    fn reanudar_oferta_detectada_y_lanzamiento() {
+        let mut a = AppState::nuevo(
+            vec![ficha_raw("/dev/rdisk9")],
+            vec![Pendiente { unit: 9, accion: Action::Repair }],
+        );
+        a.screen = Screen::HomeSimple;
+        assert_eq!(a.next(Key::Num(5)), Transition::Ir(Screen::Reanudar));
+        assert_eq!(a.next(Key::Num(1)), Transition::Ir(Screen::Launch(Action::Reanudar)));
+        assert_eq!(a.reanudar_unit, Some(9), "la pasada a reanudar queda fijada");
+        assert_eq!(a.next(Key::Enter), Transition::Ejecutar(Action::Reanudar));
+    }
+
+    #[test]
+    fn ajuste_valida_bulk_sin_dejar_valores_imposibles() {
+        let mut a = app();
+        a.screen = Screen::HomeExpert;
+        assert_eq!(a.next(Key::Num(6)), Transition::Ir(Screen::Ajuste));
+        assert_eq!(a.next(Key::Num(1)), Transition::Nada, "editar es labor del ajuste puro, no de la navegación");
+        assert!(!a.set_bulk(384), "384 no es un bulk del motor");
+        assert_eq!(a.ajuste.bulk, 1024, "un rechazo no cambia nada");
+        assert!(a.set_bulk(256));
+        assert_eq!(a.next(Key::Esc), Transition::Volver);
+        assert_eq!(a.screen, Screen::HomeExpert);
+    }
+
+    #[test]
+    fn cierre_sin_con_pendientes_y_islotes() {
+        // sin pendientes: cierre ⇒ menú
+        let mut a = app();
+        a.screen = Screen::Run;
+        a.fin_pasada(false);
+        assert_eq!(a.screen, Screen::Cierre { pendientes: false });
+        assert_eq!(a.next(Key::Enter), Transition::Ir(Screen::HomeSimple));
+        // con pendientes: cierre ⇒ ISLOTES; marcar; ventana derivada
+        let mut a = app();
+        a.screen = Screen::Run;
+        a.fin_pasada(true);
+        assert_eq!(a.next(Key::Enter), Transition::Ir(Screen::Islotes));
+        a.islotes = vec![Islote { start: 100, end: 140 }, Islote { start: 900, end: 905 }];
+        assert!(a.marcar_islote(1));
+        assert!(a.marcar_islote(2));
+        assert!(a.marcar_islote(2), "marcar es un toggle idempotente");
+        assert!(!a.marcar_islote(7), "fuera de la lista no se marca");
+        assert_eq!(a.marcados, vec![0], "el 2 quedó desmarcado al segundo toque");
+        assert_eq!(a.next(Key::Char('l')), Transition::Ir(Screen::IslotesVentana));
+        // la ventana derivada regenera el tramo marcado (confirmada en pantalla)
+        assert_eq!(a.next(Key::Enter), Transition::Ejecutar(Action::Regenerate));
+    }
+
+    #[test]
+    fn tecla_sin_efecto_no_movio_nada() {
+        let mut a = app();
+        a.screen = Screen::HomeSimple;
+        let antes = a.screen;
+        assert_eq!(a.next(Key::Num(8)), Transition::Nada);
+        assert_eq!(a.next(Key::Num(127)), Transition::Nada);
+        assert_eq!(a.next(Key::Char('z')), Transition::Nada);
+        assert_eq!(a.next(Key::Enter), Transition::Nada, "Enter sin panel activo no lanza");
+        assert_eq!(a.screen, antes);
+    }
+
+    #[test]
+    fn accion_desde_checkpoint_de_checkpoint() {
+        // RunMode del motor → acción de la interfaz (para REANUDAR)
+        assert_eq!(Action::from_run_mode(RunMode::Repair), Action::Repair);
+        assert_eq!(Action::from_run_mode(RunMode::TestWrite), Action::Testwrite);
+    }
+}
