@@ -33,6 +33,13 @@ pub fn terminal_capaz(stdin_tty: bool, stdout_tty: bool, term: Option<&str>, siz
     w >= MIN_ANCHO && h >= MIN_ALTO
 }
 
+/// Tamaño desde `COLUMNS`/`LINES` cuando el ioctl de tamaño falla (algunos
+/// entornos y wrappers solo publican el ambiente). (0,0) = desconocido.
+pub fn tamano_env(cols: Option<&str>, lines: Option<&str>) -> (u16, u16) {
+    let parse = |s: Option<&str>| s.and_then(|v| v.trim().parse::<u16>().ok()).unwrap_or(0);
+    (parse(cols), parse(lines))
+}
+
 /// Punto de entrada del verbo `menu` cuando la capa está compilada.
 pub fn menu_entry(o: &crate::CommonOpts) -> ExitCode {
     // El hook restaurador se instala siempre: si algo vivo fallara, la
@@ -42,7 +49,12 @@ pub fn menu_entry(o: &crate::CommonOpts) -> ExitCode {
     let stdin_tty = std::io::stdin().is_terminal();
     let stdout_tty = std::io::stdout().is_terminal();
     let term = std::env::var("TERM").ok();
-    let size = crossterm::terminal::size().unwrap_or((0, 0));
+    let size = crossterm::terminal::size().unwrap_or_else(|_| {
+        tamano_env(
+            std::env::var("COLUMNS").ok().as_deref(),
+            std::env::var("LINES").ok().as_deref(),
+        )
+    });
     if !terminal_capaz(stdin_tty, stdout_tty, term.as_deref(), size) {
         // aviso de una línea y semántica 0.7.0 (RF-2 / RNF-4)
         println!("{}", crate::textos::t("degrade_notice"));
@@ -72,5 +84,16 @@ mod tests {
         assert!(!terminal_capaz(true, true, Some("xterm"), (80, 23)));
         // size() fallido (0,0): degradar, no pintar a ciegas
         assert!(!terminal_capaz(true, true, Some("xterm"), (0, 0)));
+    }
+
+    #[test]
+    fn tamano_env_respalda_cuando_el_ioctl_falla() {
+        assert_eq!(tamano_env(Some("100"), Some("40")), (100, 40));
+        assert_eq!(tamano_env(Some(" 80 "), Some("24")), (80, 24));
+        assert_eq!(tamano_env(Some("abc"), Some("40")), (0, 40), "basura ⇒ desconocido, no 0 útil");
+        assert_eq!(tamano_env(None, None), (0, 0));
+        // y el respaldo alimenta la misma decisión: 40 columnas degradan
+        assert!(!terminal_capaz(true, true, Some("xterm"), tamano_env(Some("40"), Some("10"))));
+        assert!(terminal_capaz(true, true, Some("xterm"), tamano_env(Some("90"), Some("30"))));
     }
 }
