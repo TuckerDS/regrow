@@ -224,8 +224,12 @@ fn usage() -> ! {
          \x20 --ssd-wear-ok      permitir regenerate sobre medio sólido (SSD/NVMe):\n\
          \x20                    reescribir páginas sanas desgasta la NAND sin beneficio\n\
          \x20 --sync L           durabilidad de las escrituras: off | checkpoint |\n\
-         \x20                    every | sector (descarga tras cada sector físico:\n\
-         \x20                    máxima presión remapeante). Default: every en\n\
+         \x20                    every | sector. `every` descarga tras cada escritura\n\
+         \x20                    en la unidad natural de la fase: sector en los modos\n\
+         \x20                    quirúrgicos, bloque de 256 sectores en regenerate.\n\
+         \x20                    `sector` descarga tras cada sector físico, incluso\n\
+         \x20                    dentro de un bloque: máxima presión remapeante, y\n\
+         \x20                    apaga la escritura bulk. Default: every en\n\
          \x20                    repair/refresh/regenerate/testwrite sobre medio;\n\
          \x20                    checkpoint en rescue (descarga SIEMPRE antes de\n\
          \x20                    comitar el mapfile)\n\
