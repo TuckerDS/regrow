@@ -6,6 +6,48 @@ y el versionado sigue [Semantic Versioning](https://semver.org/lang/es/).
 
 ## [Unreleased]
 
+### Added
+
+- El **barrido bulk previo es default en `scan`**: una pasada de lecturas por
+  bloques (1 syscall por cada 1024 sectores = 512 KiB) deja la lista corta de
+  zonas problemáticas y solo esas se cronometran sector a sector. `--no-prescan`
+  devuelve la pasada al ciclo sector a sector de siempre; `--bulk 128|256|512|1024`
+  fija el tamaño del bloque. Un bloque damnificado se degrada a sub-bloques de
+  128 sectores, que son los aislados uno a uno: el barrido grande no contamina
+  la medida de los retardos. En `repair`/`refresh` el barrido sigue siendo
+  opt-in (`--prescan`).
+- **Prefetch de lectura** en el barrido bulk: una hebra anticipa el bloque
+  siguiente por un lector propio mientras la pasada pinta y vigila el actual.
+  El cronómetro sigue cubriendo solo la lectura real del sector medido. Con
+  `--verify` (comprobación directa del firmware) la hebra queda apagada;
+  `--no-prefetch` la desactiva.
+- **Escaneo paralelo sobre medio sólido confirmado**: `--jobs N` (techo 4; sin
+  flag el motor usa 2) reparte el `scan` continuo en hebras sobre tramos
+  contiguos alineados al bloque bulk, y fusiona registros y contadores sin
+  cambiar el resultado de la pasada. El checkpoint solo avanza por el prefijo
+  común a todas las hebras. Degradaciones honestas: en medio mecánico o sin
+  confirmar se rechaza (varias hebras solo disputarían el cabezal) y fuera del
+  escaneo continuo —bisturí y los demás modos— la pasada es mono-hilo con aviso.
+- **Cola de registros ante cortes duros**: cada 1024 records *cerrados* se
+  vuelcan con descarga forzosa a `DISKn.journal`, de modo que un `kill -9` o un
+  apagón ya no se llevan toda la medida de una pasada en curso. La siguiente
+  pasada sobre la misma unidad la absorbe: los records recuperados se fusionan
+  con su registro y la cola se retira solo después de escribir el `.LOG`, con
+  aviso del número de records rescatados. Solo viajan records cerrados (nunca un
+  tramo en curso) y jamás se inventa un flag que el motor no midió.
+
+### Changed
+
+- `regenerate` acumula los sectores regenerados en un búfer alineado y los
+  vuelca en bloques de 256 sectores (128 KiB); la **verificación sigue sector a
+  sector** y un vuelco que falla degrada ese bloque a escritura por sector sin
+  descartar lo ya verificado. Consecuencia honesta: `--sync every` descarga ahora
+  por bloque, no por sector. `--sync sector` conserva la máxima presión remapeante
+  (descarga tras cada sector físico) y por eso apaga la escritura bulk.
+- En discos 4Kn/512e, caído un bloque físico, el motor no vuelve a pedir ese
+  bloque muerto para cada sector que contiene: pasa directo al tratamiento
+  sector a sector, y una relectura que tenga éxito reactiva el intento bulk.
+
 ### Fixed
 
 - `maps export` acepta la salida con `--out <archivo>` (la forma ya

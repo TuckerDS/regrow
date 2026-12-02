@@ -87,6 +87,10 @@ Versión **0.6.0** — en uso sobre operaciones de recuperación reales.
 | Registros `DISKn.LOG` + `disklist.cfg` con rotación `.001–.005` | |
 | Soporte de discos 4Kn (bloques de 4096 B) y 512e/512n | |
 | HDD vs SSD/NVMe: regenerar y battery sobre páginas sanas de un sólido consume ciclos de vida, bloqueado salvo `--ssd-wear-ok`; `testwrite` nunca corre sobre un dispositivo montado | |
+| **Barrido bulk por defecto en `scan`**: lecturas por bloques de 1024 sectores (512 KiB) con hebra de prefetch anticipada; `--bulk 128`, `256`, `512` o `1024`, `--no-prescan` y `--no-prefetch` devuelven el ciclo clásico sector a sector | |
+| `--jobs N`: escaneo continuo en paralelo (techo 4 hebras) **solo** en medio sólido confirmado; en mecánico o sin confirmar se rechaza, y fuera del escaneo continuo la pasada es mono-hilo con aviso | |
+| Cola `DISKn.journal`: los records cerrados se vuelcan cada 1024 con descarga forzosa, sobreviven a un corte duro o un apagón, y la siguiente pasada los absorbe con aviso | |
+| `regenerate` escribe en bloques de 256 sectores (128 KiB) con la verificación intacta sector a sector; `--sync sector` conserva la presión por sector físico | |
 
 ## Uso rápido
 
@@ -152,6 +156,41 @@ para que el binario no quede atado a la glibc de la máquina de build); quien no
 los tenga simplemente no genera ese binario. Requiere Rust 2021. No hay *crates*
 en `Cargo.toml`: el acceso de bajo nivel se hace con llamadas directas a la libc
 y a la API de Windows.
+
+La suite normal no toca discos ni mueve grandes volúmenes. El guardián del
+rendimiento del barrido sí: crea un banco sintético de 800 MiB y mide las tres
+rutas del escaneo. Se invoca a propósito, y se le puede señalar un banco ya
+creado con `REGROW_BENCH_BANK`:
+
+```bash
+cargo test -- --ignored banco_sintetico       # barrido bulk vs sector a sector vs paralelo
+REGROW_BENCH_BANK=/ruta/banco.raw cargo test -- --ignored banco_sintetico
+```
+
+## Rendimiento medido
+
+Banco sintético de 800 MiB (1 638 400 sectores) sobre un NVMe interno, builds release,
+el mismo harness para las dos versiones (cada corrida re-crea el banco; se reporta el
+mejor tiempo de 2–5 corridas). Comparado con 0.6.0:
+
+| ruta | 0.6.0 | ahora | |
+|---|---|---|---|
+| `scan` — lo que cada versión hace por defecto | 2,90 s | **0,20 s** | **14×** |
+| `scan` en su ruta bulk (`--prescan` de 128 sectores vs bloques de 1024 + prefetch) | 0,23 s | 0,20 s | 1,1× |
+| `scan --no-prescan` — la ruta que cronometra sector a sector | 2,90 s | 2,86 s | sin regresión |
+| `regenerate` a durabilidad igualada (`--sync off`) | 21,6 s | 15,5 s | 1,4× |
+| `regenerate` con la durabilidad que cada versión declara (`every`: 1 descarga por sector → 1 por bloque de 256 sectores; sobre 16 MiB) | 699,8 s | **3,1 s** | **226×** |
+| `regenerate --sync sector` — presión máxima, ambos sector a sector (16 MiB) | 693,6 s | 705,3 s | paridad |
+
+Lectura honesta de esas cifras: la mayor parte del salto de `regenerate` viene de
+descargar por bloque en lugar de por sector, que es justo lo que promete escribir en
+bloque. La escritura en bloques de 128 KiB con la verificación sector a sector intacta
+vale 1,3–1,4× a durabilidad igualada, y `--sync sector` sigue costando lo de antes
+porque conserva su semántica de sector físico. Las lecturas por sector de la fase de
+regeneración son las que producen las medidas de retardo y las banderas T/U/V/X, así
+que no se anticipan: ese es el techo honesto de este modo. El barrido bulk, en cambio,
+gana por recuento de llamadas: 1.600 lecturas de 512 KiB frente a 12.800 de 64 KiB o
+1.638.400 de 512 B sobre el mismo rango.
 
 ## Registros
 
