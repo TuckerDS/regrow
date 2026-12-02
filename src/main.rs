@@ -4280,6 +4280,17 @@ mod tests {
         dir
     }
 
+    /// Solo la sección de registros del log (hasta la primera línea en blanco).
+    /// Contar banderas sobre el texto completo es un error de medida: el pie
+    /// `Created=<asctime>` contiene `=T` los martes y los jueves (`Created=Tue`,
+    /// `Created=Thu`) y `=S` sábado y domingo, así el conteo dependía del día.
+    fn solo_registros(text: &str) -> String {
+        text.lines()
+            .take_while(|l| !l.trim().is_empty())
+            .collect::<Vec<&str>>()
+            .join("\r\n")
+    }
+
     #[test]
     fn testwrite_rango_completo_sin_sidecar_ni_permiso_queda_bloqueado() {
         let dir = tw_dir("full");
@@ -4611,7 +4622,7 @@ mod tests {
             "la pasada sigue declarando su propio rango:\n{text}"
         );
         assert!(
-            !text.contains("=L2") && text.matches("=L").count() == 1,
+            !text.contains("=L2") && solo_registros(&text).matches("=L").count() == 1,
             "absorber inventó un cierre:\n{text}"
         );
         assert!(!jp.exists(), "la cola se retira solo tras escribir el .LOG");
@@ -4641,7 +4652,7 @@ mod tests {
         let text = fs::read_to_string(dir.join("DISK32.LOG")).unwrap();
         assert!(text.contains("60=R2"), "se perdió el recuperado:\n{text}");
         assert!(
-            text.matches("=L").count() == 1 && text.contains("99=L1"),
+            solo_registros(&text).matches("=L").count() == 1 && text.contains("99=L1"),
             "el cierre histórico se movió o se inventó otro:\n{text}"
         );
         assert!(
@@ -4725,7 +4736,8 @@ mod tests {
             "el cierre perdió lo journalizado:\n{text}"
         );
         assert!(
-            text.matches("=T").count() == 1 && text.matches("=U").count() == 1,
+            solo_registros(&text).matches("=T").count() == 1
+                && solo_registros(&text).matches("=U").count() == 1,
             "la autoabsorción duplicó veredictos:\n{text}"
         );
         assert!(
@@ -4760,7 +4772,7 @@ mod tests {
         let text = fs::read_to_string(dir.join("DISK37.LOG")).unwrap();
         assert!(text.contains("10=B2"), "se perdió el corte duro:\n{text}");
         assert!(
-            text.matches("=T").count() == 1,
+            solo_registros(&text).matches("=T").count() == 1,
             "el veredicto propio quedó duplicado:\n{text}"
         );
         assert!(!jp.exists(), "la cola sigue ahí tras volcada");
