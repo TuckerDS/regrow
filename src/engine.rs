@@ -4505,4 +4505,158 @@ mod tests {
         );
         assert!(journaled.len() > 100, "el fixture debe producir records reales");
     }
+
+    // ---------- banco sintético: el guardián del rendimiento del barrido ----------
+    // No corre en la suite normal (es lento y mueve 800 MiB). Se invoca con
+    // `cargo test -- --ignored banco_sintetico`. Con `REGROW_BENCH_BANK` se
+    // señala un banco ya creado; sin esa variable se crea en `build/bench/`,
+    // que está fuera del versionado. Mide las tres rutas del barrido sobre el
+    // MISMO contenido y exige lo que el motor promete: barrido bulk al menos
+    // 2× sobre sector a sector, y escaneo paralelo muy por debajo de sector a
+    // sector. De paso verifica que las tres rutas registran lo mismo sobre un
+    // backend real (imagen de fichero), no solo sobre mocks.
+    const BENCH_SECTORS: u32 = 1_638_400; // 800 MiB
+
+    /// Ruta del banco: `REGROW_BENCH_BANK` o `build/bench/banco-800mb.raw`.
+    fn bench_bank_path() -> std::path::PathBuf {
+        if let Ok(p) = std::env::var("REGROW_BENCH_BANK") {
+            return std::path::PathBuf::from(p);
+        }
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("build")
+            .join("bench")
+            .join("banco-800mb.raw")
+    }
+
+    /// Crea el banco (o lo re-crea si el tamaño no cuadra) con un contenido
+    /// determinista: el mismo patrón en todas las corridas, para que dos
+    /// medidas sean comparables.
+    fn ensure_bench_bank(path: &std::path::Path, sectors: u32) {
+        use std::io::Write;
+        let want = sectors as u64 * SECTOR_SIZE as u64;
+        if let Ok(meta) = std::fs::metadata(path) {
+            if meta.len() == want {
+                return;
+            }
+        }
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).expect("no se pudo crear el directorio del banco");
+        }
+        const BLOCK: usize = 65_536;
+        let pattern: Vec<u8> = (0..BLOCK).map(|i| ((i * 167 + 31) % 251) as u8).collect();
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)
+            .expect("no se pudo crear el banco");
+        file.set_len(0).expect("no se pudo vaciar el banco");
+        let mut left = want;
+        while left > 0 {
+            let k = (left as usize).min(BLOCK);
+            file.write_all(&pattern[..k]).expect("no se pudo escribir el banco");
+            left -= k as u64;
+        }
+        let _ = file.sync_all();
+    }
+
+    /// Barrido completo del banco con estas opciones; devuelve el tiempo real
+    /// y el reporte (para comparar registros entre rutas).
+    fn bench_barrido(path: &std::path::Path, opts: &EngineOptions) -> (Duration, EngineReport) {
+        use crate::source::FileImage;
+        let t = Instant::now();
+        let rep = if opts.jobs > 1 {
+            let p = path.to_path_buf();
+            let factory = move || -> std::io::Result<Box<dyn SectorSource>> {
+                Ok(Box::new(FileImage::open_ro(&p).expect("no se pudo abrir el banco")))
+            };
+            scan_parallel(factory, opts, hooks_empty(), collect())
+        } else {
+            let mut src = FileImage::open_ro(path).expect("no se pudo abrir el banco");
+            run(&mut src, opts, hooks_empty(), collect())
+        };
+        assert_eq!(rep.error, None, "el barrido del banco reportó error");
+        assert!(!rep.aborted, "el barrido del banco se abortó sin motivo");
+        assert_eq!(
+            rep.stats.scanned,
+            (opts.end - opts.start) as u64,
+            "el barrido del banco no cubrió el rango"
+        );
+        (t.elapsed(), rep)
+    }
+
+    /// Dos barridos seguidos del mismo banco: se reporta el SEGUNDO, con el
+    /// contenido ya en caché de página — la comparación más dura para el bulk.
+    fn bench_barrido_dos_veces(
+        path: &std::path::Path,
+        opts: &EngineOptions,
+    ) -> (Duration, EngineReport) {
+        let _ = bench_barrido(path, opts);
+        bench_barrido(path, opts)
+    }
+
+    #[test]
+    #[ignore = "banco sintético de 800 MiB: cargo test -- --ignored banco_sintetico"]
+    fn banco_sintetico_barrido_bulk_y_paralelo_vs_sector() {
+        let bank = bench_bank_path();
+        ensure_bench_bank(&bank, BENCH_SECTORS);
+
+        // Sector a sector: sin barrido bulk (la única ruta que mide retardo).
+        let mut sin_barrido = EngineOptions::new(RunMode::Scan, 0, BENCH_SECTORS);
+        sin_barrido.prescan = false;
+        // Bulk: el barrido por defecto del CLI (bloques + prefetch), hebra única.
+        let mut bulk_opts = EngineOptions::new(RunMode::Scan, 0, BENCH_SECTORS);
+        bulk_opts.prescan = true;
+        // Paralelo: el techo del motor sobre ese mismo barrido bulk.
+        let mut par = bulk_opts.clone();
+        par.jobs = MAX_JOBS;
+
+        // Cada ruta corre dos veces y se reporta la segunda: la primera trae el
+        // banco a caché, así que la medida comparada es la más favorable al
+        // rival (sector a sector sobre fichero caliente).
+        let (t_sas, rep_sas) = bench_barrido_dos_veces(&bank, &sin_barrido);
+        let (t_bulk, rep_bulk) = bench_barrido_dos_veces(&bank, &bulk_opts);
+        let (t_par, rep_par) = bench_barrido_dos_veces(&bank, &par);
+        let (sas, bulk, par) = (t_sas.as_secs_f64(), t_bulk.as_secs_f64(), t_par.as_secs_f64());
+        eprintln!(
+            "banco {BENCH_SECTORS} sectores: sector a sector {sas:.2} s · bulk {bulk:.2} s · paralelo×{} {par:.2} s (bulk {:.1}× · paralelo {:.1}×)",
+            MAX_JOBS,
+            sas / bulk,
+            sas / par
+        );
+
+        // Un banco íntegro se registra `S` … `L` y ninguna ruta debe declararlo
+        // malo ni recuperado. Las banderas de latencia (T/U/V/X) NO se comparan:
+        // sobre un fichero real dependen de la caché de la página y fluctúan.
+        for (ruta, rep) in [("sector a sector", &rep_sas), ("bulk", &rep_bulk), ("paralelo", &rep_par)] {
+            let bordes: Vec<(u32, char, u32)> = rep
+                .records
+                .iter()
+                .filter(|r| matches!(r.flag, Flag::S | Flag::L))
+                .map(|r| (r.sector, r.flag.char(), r.run))
+                .collect();
+            assert_eq!(
+                bordes,
+                vec![(0, 'S', 1), (BENCH_SECTORS - 1, 'L', 1)],
+                "{ruta} no registró los bordes S … L del banco"
+            );
+            let tocados: Vec<(u32, char, u32)> = rep
+                .records
+                .iter()
+                .filter(|r| matches!(r.flag, Flag::B | Flag::R))
+                .map(|r| (r.sector, r.flag.char(), r.run))
+                .collect();
+            assert!(tocados.is_empty(), "{ruta} declaró malo o recuperado un banco sano: {tocados:?}");
+        }
+
+        assert!(
+            t_bulk * 2 <= t_sas,
+            "el barrido bulk debe dar al menos 2× sobre sector a sector: {bulk:.2} s vs {sas:.2} s"
+        );
+        assert!(
+            t_par * 4 <= t_sas,
+            "el escaneo paralelo debe quedar muy por debajo de sector a sector: {par:.2} s vs {sas:.2} s"
+        );
+    }
 }
