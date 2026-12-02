@@ -30,6 +30,7 @@ mod fsops;
 mod log;
 mod mapfile;
 mod mapops;
+mod menucore;
 mod menu;
 mod recover;
 mod rescue;

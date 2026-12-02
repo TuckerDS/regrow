@@ -16,7 +16,7 @@ use std::process::ExitCode;
 
 use crate::engine::RunMode;
 use crate::log::{Flag, DiskLog, PanelStats, Record};
-use crate::source::{list_native_disks, FileImage, MediaKind, NativeDisk, RawDisk, SectorSource};
+use crate::source::{list_native_disks, MediaKind, NativeDisk, RawDisk, SectorSource};
 use crate::state::{
     load_pending, list_pending, resume_note, resume_plan, state_path, Checkpoint, ResumePlan,
 };
@@ -29,39 +29,11 @@ pub const SECTORS_PER_MB: u64 = 1048576 / 512; // 2048
 /// Celdas del mapa visual de una unidad.
 const MAP_CELLS: usize = 0x208;
 
-/// Destino de sectores crudos elegido (por argumento o pregunta interactiva).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Target {
-    Raw(PathBuf),
-    Image(PathBuf),
-}
-
-impl Target {
-    fn open(&self, write: bool) -> io::Result<(String, Box<dyn SectorSource>)> {
-        match self {
-            Target::Raw(p) => {
-                let d = RawDisk::open(p, write)?;
-                Ok((p.display().to_string(), Box::new(d)))
-            }
-            Target::Image(p) => {
-                let f = if write {
-                    FileImage::open_rw(p)?
-                } else {
-                    FileImage::open_ro(p)?
-                };
-                Ok((p.display().to_string(), Box::new(f)))
-            }
-        }
-    }
-
-    /// Ruta de dispositivo si el destino es crudo (para smartctl).
-    fn raw_path(&self) -> Option<PathBuf> {
-        match self {
-            Target::Raw(p) => Some(p.clone()),
-            Target::Image(_) => None,
-        }
-    }
-}
+/// Destino de sectores crudos elegido (por argumento o pregunta interactiva):
+/// el enum vive en `menucore::model` (spec 006) y aquí solo se usa.
+use crate::menucore::model::{
+    parse_objective as parse_target, raw_unit_number, Objective as Target,
+};
 
 /// Resuelve la entrada de unidad: índice de la lista mostrada (1..len),
 /// número de disco crudo, ruta explícita o imagen de archivo.
@@ -73,22 +45,6 @@ fn resolve_unit(line: &str, disks: &[NativeDisk]) -> Option<Target> {
         }
     }
     parse_target(s)
-}
-
-/// Número solo → disco crudo nativo; /dev/… o \\.\… → crudo explícito;
-/// cualquier otra cosa → imagen de archivo.
-fn parse_target(line: &str) -> Option<Target> {
-    let s = line.trim();
-    if s.is_empty() {
-        return None;
-    }
-    if let Ok(n) = s.parse::<u32>() {
-        return Some(Target::Raw(PathBuf::from(RawDisk::native_name(n))));
-    }
-    if s.starts_with("/dev/") || s.starts_with("\\\\.\\") || s.starts_with("\\\\?\\") {
-        return Some(Target::Raw(PathBuf::from(s)));
-    }
-    Some(Target::Image(PathBuf::from(s)))
 }
 
 /// Sector dado como número o Mb con sufijo M/m (×2048); saturado al total.
@@ -174,27 +130,6 @@ fn format_size(sectors: u64) -> String {
     } else {
         format!("{} Gb", mb >> 10)
     }
-}
-
-/// Número de unidad crudo a partir del nombre del nodo :
-/// `rdiskN` y `PhysicalDriveN` usan el número directamente; `/dev/sdX`
-/// (Linux, letra = índice como genera `native_name`) por la letra. None si
-/// no se reconoce (el menú deja el id por defecto; `--id` lo fija).
-pub(crate) fn raw_unit_number(path: &Path) -> Option<u32> {
-    let name = path.file_name()?.to_str()?;
-    if let Some(rest) = name.strip_prefix("rdisk") {
-        return rest.parse::<u32>().ok();
-    }
-    if let Some(rest) = name.strip_prefix("PhysicalDrive") {
-        return rest.parse::<u32>().ok();
-    }
-    if let Some(rest) = name.strip_prefix("sd") {
-        let b = rest.as_bytes();
-        if b.len() == 1 && b[0].is_ascii_lowercase() {
-            return Some((b[0] - b'a') as u32);
-        }
-    }
-    None
 }
 
 pub fn run(o: &CommonOpts) -> ExitCode {
