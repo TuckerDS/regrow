@@ -369,6 +369,49 @@ pub fn effective_options(
     rows
 }
 
+/// Contexto que decide la puerta (no la acción): qué existe YA en el mundo.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct ConfirmCtx {
+    /// la imagen destino de rescue ya existe ⇒ hay que preguntar sobrescritura
+    pub destino_existe: bool,
+}
+
+/// Lo que hay que conseguir ANTES de ejecutar una acción (flujo §2). Ninguna
+/// acción destructiva se lanza sin su puerta, y ninguna puerta se inventa.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Confirmacion {
+    /// se ejecuta directo (no hay nada que confirmar)
+    Ninguna,
+    /// hay advertencias que LEER en el panel, pero nada que teclear
+    Advertencias,
+    /// teclear la palabra (española o inglesa) antes de ejecutar
+    Palabra { es: &'static str, en: &'static str },
+    /// pregunta sí/no de sobrescritura del destino
+    Sobrescribir,
+}
+
+pub fn confirmacion_requerida(a: Action, ctx: &ConfirmCtx) -> Confirmacion {
+    use Confirmacion::*;
+    match a {
+        // †: destructive hasta el punto de pedir una palabra escrita
+        Action::Clone => Palabra { es: "COPIAR", en: "COPY" },
+        Action::Testwrite => Palabra { es: "ESCRIBIR", en: "WRITE" },
+        Action::Sanitize => Palabra { es: "BORRAR", en: "ERASE" },
+        // rescue: la pregunta de sobrescritura SOLO si el destino ya existe
+        // (no se pregunta por algo que todavía no está)
+        Action::Rescue => {
+            if ctx.destino_existe {
+                Sobrescribir
+            } else {
+                Advertencias
+            }
+        }
+        // regen-rango: las advertencias del original se LEEN en el panel; no hay palabra
+        Action::Regenerate => Advertencias,
+        _ => Ninguna,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

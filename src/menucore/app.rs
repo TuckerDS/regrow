@@ -15,7 +15,7 @@
 // hasta entonces solo la ejercitan los tests.
 #![allow(dead_code)]
 
-use super::model::MediaInfo;
+use super::model::{confirmacion_requerida, Confirmacion, ConfirmCtx, MediaInfo};
 
 use crate::engine::RunMode;
 
@@ -56,11 +56,10 @@ impl Action {
 
     /// Palabra † exigida ANTES de ejecutar (flujo §2) y su equivalente
     /// inglés; la interfaz acepta cualquiera de las dos, en cualquier caso.
+    /// La decisión vive en `confirmacion_requerida`: aquí solo se lee la palabra.
     pub fn gate_word(&self) -> Option<(&'static str, &'static str)> {
-        match self {
-            Action::Clone => Some(("COPIAR", "COPY")),
-            Action::Testwrite => Some(("ESCRIBIR", "WRITE")),
-            Action::Sanitize => Some(("BORRAR", "ERASE")),
+        match confirmacion_requerida(*self, &ConfirmCtx::default()) {
+            Confirmacion::Palabra { es, en } => Some((es, en)),
             _ => None,
         }
     }
@@ -425,17 +424,20 @@ impl AppState {
                 _ => Transition::Nada,
             },
             Launch(a) => match key {
-                Key::Enter => match a.gate_word() {
-                    Some((es, en)) => {
+                Key::Enter => match confirmacion_requerida(
+                    a,
+                    &ConfirmCtx {
+                        destino_existe: self.destino_rescue_existe,
+                    },
+                ) {
+                    Confirmacion::Palabra { es, en } => {
                         self.confirmacion = Some((a, es, en));
                         Transition::PedirPalabra { accion: a, es, en }
                     }
-                    None if a == Action::Rescue && self.destino_rescue_existe => {
-                        Transition::PedirSobreescritura(a)
-                    }
-                    // regen-rango y el resto: las advertencias se LEEN en el
-                    // panel; no hay palabra que teclear (no son †)
-                    None => self.lanzar(a),
+                    Confirmacion::Sobrescribir => Transition::PedirSobreescritura(a),
+                    // advertencias (regen-rango, rescue nuevo) y el resto: se LEEN
+                    // en el panel; no hay palabra que teclear
+                    _ => self.lanzar(a),
                 },
                 Key::Esc => {
                     self.confirmacion = None;
@@ -984,5 +986,70 @@ mod tests {
         assert_eq!(a.next(Key::Esc), Transition::TerminarCheckpoint);
         assert_eq!(a.screen, Screen::HomeSimple);
         assert_eq!(a.next(Key::Num(0)), Transition::Salir);
+    }
+
+    // ---------- T11: puertas † (confirmación escrita) ----------
+
+    #[test]
+    fn confirmacion_requerida_tabla_de_puertas() {
+        use crate::menucore::model::Confirmacion::{Advertencias, Ninguna, Palabra, Sobrescribir};
+        use crate::menucore::model::{confirmacion_requerida as cr, ConfirmCtx};
+        let sin = ConfirmCtx::default();
+        let con_destino = ConfirmCtx { destino_existe: true };
+
+        assert_eq!(cr(Action::Clone, &sin), Palabra { es: "COPIAR", en: "COPY" });
+        assert_eq!(cr(Action::Testwrite, &sin), Palabra { es: "ESCRIBIR", en: "WRITE" });
+        assert_eq!(cr(Action::Sanitize, &sin), Palabra { es: "BORRAR", en: "ERASE" });
+        // rescue: la pregunta SOLO si la imagen destino ya existe
+        assert_eq!(cr(Action::Rescue, &sin), Advertencias, "destino nuevo: advertencias, sin pregunta");
+        assert_eq!(cr(Action::Rescue, &con_destino), Sobrescribir);
+        // regen-rango: las advertencias del original, sin palabra que teclear
+        assert_eq!(cr(Action::Regenerate, &sin), Advertencias);
+        // lo no destructivo no tiene puerta
+        for a in [
+            Action::Scan,
+            Action::Repair,
+            Action::Refresh,
+            Action::Reanudar,
+            Action::Recover,
+            Action::Prescan,
+            Action::Speedtest,
+            Action::Surfmap,
+        ] {
+            assert_eq!(cr(a, &sin), Ninguna, "{a:?} no debe pedir nada");
+        }
+    }
+
+    #[test]
+    fn palabra_erronea_no_ejecuta_la_correcta_si() {
+        let mut a = app();
+        a.screen = Screen::Launch(Action::Testwrite);
+        assert_eq!(
+            a.next(Key::Enter),
+            Transition::PedirPalabra { accion: Action::Testwrite, es: "ESCRIBIR", en: "WRITE" }
+        );
+        // discrepancia ⇒ puerta cerrada (no ejecuta, no escribe, no pierde la sesión)
+        assert_eq!(a.confirmar("ESCRIBIRX"), Transition::Nada);
+        assert_eq!(a.confirmar("escríbo"), Transition::Nada);
+        assert_eq!(a.confirmar(""), Transition::Nada);
+        assert_eq!(a.ejecutando, None, "una palabra que no coincide jamás ejecuta");
+        // la palabra válida en cualquiera de los dos idiomas y en cualquier caso
+        assert_eq!(a.confirmar(" Escribir "), Transition::Ejecutar(Action::Testwrite));
+        assert_eq!(a.confirmacion, None, "la puerta ya no está pendiente");
+        assert_eq!(a.ejecutando, Some(Action::Testwrite));
+
+        // rescue con destino existente: pregunta de sobrescritura, no palabra
+        let mut b = app();
+        b.destino_rescue_existe = true;
+        b.screen = Screen::Launch(Action::Rescue);
+        assert_eq!(b.next(Key::Enter), Transition::PedirSobreescritura(Action::Rescue));
+        assert_eq!(b.confirmar_sobreescritura(false), Transition::Nada);
+        assert_eq!(b.ejecutando, None, "un «no» no sobrescribe nada");
+        assert_eq!(b.confirmar_sobreescritura(true), Transition::Ejecutar(Action::Rescue));
+
+        // rescue sin destino: se lanza directo (las advertencias se LEEN, no se teclean)
+        let mut c = app();
+        c.screen = Screen::Launch(Action::Rescue);
+        assert_eq!(c.next(Key::Enter), Transition::Ejecutar(Action::Rescue));
     }
 }

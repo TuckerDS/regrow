@@ -310,6 +310,57 @@ pub fn mode_of_action(a: Action, cp: Option<&Checkpoint>) -> Option<RunMode> {
 /// Panel de lanzamiento: objetivo, ajuste que REALMENTE se aplica (con los
 /// motivos de cada puerta) y cómo ejecutar. Las advertencias fuertes de cada
 /// modo se muestran aquí, igual que en el menú 0.7.0.
+/// Ficha del objetivo activo, para las decisiones puras del modelo.
+fn ficha(ctx: &Ctx) -> model::MediaInfo {
+    model::MediaInfo {
+        objective: ctx.target.clone(),
+        path: ctx.target.path().clone(),
+        label: ctx
+            .target
+            .path()
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| ctx.target.path().display().to_string()),
+        sectors: Some(ctx.total as u64),
+        media: ctx.media,
+        resumable: ctx.pending.is_some(),
+    }
+}
+
+/// El ajuste declarado en el panel se superpone a lo que fijó la CLI (la CLI
+/// manda, como siempre): así `effective_options` ve los MISMO valores que
+/// verá el motor al ejecutar.
+fn opts_efectivos(o: &CommonOpts, a: &super::app::Ajuste) -> CommonOpts {
+    let mut v = o.clone();
+    v.bulk = o.bulk.or(Some(a.bulk));
+    if !a.prefetch {
+        v.no_prefetch = true;
+    }
+    v.jobs = o.jobs.or(a.jobs);
+    v.verify = o.verify || a.verify;
+    v.sync = o.sync.or(match a.sync_on {
+        Some(true) => Some(crate::engine::SyncLevel::Every),
+        Some(false) => Some(crate::engine::SyncLevel::Off),
+        None => None,
+    });
+    v
+}
+
+/// Fila del panel: marca de puerta apagada + clave alineada + valor + motivo.
+/// El motivo NUNCA se recorta aquí: el frame lo envuelve (jamás trunca un
+/// motivo de puerta).
+fn ajuste_row(r: &model::OptRow) -> String {
+    let mut key: String = r.clave.chars().collect();
+    while key.chars().count() < 18 {
+        key.push(' ');
+    }
+    if r.disponible {
+        format!("  {} {} · {}", key, r.valor, r.motivo)
+    } else {
+        format!("✗ {} {} · {}", key, r.valor, r.motivo)
+    }
+}
+
 pub fn launch_lines(state: &AppState, ctx: &Ctx, o: &CommonOpts, a: Action) -> Vec<String> {
     let mut v = Vec::new();
     v.push(format!(
@@ -320,31 +371,12 @@ pub fn launch_lines(state: &AppState, ctx: &Ctx, o: &CommonOpts, a: Action) -> V
     ));
     v.push(String::new());
     v.push("Ajuste que SE APLICA realmente a esta pasada:".into());
-    v.push(format!(
-        "  barrido bulk       {} sectores/lectura (128/256/512/1024)",
-        o.bulk.unwrap_or(state.ajuste.bulk)
-    ));
-    v.push(format!(
-        "  prefetch           {} (en barrido secuencial sano no aporta)",
-        if o.no_prefetch { "OFF" } else { "ON" }
-    ));
-    match ctx.media {
-        MediaKind::Ssd => v.push(format!(
-            "  paralelismo jobs   {} · sólido DETECTADO (techo 4; sin flag el motor usa 2)",
-            o.jobs.map(|j| j.to_string()).unwrap_or_else(|| "2".into())
-        )),
-        MediaKind::Hdd => v.push("  paralelismo jobs   OFF · medio mecánico (varias hebras solo disputan el cabezal)".into()),
-        MediaKind::Unknown => v.push("  paralelismo jobs   OFF · sólido no DETECTADO (la puerta es del motor, no de la interfaz)".into()),
+    // Una sola fuente: las filas son las decisiones del motor (RF-4/RF-5).
+    if let Some(mode) = mode_of_action(a, ctx.pending.as_ref()) {
+        for r in model::effective_options(a, &ficha(ctx), &opts_efectivos(o, &state.ajuste), mode, false) {
+            v.push(ajuste_row(&r));
+        }
     }
-    v.push("  durabilidad        fsync al cerrar mapa y estado (garantía del motor, siempre)".into());
-    v.push(format!(
-        "  verificación       {} (degrada honestamente si el medio no la expone)",
-        if o.verify { "ON" } else { "OFF" }
-    ));
-    v.push(format!(
-        "  prescan            {} por defecto en escaneo",
-        if o.no_prescan { "OFF (--no-prescan)" } else { "ON" }
-    ));
     match a {
         Action::Refresh => {
             v.push(String::new());
@@ -365,13 +397,28 @@ pub fn launch_lines(state: &AppState, ctx: &Ctx, o: &CommonOpts, a: Action) -> V
             v.push("Discrimina ilegibles (B), ruta de escritura mala (W) y sectores marginales (M):".into());
             v.push("escriben y restauran bien, pero fallan con algún patrón — sanos hoy, sospechosos mañana.".into());
             v.push("Nunca corre sobre un disco montado; los ilegibles no se escriben sin --allow-data-loss.".into());
-            v.push("(†: para ejecutar hay que teclear la palabra ESCRIBIR)".into());
         }
         Action::Reanudar => {
             if let Some(cp) = &ctx.pending {
                 v.push(String::new());
                 v.push(format!("Reanudando: {}", resume_note(cp)));
             }
+        }
+        _ => {}
+    }
+    // La puerta se anuncia con su propia decisión: palabra † o pregunta de
+    // sobrescritura (regen-rango y rescue nuevo solo tienen advertencias).
+    match model::confirmacion_requerida(
+        a,
+        &model::ConfirmCtx {
+            destino_existe: state.destino_rescue_existe,
+        },
+    ) {
+        model::Confirmacion::Palabra { es, en } => {
+            v.push(format!("(†: para ejecutar hay que teclear {es} o {en})"));
+        }
+        model::Confirmacion::Sobrescribir => {
+            v.push("La imagen destino ya existe: al ejecutar preguntará si sobrescribir.".into());
         }
         _ => {}
     }
@@ -1614,6 +1661,99 @@ mod tests {
         fs::remove_dir_all(&dir).ok();
     }
 
+    // ---------- T11: el panel muestra los ajustes EFECTIVOS y su puerta ----------
+
+    fn ctx_imagen(dir: &PathBuf, name: &str, sectors: usize) -> (PathBuf, Ctx) {
+        let img = dir.join(name);
+        fs::write(&img, vec![0xA5u8; sectors * 512]).unwrap();
+        let ctx = Ctx {
+            target: Objective::Image(img.clone()),
+            total: sectors as u32,
+            media: MediaKind::Unknown,
+            dev_path: None,
+            pending: None,
+        };
+        (img, ctx)
+    }
+
+    fn linea_de<'a>(lines: &'a [String], clave: &str) -> &'a str {
+        lines
+            .iter()
+            .find(|l| l.contains(clave))
+            .unwrap_or_else(|| panic!("el panel no tiene la fila {clave}: {lines:#?}"))
+            .as_str()
+    }
+
+    #[test]
+    fn panel_de_lanzamiento_con_los_ajustes_efectivos_del_motor() {
+        let dir = temp_dir("panel_scan");
+        let (_, ctx) = ctx_imagen(&dir, "img.raw", 8);
+        let o = opts(dir.join("img.raw"), &dir, 77);
+        let state = AppState::nuevo(vec![], vec![]);
+        let v = launch_lines(&state, &ctx, &o, Action::Scan);
+        assert!(v.iter().any(|l| l.contains("Ajuste que SE APLICA")));
+        // cada ajuste del motor aparece con su valor y su motivo
+        for clave in [
+            "barrido bulk",
+            "prefetch",
+            "paralelismo jobs",
+            "durabilidad",
+            "verificación",
+            "comparación",
+            "prescan",
+        ] {
+            let l = linea_de(&v, clave);
+            assert!(!l.trim().is_empty());
+        }
+        // jobs apagado en imagen (medio sin confirmar) ⇒ marcado y con motivo
+        let j = linea_de(&v, "paralelismo jobs");
+        assert!(j.starts_with('✗'), "puerta apagada marcada: {j}");
+        assert!(j.contains("no DETECTADO"), "el panel dice por qué: {j}");
+        // scan: la verificación y la comparación tampoco aplican
+        assert!(linea_de(&v, "verificación").starts_with('✗'));
+        assert!(linea_de(&v, "comparación").starts_with('✗'));
+        // prescan ON en scan
+        let p = linea_de(&v, "prescan");
+        assert!(p.starts_with(' '), "ajuste activo sin marca: {p}");
+        assert!(p.contains("ON"), "{p}");
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn panel_de_lanzamiento_decla_su_puerta_o_sus_advertencias() {
+        let dir = temp_dir("panel_gate");
+        let (_, ctx) = ctx_imagen(&dir, "img.raw", 8);
+        let o = opts(dir.join("img.raw"), &dir, 78);
+        let state = AppState::nuevo(vec![], vec![]);
+
+        // battery: el panel dice qué palabra hay que teclear
+        let v = launch_lines(&state, &ctx, &o, Action::Testwrite);
+        let txt = v.join("\n");
+        assert!(txt.contains("ESCRIBIR"), "la puerta † se anuncia: {txt}");
+        // regenerar: advertencias del original, y NO una palabra que teclear
+        let v = launch_lines(&state, &ctx, &o, Action::Regenerate);
+        let txt = v.join("\n");
+        assert!(txt.contains("Regenerar todos los sectores"), "{txt}");
+        assert!(!txt.contains('†'), "regen-rango no tiene palabra: {txt}");
+        assert!(!txt.contains("ESCRIBIR"));
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn menu_battery_palabra_erronea_no_ejecuta() {
+        // paridad con la CLI: escribir MAL la palabra ⇒ la acción no se ejecuta
+        let dir = temp_dir("battery_err");
+        let img = dir.join("img.raw");
+        fs::write(&img, vec![0xA5u8; 8 * 512]).unwrap();
+        let o = opts(img.clone(), &dir, 79);
+        // experto · medio · battery · Enter (ejecutar) · palabra mal · salir
+        let code = run_cursor(std::io::Cursor::new(b"9\n5\n3\n\nESCRIBIRR\nq\n"), &o);
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert_eq!(fs::read(&img).unwrap(), vec![0xA5u8; 8 * 512], "la battery no tocó el medio");
+        assert!(!o.log_dir.join("DISK79.LOG").exists(), "sin pasada no hay log");
+        fs::remove_dir_all(&dir).ok();
+    }
+
     #[test]
     fn key_from_line_tabla() {
         assert_eq!(key_from_line(""), Key::Enter);
@@ -1625,8 +1765,7 @@ mod tests {
     }
 
     #[test]
-    fn filas_de_pantalla_contienen_sus_claves() {
-        // el renderer vivo pinta estas mismas filas: si una cambia de sitio,
+    fn filas_de_pantalla_contienen_sus_claves() {        // el renderer vivo pinta estas mismas filas: si una cambia de sitio,
         // este test lo detecta (títulos canónicos del flujo)
         assert_eq!(home_simple_lines()[0], "MENÚ SIMPLE");
         assert_eq!(home_expert_lines()[0], "MENÚ EXPERTO");
