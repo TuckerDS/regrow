@@ -4482,7 +4482,6 @@ mod tests {
         assert_eq!(parse_common(&s(&["x.raw", "--jobs", "3"])).jobs, Some(3));
     }
 
-    #[test]
     /// El flag --lang se acepta (es/en, case-insensitive) y queda en CommonOpts;
     /// sin flag, None (el idioma se resolverá por entorno).
     #[test]
@@ -4495,6 +4494,7 @@ mod tests {
         assert_eq!(o3.lang, None);
     }
 
+    #[test]
     fn jobs_rechaza_medio_sin_confirmar_y_no_toca_nada() {
         let dir = tw_dir("jobs_reject");
         let img = fixture_image(&dir, 64);
