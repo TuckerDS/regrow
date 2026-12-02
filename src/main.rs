@@ -2128,7 +2128,9 @@ fn cli_prescan(o: &CommonOpts) -> ExitCode {
         }
         records.sort_by_key(|r| (r.sector, r.flag.char()));
         let unit = o.id;
-        write_chain(o, unit, records, src.sector_count());
+        // Esta orden no journaliza durante su pasada: cualquier cola que haya
+        // en el disco es de una anterior, así que se lee aquí mismo.
+        write_chain(o, unit, records, src.sector_count(), cola_previa(o, unit));
     }
     ExitCode::SUCCESS
 }
@@ -2722,8 +2724,44 @@ fn live_rows(
     ]
 }
 
+/// Qué dejó una pasada anterior en la cola de resistencia `DISKn.journal`.
+/// La cola se lee al ABRIR la pasada, nunca al escribir su `.LOG`: leída al
+/// final, la pasada se absorbería a sí misma y le contaría al operador sus
+/// propios records como si vinieran de un corte duro.
+enum Cola {
+    /// No había archivo: lo que la pasada journalice es suyo y vive en su `.LOG`.
+    Ninguna,
+    /// Veredictos de un corte duro previo; se retira la cola al escribir el `.LOG`.
+    Leida(Vec<Record>),
+    /// Hay archivo pero no se pudo leer: se CONSERVA, la resistencia no puede
+    /// depender de que la lectura haya salido bien.
+    NoLeible,
+}
+
+/// Lee la cola que una pasada anterior pudo dejar sin volcar.
+fn cola_previa(o: &CommonOpts, unit: u32) -> Cola {
+    let journal = log::LogJournal::new(log::LogJournal::journal_path(&o.log_dir, unit));
+    if !journal.exists() {
+        return Cola::Ninguna;
+    }
+    match journal.read_records() {
+        Ok(v) => Cola::Leida(v),
+        Err(e) => {
+            eprintln!("aviso: no se pudo leer {}: {e}", journal.path().display());
+            Cola::NoLeible
+        }
+    }
+}
+
 /// Escribe la cadena de registros completa (rotación + merge + disklist).
-fn write_chain(o: &CommonOpts, unit: u32, records: Vec<Record>, sectors: u64) {
+/// Retorna cuántos records absorbió de una cola de corte duro previo.
+fn write_chain(
+    o: &CommonOpts,
+    unit: u32,
+    records: Vec<Record>,
+    sectors: u64,
+    cola: Cola,
+) -> usize {
     let disk_line = format_disk_line(unit, sectors);
     let created = format!(
         "Created={}",
@@ -2747,16 +2785,12 @@ fn write_chain(o: &CommonOpts, unit: u32, records: Vec<Record>, sectors: u64) {
     // hoy (un journal no tiene marcas `S`/`L`, así que NO puede pasar por
     // `merge_logs`: ese necesitaría el span del pase y descartaría lo recuperado).
     let journal = log::LogJournal::new(log::LogJournal::journal_path(&o.log_dir, unit));
-    let recovered = if !journal.exists() {
-        Vec::new() // sin cola no hay nada que absorber
-    } else {
-        match journal.read_records() {
-            Ok(v) => v,
-            Err(e) => {
-                eprintln!("aviso: no se pudo leer {}: {e}", journal.path().display());
-                Vec::new()
-            }
-        }
+    // `retirable` se decide ANTES de mover la cola: un journal que no pudimos
+    // leer no se borra.
+    let retirable = !matches!(cola, Cola::NoLeible);
+    let recovered = match cola {
+        Cola::Leida(v) => v,
+        _ => Vec::new(),
     };
     let mut absorbed = false;
     if o.merge || o.resume {
@@ -2791,22 +2825,25 @@ fn write_chain(o: &CommonOpts, unit: u32, records: Vec<Record>, sectors: u64) {
     }
     if let Err(e) = rotate_log_chain(&log_path, 5) {
         eprintln!("error rotando cadena de logs: {e}");
-        return;
+        return 0;
     }
     if let Err(e) = write_log(&log_path, &new_log) {
         eprintln!("error escribiendo {}: {e}", log_path.display());
-        return;
+        return 0;
     }
     // La cola ya está representada en el `.LOG`: se retira. Si la escritura
     // falló arriba, este punto no se alcanza y lo medido sobrevive en el journal.
-    if let Err(e) = journal.remove() {
-        eprintln!("aviso: no se pudo retirar {}: {e}", journal.path().display());
+    if retirable {
+        if let Err(e) = journal.remove() {
+            eprintln!("aviso: no se pudo retirar {}: {e}", journal.path().display());
+        }
     }
     if let Err(e) = update_disklist(&o.log_dir.join("disklist.cfg"), unit, sectors) {
         eprintln!("error actualizando disklist.cfg: {e}");
-        return;
+        return 0;
     }
     println!("log escrito: {}", log_path.display());
+    recovered.len()
 }
 
 /// Ejecuta el motor y produce resumen + cadena de registros + checkpoint.
@@ -3134,6 +3171,15 @@ pub(crate) fn process_run(
     // ~250 B cada POLL_SECTORS (8192 sectores ≈ 4 MB leídos).
     let sp = state_path(&o.log_dir, o.id);
     let unit = o.id;
+
+    // Cola de resistencia dejada por una pasada anterior: se lee ANTES de arrancar
+    // la de hoy. Leída al final (dentro de write_chain), la pasada absorbería sus
+    // propios records y los contaría al operador como un corte duro que no ocurrió.
+    let cola = if o.no_log {
+        Cola::Ninguna
+    } else {
+        cola_previa(o, unit)
+    };
 
     let t_start = Instant::now();
 
@@ -3491,7 +3537,7 @@ pub(crate) fn process_run(
         // incrementalmente). La reanudación con `--merge`/`--resume` fusiona
         // los flags sobre la cadena.
         if !o.no_log {
-            write_chain(o, unit, report.records.clone(), src.sector_count());
+            write_chain(o, unit, report.records.clone(), src.sector_count(), cola);
         }
         say(format!(
             "PASE ABORTADO en sector {}. Guardado checkpoint: {} — reanuda con --resume o eligiendo esta unidad en el menú.",
@@ -3508,7 +3554,7 @@ pub(crate) fn process_run(
     }
 
     if !o.no_log {
-        write_chain(o, unit, report.records.clone(), src.sector_count());
+        write_chain(o, unit, report.records.clone(), src.sector_count(), cola);
     }
 
     // Pasada completa: el checkpoint ya no hace falta.
@@ -3997,6 +4043,7 @@ mod tests {
                 },
             ],
             100,
+            Cola::Ninguna,
         );
         let t = fs::read_to_string(dir.join("DISK5.LOG")).unwrap();
         assert!(t.contains("0=S1"), "log parcial: {t}");
@@ -4025,6 +4072,7 @@ mod tests {
                 },
             ],
             100,
+            Cola::Ninguna,
         );
         let t2 = fs::read_to_string(dir.join("DISK5.LOG")).unwrap();
         assert!(t2.contains("10=B2"), "merge conserva el flag de la pasada cortada: {t2}");
@@ -4498,7 +4546,8 @@ mod tests {
         let o = opts(&dir, 31, false);
         let jp = log::LogJournal::journal_path(&dir, 31);
         fs::write(&jp, b"10=B2\r\n30=R1\r\n").unwrap();
-        write_chain(&o, 31, vec![rec(0, Flag::S, 1), rec(63, Flag::L, 1)], 64);
+        // La cola se captura al abrir la pasada, como hace process_run.
+        write_chain(&o, 31, vec![rec(0, Flag::S, 1), rec(63, Flag::L, 1)], 64, cola_previa(&o, 31));
         let text = fs::read_to_string(dir.join("DISK31.LOG")).unwrap();
         assert!(text.contains("10=B2"), "se perdió lo recuperado:\n{text}");
         assert!(text.contains("30=R1"), "se perdió el recuperado:\n{text}");
@@ -4526,13 +4575,14 @@ mod tests {
             32,
             vec![rec(0, Flag::S, 1), rec(5, Flag::B, 5), rec(99, Flag::L, 1)],
             100,
+            Cola::Ninguna,
         );
         // Corte duro de una pasada intermedia: solo quedó su cola.
         let jp = log::LogJournal::journal_path(&dir, 32);
         fs::write(&jp, b"5=B3\r\n60=R2\r\n").unwrap();
         // Pasada 3 reanudada (merge): barrido limpio del mismo rango.
         let om = opts(&dir, 32, true);
-        write_chain(&om, 32, vec![rec(0, Flag::S, 1), rec(99, Flag::L, 1)], 100);
+        write_chain(&om, 32, vec![rec(0, Flag::S, 1), rec(99, Flag::L, 1)], 100, cola_previa(&om, 32));
         let text = fs::read_to_string(dir.join("DISK32.LOG")).unwrap();
         assert!(text.contains("60=R2"), "se perdió el recuperado:\n{text}");
         assert!(
@@ -4582,6 +4632,103 @@ mod tests {
         assert_eq!(code, ExitCode::SUCCESS);
         assert!(!dir.join("DISK34.LOG").exists());
         assert!(!log::LogJournal::journal_path(&dir, 34).exists());
+        fs::remove_dir_all(&dir).ok();
+    }
+    /// La pasada journaliza sus propios records durante el barrido (el hook
+    /// vuelca a `DISKn.journal`). Al cerrar, `write_chain` NO releé ese
+    /// archivo: absorbe solo lo capturado al abrir la pasada. Si se releyera,
+    /// la pasada se absorbería a sí misma y contaría al operador sus propios
+    /// veredictos como «un corte duro previo» que no ocurrió (defecto visto
+    /// en campo: una pasada sana avisaba de 41 records recuperados).
+    #[test]
+    fn una_pasada_no_absorbe_lo_que_ella_misma_journaliza() {
+        let dir = tw_dir("journal_no_self");
+        let o = opts(&dir, 35, false);
+        // Al abrir la pasada no había cola previa.
+        let cola = cola_previa(&o, 35);
+        assert!(matches!(cola, Cola::Ninguna));
+        // Durante el barrido el hook va volcando veredictos a la cola...
+        let mut j = log::LogJournal::new(log::LogJournal::journal_path(&dir, 35));
+        j.append(&[rec(10, Flag::T, 1), rec(20, Flag::U, 1)]).unwrap();
+        // ...y la pasada cierra con esos mismos records en su informe.
+        let absorbed = write_chain(
+            &o,
+            35,
+            vec![
+                rec(0, Flag::S, 1),
+                rec(10, Flag::T, 1),
+                rec(20, Flag::U, 1),
+                rec(63, Flag::L, 1),
+            ],
+            64,
+            cola,
+        );
+        assert_eq!(absorbed, 0, "la pasada se absorbió a sí misma");
+        let text = fs::read_to_string(dir.join("DISK35.LOG")).unwrap();
+        assert!(
+            text.contains("10=T1") && text.contains("20=U1"),
+            "el cierre perdió lo journalizado:\n{text}"
+        );
+        assert!(
+            text.matches("=T").count() == 1 && text.matches("=U").count() == 1,
+            "la autoabsorción duplicó veredictos:\n{text}"
+        );
+        assert!(
+            !log::LogJournal::journal_path(&dir, 35).exists(),
+            "la cola propia sigue suelta tras un cierre limpio"
+        );
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    /// La absorción cuenta solo los veredictos capturados al ABRIR la pasada:
+    /// lo que esta journaliza después no se suma.
+    #[test]
+    fn la_absorcion_cuenta_solo_lo_previo_a_la_pasada() {
+        let dir = tw_dir("journal_previo");
+        let o = opts(&dir, 37, false);
+        let jp = log::LogJournal::journal_path(&dir, 37);
+        fs::write(&jp, b"10=B2\r\n").unwrap(); // corte duro previo: 1 record
+        let cola = cola_previa(&o, 37); // leído ANTES de journalizar lo propio
+        assert!(matches!(cola, Cola::Leida(_)));
+        // Y durante esta pasada el hook sigue volcando lo suyo en la misma cola.
+        log::LogJournal::new(&jp)
+            .append(&[rec(30, Flag::T, 1)])
+            .unwrap();
+        let absorbed = write_chain(
+            &o,
+            37,
+            vec![rec(0, Flag::S, 1), rec(30, Flag::T, 1), rec(63, Flag::L, 1)],
+            64,
+            cola,
+        );
+        assert_eq!(absorbed, 1, "contó también lo journalizado por esta pasada");
+        let text = fs::read_to_string(dir.join("DISK37.LOG")).unwrap();
+        assert!(text.contains("10=B2"), "se perdió el corte duro:\n{text}");
+        assert!(
+            text.matches("=T").count() == 1,
+            "el veredicto propio quedó duplicado:\n{text}"
+        );
+        assert!(!jp.exists(), "la cola sigue ahí tras volcada");
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Un journal que existe pero no se pudo leer se CONSERVA intacto: la
+    /// resistencia no puede depender de que la lectura haya salido bien.
+    #[cfg(unix)]
+    #[test]
+    fn journal_no_leible_se_conserva_y_no_se_absorbe() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tw_dir("journal_noleible");
+        let o = opts(&dir, 36, false);
+        let jp = log::LogJournal::journal_path(&dir, 36);
+        fs::write(&jp, b"10=B2\r\n").unwrap();
+        fs::set_permissions(&jp, fs::Permissions::from_mode(0o000)).unwrap();
+        let cola = cola_previa(&o, 36);
+        assert!(matches!(cola, Cola::NoLeible), "un journal ilegible debe conservarse");
+        let absorbed = write_chain(&o, 36, vec![rec(0, Flag::S, 1), rec(63, Flag::L, 1)], 64, cola);
+        assert_eq!(absorbed, 0, "se absorbió un journal que no pudimos leer");
+        fs::set_permissions(&jp, fs::Permissions::from_mode(0o644)).ok();
+        assert!(jp.exists(), "se retiró un journal que no pudimos leer");
         fs::remove_dir_all(&dir).ok();
     }
 }

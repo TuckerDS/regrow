@@ -31,10 +31,14 @@ y el versionado sigue [Semantic Versioning](https://semver.org/lang/es/).
 - **Cola de registros ante cortes duros**: cada 1024 records *cerrados* se
   vuelcan con descarga forzosa a `DISKn.journal`, de modo que un `kill -9` o un
   apagón ya no se llevan toda la medida de una pasada en curso. La siguiente
-  pasada sobre la misma unidad la absorbe: los records recuperados se fusionan
+  pasada sobre la misma unidad la absorbe: la cola se lee **al abrir la pasada**,
+  antes de journalizar lo propio — una pasada sana no se absorbe a sí misma ni
+  cuenta veredictos propios como rescate —, los records recuperados se fusionan
   con su registro y la cola se retira solo después de escribir el `.LOG`, con
-  aviso del número de records rescatados. Solo viajan records cerrados (nunca un
-  tramo en curso) y jamás se inventa un flag que el motor no midió.
+  aviso del número de records rescatados. Una cola que existe pero no se puede
+  leer se CONSERVA intacta: la resistencia no depende de que la lectura salga
+  bien. Solo viajan records cerrados (nunca un tramo en curso) y jamás se
+  inventa un flag que el motor no midió.
 
 ### Changed
 
