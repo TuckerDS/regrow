@@ -15,5 +15,5 @@ pub fn menu_entry(o: &crate::CommonOpts) -> ExitCode {
     // El hook restaurador se instala desde ya: si algo vivo fallara, la
     // terminal vuelve a estado utilizable antes de imprimir el error (RF-7).
     guard::install_panic_hook();
-    crate::menu::run(o)
+    crate::menucore::render_text::run(o)
 }

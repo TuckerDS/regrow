@@ -31,7 +31,6 @@ mod log;
 mod mapfile;
 mod mapops;
 mod menucore;
-mod menu;
 mod recover;
 mod rescue;
 mod smart;
@@ -797,7 +796,7 @@ pub fn main() -> ExitCode {
         // principalmente por él; equivale a `regrow menu`). La ayuda para
         // scripting o modo por lotes sigue en `regrow --help`.
         println!("{}", version_line());
-        return menu::run(&parse_common(&[]));
+        return menucore::render_text::run(&parse_common(&[]));
     }
     match args[0].as_str() {
         "--version" | "-V" | "version" => {
@@ -897,7 +896,7 @@ fn run_menu(o: &CommonOpts) -> ExitCode {
     }
     #[cfg(not(feature = "ui"))]
     {
-        menu::run(o)
+        menucore::render_text::run(o)
     }
 }
 

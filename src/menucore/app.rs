@@ -241,6 +241,13 @@ impl AppState {
         self.objetivos.get(self.objetivo)
     }
 
+    /// Ponerse en la casa del modo actual sin pila (lo usa el renderer
+    /// degradado al entrar con objetivo prefijado y al degradar cierre).
+    pub fn ir_a_casa(&mut self) {
+        self.back.clear();
+        self.screen = home_of(self.modo);
+    }
+
     fn ir(&mut self, s: Screen) -> Transition {
         self.back.push(self.screen);
         self.screen = s;
@@ -262,7 +269,9 @@ impl AppState {
         }
     }
 
-    fn confirmar(&mut self, texto: &str) -> Transition {
+    /// Respuesta a una † pendiente: la palabra esperada (ES o EN) ejecuta;
+    /// cualquier otra cosa deja la puerta cerrada.
+    pub fn confirmar(&mut self, texto: &str) -> Transition {
         let t = texto.trim().to_uppercase();
         if let Some((a, es, en)) = self.confirmacion {
             if t == es || t == en {

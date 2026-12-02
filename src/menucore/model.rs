@@ -93,6 +93,29 @@ pub fn parse_objective(line: &str) -> Option<Objective> {
     Some(Objective::Image(PathBuf::from(s)))
 }
 
+/// Resuelve la entrada del selector: índice de la lista mostrada (1..len)
+/// sobre las nativas detectadas; si no, `parse_objective`.
+pub fn resolve_objective(line: &str, natives: &[NativeDisk]) -> Option<Objective> {
+    let s = line.trim();
+    if let Ok(k) = s.parse::<usize>() {
+        if k >= 1 && k <= natives.len() {
+            return Some(Objective::Raw(natives[k - 1].path.clone()));
+        }
+    }
+    parse_objective(s)
+}
+
+/// Objetivo fijado por argumentos (igual que el `target_from_opts` 0.7.0).
+pub fn from_opts(o: &crate::CommonOpts) -> Option<Objective> {
+    if let Some(n) = o.raw {
+        Some(Objective::Raw(PathBuf::from(crate::source::RawDisk::native_name(n))))
+    } else if let Some(p) = &o.dev {
+        Some(Objective::Raw(p.clone()))
+    } else {
+        o.image.as_ref().map(|p| Objective::Image(p.clone()))
+    }
+}
+
 /// Todo lo que la interfaz debe saber de un objetivo ANTES de preguntar:
 /// tipo detectado, gate G (imagen ⇒ aviso, no bloqueo) y reanudabilidad.
 #[derive(Clone, Debug)]
@@ -248,6 +271,58 @@ mod tests {
         assert_eq!(raw_unit_number(Path::new("/dev/rdisk2")), Some(2));
         assert_eq!(raw_unit_number(Path::new("/dev/sdb")), Some(1));
         assert_eq!(raw_unit_number(Path::new("fase3.img")), None);
+    }
+
+    #[test]
+    fn raw_unit_number_tabla_completa() {
+        // migrados del menú 0.7.0
+        assert_eq!(raw_unit_number(Path::new("/dev/rdisk0")), Some(0));
+        assert_eq!(raw_unit_number(Path::new("/dev/sda")), Some(0));
+        assert_eq!(raw_unit_number(Path::new("/dev/sdaa")), None);
+        assert_eq!(raw_unit_number(Path::new("img.raw")), None);
+    }
+
+    #[test]
+    fn resolve_objective_lista_o_disco() {
+        let disks = vec![NativeDisk {
+            path: PathBuf::from("/dev/rdisk2"),
+            sectors: 100,
+            label: "rdisk2".into(),
+            media: MediaKind::Unknown,
+        }];
+        // Índice de la lista mostrada (1-based).
+        assert_eq!(
+            resolve_objective("1", &disks),
+            Some(Objective::Raw(PathBuf::from("/dev/rdisk2")))
+        );
+        // Fuera de la lista: se interpreta como número de disco crudo, con el
+        // nombre nativo del SO que ejecuta el test.
+        assert_eq!(
+            resolve_objective("4", &disks),
+            Some(Objective::Raw(PathBuf::from(RawDisk::native_name(4))))
+        );
+        // Ruta explícita e imagen de archivo siguen funcionando.
+        assert_eq!(
+            resolve_objective("/dev/rdisk9", &disks),
+            Some(Objective::Raw(PathBuf::from("/dev/rdisk9")))
+        );
+        assert_eq!(
+            resolve_objective("disco.img", &disks),
+            Some(Objective::Image(PathBuf::from("disco.img")))
+        );
+    }
+
+    #[test]
+    fn objective_from_opts_como_target_from_opts() {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<String>>();
+        let mut o = crate::parse_common(&s(&["x.img"]));
+        assert_eq!(from_opts(&o), Some(Objective::Image(PathBuf::from("x.img"))));
+        o = crate::parse_common(&s(&["--raw", "3"]));
+        assert_eq!(from_opts(&o), Some(Objective::Raw(PathBuf::from(RawDisk::native_name(3)))));
+        o = crate::parse_common(&s(&["--dev", "/dev/rdisk9"]));
+        assert_eq!(from_opts(&o), Some(Objective::Raw(PathBuf::from("/dev/rdisk9"))));
+        let o = crate::parse_common(&s(&[]));
+        assert_eq!(from_opts(&o), None, "sin objetivo prefijado: el selector pregunta");
     }
 
     #[test]
