@@ -1,19 +1,76 @@
 //! Capa de interfaz viva (feature `ui`): ÚNICA capa del binario que puede
 //! depender de crossterm. El motor y todo lo demás siguen siendo std puro.
 //!
-//! Por ahora es un stub honesto: delega al menú de texto exactamente como
-//! en 0.7.0 (spec 006 T1). Los siguientes bloques llenan las pantallas.
+//! Aquí solo hay puente: detección de capacidad (decide la máquina, no el
+//! usuario), teclas normalizadas, frames y la vista viva que consume la
+//! MISMA máquina de estados y el mismo bucle de sesión de `menucore`.
 
+use std::io::IsTerminal;
 use std::process::ExitCode;
 
 pub mod guard;
+pub mod keys;
+pub mod layout;
+pub mod live;
+
+/// Dimensiones mínimas para la interfaz viva (RNF-4).
+pub const MIN_ANCHO: u16 = 80;
+pub const MIN_ALTO: u16 = 24;
+
+/// Decisión PURA de capacidad (testeable sin terminal): hace falta TTY en
+/// ambas direcciones, un TERM que no sea tonto y tamaño suficiente.
+/// Cualquier fallo degrada al menú de texto con aviso, sin corromper salida.
+pub fn terminal_capaz(stdin_tty: bool, stdout_tty: bool, term: Option<&str>, size: (u16, u16)) -> bool {
+    if !stdin_tty || !stdout_tty {
+        return false; // pipe, nohup, script, ssh sin -t
+    }
+    match term {
+        None => return false,   // TERM ausente: terminal sin carácter
+        Some(t) if t == "dumb" || t.is_empty() => return false,
+        Some(_) => {}
+    }
+    let (w, h) = size;
+    w >= MIN_ANCHO && h >= MIN_ALTO
+}
 
 /// Punto de entrada del verbo `menu` cuando la capa está compilada.
-/// La detección de capacidad (TTY, TERM, tamaño) y el render vivo llegan
-/// en tareas posteriores; hoy delega sin cambiar el comportamiento.
 pub fn menu_entry(o: &crate::CommonOpts) -> ExitCode {
-    // El hook restaurador se instala desde ya: si algo vivo fallara, la
-    // terminal vuelve a estado utilizable antes de imprimir el error (RF-7).
+    // El hook restaurador se instala siempre: si algo vivo fallara, la
+    // terminal vuelve a estado utilizable ANTES de imprimir el error (RF-7).
     guard::install_panic_hook();
-    crate::menucore::render_text::run(o)
+
+    let stdin_tty = std::io::stdin().is_terminal();
+    let stdout_tty = std::io::stdout().is_terminal();
+    let term = std::env::var("TERM").ok();
+    let size = crossterm::terminal::size().unwrap_or((0, 0));
+    if !terminal_capaz(stdin_tty, stdout_tty, term.as_deref(), size) {
+        // aviso de una línea y semántica 0.7.0 (RF-2 / RNF-4)
+        println!("{}", crate::textos::t("degrade_notice"));
+        return crate::menucore::render_text::run(o);
+    }
+    let _guard = guard::TermGuard::enter();
+    live::run(o)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capacidad_decide_la_maquina_no_el_usuario() {
+        // terminal válida: TTY en ambos lados, TERM decente, ≥80×24
+        assert!(terminal_capaz(true, true, Some("xterm-256color"), (80, 24)));
+        assert!(terminal_capaz(true, true, Some("xterm"), (120, 40)));
+        // pipe / nohup / script: sin TTY no hay interfaz viva
+        assert!(!terminal_capaz(false, true, Some("xterm"), (120, 40)));
+        assert!(!terminal_capaz(true, false, Some("xterm"), (120, 40)));
+        // TERM tonto o ausente
+        assert!(!terminal_capaz(true, true, Some("dumb"), (120, 40)));
+        assert!(!terminal_capaz(true, true, None, (120, 40)));
+        // terminal diminuta (umbral exacto del plan: 80×24)
+        assert!(!terminal_capaz(true, true, Some("xterm"), (79, 24)));
+        assert!(!terminal_capaz(true, true, Some("xterm"), (80, 23)));
+        // size() fallido (0,0): degradar, no pintar a ciegas
+        assert!(!terminal_capaz(true, true, Some("xterm"), (0, 0)));
+    }
 }

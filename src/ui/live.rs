@@ -1,0 +1,184 @@
+//! Vista viva (feature `ui`): pantalla alternativa + raw mode, consumiendo
+//! el bucle de sesión compartido de `menucore::render_text` a través de los
+//! rasgos `KeyIO` (eventos crossterm → Key) y `View` (frames de `layout`).
+//!
+//! Regla de honestidad (RNF-1/RNF-4): lo que es salida del motor o listado
+//! largo (pasadas, estadísticas, fs) se imprime BAJANDO de la pantalla
+//! alternativa con raw mode apagado: ahí la barra de estado `\r`, la
+//! gramática y el Ctrl+C con checkpoint son exactamente los de 0.7.0. El
+//! panel vivo de progreso con hilo llega en T12/T13.
+
+use std::io::{self, BufRead, Write};
+use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use crossterm::cursor::MoveTo;
+use crossterm::terminal::{
+    disable_raw_mode, enable_raw_mode, Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen,
+};
+use crossterm::{execute, queue};
+
+use crate::menucore::app::Key;
+use crate::menucore::render_text::{key_from_line, KeyIO, View};
+use crate::CommonOpts;
+
+use super::keys::key_from_event;
+use super::layout;
+
+/// Hay una sección «plana» en curso (fuera de la pantalla alternativa):
+/// los prompts se leen entonces por stdin cocido, como en 0.7.0.
+static PLANO: AtomicBool = AtomicBool::new(false);
+
+pub fn plano() -> bool {
+    PLANO.load(Ordering::SeqCst)
+}
+
+pub fn run(o: &CommonOpts) -> ExitCode {
+    let mut s = Live::new();
+    crate::menucore::render_text::run_with(&mut s.keys, &mut s.screen, o)
+}
+
+pub struct Live {
+    keys: KeyReader,
+    screen: ScreenPainter,
+}
+
+impl Live {
+    pub fn new() -> Self {
+        Live { keys: KeyReader::new(), screen: ScreenPainter }
+    }
+}
+
+struct KeyReader {
+    stdin: Box<dyn BufRead>,
+}
+
+impl KeyReader {
+    fn new() -> Self {
+        KeyReader { stdin: Box::new(io::stdin().lock()) }
+    }
+
+    /// Lee una tecla de menú en pantalla alternativa. Bloquea hasta que
+    /// llega una tecla con papel (un timeout de poll jamás cierra la
+    /// sesión: eso solo lo hace el cierre real del terminal).
+    fn read_key_live(&mut self, prompt: &str) -> Option<Key> {
+        self.draw_prompt(prompt, "")?;
+        loop {
+            let ev = match crossterm::event::read() {
+                Ok(ev) => ev,
+                Err(_) => return None, // terminal cerrada: como EOF en texto
+            };
+            if let Some(k) = key_from_event(&ev) {
+                return Some(k);
+            }
+        }
+    }
+
+    /// Línea editable en pantalla alternativa: Enter cierra, Esc cancela
+    /// (devuelve la señal "esc", que todas las puertas interpretan como
+    /// declinación), Ctrl+C cancela igual.
+    fn ask_line_live(&mut self, prompt: &str) -> Option<String> {
+        let mut buf = String::new();
+        loop {
+            self.draw_prompt(prompt, &buf)?;
+            let ev = match crossterm::event::read() {
+                Ok(ev) => ev,
+                Err(_) => return None,
+            };
+            if let crossterm::event::Event::Key(k) = ev {
+                use crossterm::event::{KeyCode, KeyEventKind, KeyModifiers};
+                if k.kind != KeyEventKind::Press {
+                    continue;
+                }
+                match k.code {
+                    KeyCode::Enter => return Some(buf),
+                    KeyCode::Esc => return Some("esc".into()),
+                    KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => {
+                        return Some("esc".into())
+                    }
+                    KeyCode::Backspace => {
+                        buf.pop();
+                    }
+                    KeyCode::Char(c) if !k.modifiers.contains(KeyModifiers::CONTROL) => {
+                        buf.push(c);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// Dibuja el prompt en la fila reservada bajo el frame.
+    fn draw_prompt(&mut self, prompt: &str, buf: &str) -> Option<()> {
+        let (_, h) = crossterm::terminal::size().ok()?;
+        let mut out = io::stdout();
+        queue!(out, MoveTo(0, h.saturating_sub(1)), Clear(ClearType::UntilNewLine)).ok()?;
+        queue!(out, crossterm::style::Print(format!("{prompt}{buf}"))).ok()?;
+        out.flush().ok()?;
+        Some(())
+    }
+
+    /// Sección plana: lectura por línea cocida, igual que el renderer de
+    /// texto (la usan las estadísticas y las preguntas dentro de `with_plain`).
+    fn read_line_plain(&mut self, prompt: &str) -> Option<String> {
+        print!("{prompt}");
+        let _ = io::stdout().flush();
+        let mut line = String::new();
+        match self.stdin.read_line(&mut line) {
+            Ok(0) | Err(_) => None,
+            Ok(_) => {
+                while line.ends_with('\n') || line.ends_with('\r') {
+                    line.pop();
+                }
+                Some(line)
+            }
+        }
+    }
+}
+
+impl KeyIO for KeyReader {
+    fn read_key(&mut self, prompt: &str) -> Option<Key> {
+        if plano() {
+            return self.read_line_plain(prompt).map(|l| key_from_line(&l));
+        }
+        self.read_key_live(prompt)
+    }
+
+    fn ask_line(&mut self, prompt: &str) -> Option<String> {
+        if plano() {
+            return self.read_line_plain(prompt);
+        }
+        self.ask_line_live(prompt)
+    }
+}
+
+struct ScreenPainter;
+
+impl View for ScreenPainter {
+    fn show_screen(&mut self, title: &str, lines: &[String]) {
+        let (w, h) = crossterm::terminal::size().unwrap_or((80, 24));
+        let f = layout::frame(title, lines, w, h);
+        let mut out = io::stdout();
+        let _ = queue!(out, MoveTo(0, 0), Clear(ClearType::All));
+        for row in &f {
+            let _ = queue!(out, crossterm::style::Print(row), crossterm::style::Print("\r\n"));
+        }
+        // la fila del prompt queda limpia bajo el frame
+        let _ = queue!(out, MoveTo(0, h.saturating_sub(1)), Clear(ClearType::UntilNewLine));
+        let _ = out.flush();
+    }
+
+    /// Salida del motor o listado largo: baja a pantalla normal CON raw
+    /// mode apagado, de modo que la barra `\r`, la gramática y el Ctrl+C
+    /// (checkpoint) se comportan exactamente como en 0.7.0; luego sube.
+    fn with_plain(&mut self, f: &mut dyn FnMut()) {
+        let _ = disable_raw_mode();
+        let _ = execute!(io::stdout(), LeaveAlternateScreen);
+        PLANO.store(true, Ordering::SeqCst);
+        f();
+        PLANO.store(false, Ordering::SeqCst);
+        let _ = io::stdout().flush();
+        let _ = enable_raw_mode();
+        let _ = execute!(io::stdout(), EnterAlternateScreen);
+    }
+}

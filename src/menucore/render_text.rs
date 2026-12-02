@@ -1,15 +1,16 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // SPDX-FileCopyrightText: 2026 TuckerDS
-//! Menú de texto degradado (sucesor del `menu::run` 0.7.0): pinta en texto
-//! plano la MISMA máquina de estados de la interfaz viva (`menucore::app`) y
-//! lanza el motor exactamente por las mismas rutas que el CLI y que el menú
-//! anterior: `process_run` con el mismo `RunMode` y los mismos `CommonOpts`.
+//! Menú de sesión compartida (sucesor del `menu::run` 0.7.0): el bucle de
+//! screens y el pipeline de lanzamientos viven AQUÍ una sola vez; dos
+//! renderers los consumen:
+//! - `TextRenderer` (texto plano; build de campo o terminal no capaz), y
+//! - la vista viva de `ui::live` (pantalla alternativa crossterm), que solo
+//!   aporta cómo se leen las teclas y cómo se pinta cada pantalla.
 //!
-//! Lo que NO cambia (spec 003): llamadas al motor, puertas y confirmaciones
-//! (palabras tecleadas por stdin), gramática log/mapfile/state, reanudación
-//! por detección y checkpoint al salir. Lo que SÍ moderniza: jerarquía
-//! simple/experto, selector de objetivo alcanzable con `o`, panel de
-//! lanzamiento con el ajuste que realmente se aplica, y salida con `0`/`q`.
+//! Lo que NO cambia (spec 003): llamadas al motor (`process_run` con el
+//! mismo `RunMode` y `CommonOpts`), puertas y confirmaciones (palabras
+//! tecleadas), gramática log/mapfile/state, reanudación por detección y
+//! checkpoint al salir.
 
 use std::fs;
 use std::io::{self, BufRead, Write};
@@ -24,7 +25,7 @@ use crate::state::{
 };
 use crate::{process_run, CommonOpts};
 
-use super::app::{Action, AppState, Group, Key, MapasItem, Screen, SmartItem, Transition};
+use super::app::{Action, AppState, Group, Key, Screen, Transition};
 use super::model::{self, Objective};
 
 /// 1 Mb = 1048576 B / 512 B por sector. Los rangos aceptan sufijo M/m para
@@ -34,55 +35,31 @@ pub const SECTORS_PER_MB: u64 = 1048576 / 512; // 2048
 /// Celdas del mapa visual de una unidad.
 const MAP_CELLS: usize = 0x208;
 
-// ---------- entrada ----------
+// ---------- interfaz del renderer ----------
 
-/// Lee una línea (sin CRLF). None en EOF (p. ej. stdin cerrado) ⇒ salida limpia.
-fn ask(reader: &mut dyn BufRead, prompt: &str) -> Option<String> {
-    print!("{prompt}");
-    let _ = io::stdout().flush();
-    let mut line = String::new();
-    match reader.read_line(&mut line) {
-        Ok(0) | Err(_) => None,
-        Ok(_) => {
-            while line.ends_with('\n') || line.ends_with('\r') {
-                line.pop();
-            }
-            Some(line)
-        }
+/// Cómo el bucle lee: una tecla de menú o una línea de texto libre.
+/// El renderer de texto responde con líneas; la vista viva con eventos.
+pub trait KeyIO {
+    /// Tecla de menú. `prompt` se muestra antes de leer. None = EOF/cierre.
+    fn read_key(&mut self, prompt: &str) -> Option<Key>;
+    /// Línea de texto libre (rangos, rutas, palabras †). None = EOF.
+    fn ask_line(&mut self, prompt: &str) -> Option<String>;
+}
+
+/// Cómo el bucle pinta una pantalla completa (título + filas).
+pub trait View {
+    fn show_screen(&mut self, title: &str, lines: &[String]);
+    /// Secciones cuya salida es del motor o un listado largo: el renderer de
+    /// texto las imprime tal cual; el vivo baja de la pantalla alternativa
+    /// para que salgan en pantalla normal (barra `\r` y Ctrl+C intactos).
+    fn with_plain(&mut self, f: &mut dyn FnMut()) {
+        f();
     }
 }
 
-/// Sector dado como número o Mb con sufijo M/m (×2048); saturado al total.
-fn parse_sector(s: &str, total: u64) -> Option<u64> {
-    let s = s.trim();
-    if s.is_empty() {
-        return None;
-    }
-    if let Some(mb) = s.strip_suffix('M').or_else(|| s.strip_suffix('m')) {
-        let mb: u64 = mb.trim().parse().ok()?;
-        return Some(mb.saturating_mul(SECTORS_PER_MB).min(total));
-    }
-    let v: u64 = s.parse().ok()?;
-    Some(v.min(total))
-}
-
-fn ask_sector(reader: &mut dyn BufRead, prompt: &str, default: u64, total: u64) -> Option<u64> {
-    match ask(reader, prompt) {
-        None => None,
-        Some(l) if l.trim().is_empty() => Some(default),
-        Some(l) => match parse_sector(&l, total) {
-            Some(v) => Some(v),
-            None => {
-                println!("valor inválido: {l}");
-                None
-            }
-        },
-    }
-}
-
-/// Convierte la línea leída en la tecla de la máquina: número → Num,
+/// Convierte una línea leída en la tecla de la máquina: número → Num,
 /// una letra → Char, línea vacía → Enter, «esc» → Esc.
-fn key_from_line(line: &str) -> Key {
+pub fn key_from_line(line: &str) -> Key {
     let s = line.trim();
     if s.is_empty() {
         return Key::Enter;
@@ -99,21 +76,101 @@ fn key_from_line(line: &str) -> Key {
     Key::Char('?')
 }
 
+/// Renderer de texto plano: stdin/stdout de toda la vida, barra de estado
+/// `\r` o líneas (la que emite el motor, inalterada).
+pub struct TextIO {
+    reader: Box<dyn BufRead>,
+}
+
+impl TextIO {
+    pub fn from_stdin() -> Self {
+        TextIO { reader: Box::new(io::stdin().lock()) }
+    }
+    #[cfg(test)]
+    pub fn from_cursor(data: std::io::Cursor<&'static [u8]>) -> Self {
+        TextIO { reader: Box::new(data) }
+    }
+}
+
+impl KeyIO for TextIO {
+    fn read_key(&mut self, prompt: &str) -> Option<Key> {
+        self.ask_line(prompt).map(|l| key_from_line(&l))
+    }
+    fn ask_line(&mut self, prompt: &str) -> Option<String> {
+        print!("{prompt}");
+        let _ = io::stdout().flush();
+        let mut line = String::new();
+        match self.reader.read_line(&mut line) {
+            Ok(0) | Err(_) => None,
+            Ok(_) => {
+                while line.ends_with('\n') || line.ends_with('\r') {
+                    line.pop();
+                }
+                Some(line)
+            }
+        }
+    }
+}
+
+pub struct TextRenderer;
+
+impl View for TextRenderer {
+    fn show_screen(&mut self, title: &str, lines: &[String]) {
+        println!();
+        for l in lines {
+            println!("{l}");
+        }
+        let _ = title; // el texto plano ya trae su título en la primera fila
+    }
+}
+
+fn ask(io: &mut dyn KeyIO, prompt: &str) -> Option<String> {
+    io.ask_line(prompt)
+}
+
+fn ask_sector(io: &mut dyn KeyIO, prompt: &str, default: u64, total: u64) -> Option<u64> {
+    match ask(io, prompt) {
+        None => None,
+        Some(l) if l.trim().is_empty() => Some(default),
+        Some(l) => match parse_sector(&l, total) {
+            Some(v) => Some(v),
+            None => {
+                println!("valor inválido: {l}");
+                None
+            }
+        },
+    }
+}
+
+/// Sector dado como número o Mb con sufijo M/m (×2048); saturado al total.
+pub fn parse_sector(s: &str, total: u64) -> Option<u64> {
+    let s = s.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Some(mb) = s.strip_suffix('M').or_else(|| s.strip_suffix('m')) {
+        let mb: u64 = mb.trim().parse().ok()?;
+        return Some(mb.saturating_mul(SECTORS_PER_MB).min(total));
+    }
+    let v: u64 = s.parse().ok()?;
+    Some(v.min(total))
+}
+
 // ---------- objetivo activo ----------
 
 /// Contexto del objetivo abierto: lo que el menú 0.7.0 guardaba en sus
 /// variables de bucle, ahora explícito.
-struct Ctx {
-    target: Objective,
-    total: u32,
-    media: MediaKind,
-    dev_path: Option<PathBuf>,
-    pending: Option<Checkpoint>,
+pub struct Ctx {
+    pub target: Objective,
+    pub total: u32,
+    pub media: MediaKind,
+    pub dev_path: Option<PathBuf>,
+    pub pending: Option<Checkpoint>,
 }
 
 /// Abre el objetivo (lectura), deriva la unidad de registros como el menú de
 /// siempre y carga el checkpoint pendiente. Imprime la ficha y los avisos.
-fn open_ctx(o: &mut CommonOpts, target: &Objective) -> Result<Ctx, ExitCode> {
+pub fn open_ctx(o: &mut CommonOpts, target: &Objective) -> Result<Ctx, ExitCode> {
     if !o.id_explicit {
         if let Objective::Raw(p) = &target {
             if let Some(n) = model::raw_unit_number(p) {
@@ -187,7 +244,7 @@ fn process_run_menu(
     process_run(src, display, dev_path, o, start, end, mode, prev, None)
 }
 
-fn print_native_disks() -> Vec<NativeDisk> {
+pub fn print_native_disks() -> Vec<NativeDisk> {
     let disks = list_native_disks();
     if disks.is_empty() {
         println!("(no se detectaron discos nativos accesibles — ¿falta root/admin?)");
@@ -207,7 +264,7 @@ fn print_native_disks() -> Vec<NativeDisk> {
 }
 
 /// Tamaño humano a partir de sectores (para el listado de unidades).
-fn format_size(sectors: u64) -> String {
+pub fn format_size(sectors: u64) -> String {
     let mb = sectors >> 11;
     if mb < 0x2800 {
         format!("{mb} Mb")
@@ -218,7 +275,7 @@ fn format_size(sectors: u64) -> String {
 
 // ---------- acciones y panel de lanzamiento ----------
 
-fn action_label(a: Action) -> &'static str {
+pub fn action_label(a: Action) -> &'static str {
     match a {
         Action::Repair => "escanear y reparar",
         Action::Scan => "solo escanear",
@@ -238,7 +295,7 @@ fn action_label(a: Action) -> &'static str {
 
 /// Acción → modo del motor (Reanudar toma el modo del checkpoint). Idéntico
 /// al despacho de verbos del CLI.
-fn mode_of_action(a: Action, cp: Option<&Checkpoint>) -> Option<RunMode> {
+pub fn mode_of_action(a: Action, cp: Option<&Checkpoint>) -> Option<RunMode> {
     match a {
         Action::Repair => Some(RunMode::Repair),
         Action::Scan => Some(RunMode::Scan),
@@ -253,72 +310,73 @@ fn mode_of_action(a: Action, cp: Option<&Checkpoint>) -> Option<RunMode> {
 /// Panel de lanzamiento: objetivo, ajuste que REALMENTE se aplica (con los
 /// motivos de cada puerta) y cómo ejecutar. Las advertencias fuertes de cada
 /// modo se muestran aquí, igual que en el menú 0.7.0.
-fn draw_launch(state: &AppState, ctx: &Ctx, o: &CommonOpts, a: Action) {
-    println!();
-    println!("── PANEL DE LANZAMIENTO · {} ──", action_label(a));
-    println!(
+pub fn launch_lines(state: &AppState, ctx: &Ctx, o: &CommonOpts, a: Action) -> Vec<String> {
+    let mut v = Vec::new();
+    v.push(format!(
         "Objetivo: {} — {} sectores · {}",
         ctx.target.path().display(),
         ctx.total,
         ctx.media.label()
-    );
-    println!("Ajuste que SE APLICA realmente a esta pasada:");
-    println!(
+    ));
+    v.push(String::new());
+    v.push("Ajuste que SE APLICA realmente a esta pasada:".into());
+    v.push(format!(
         "  barrido bulk       {} sectores/lectura (128/256/512/1024)",
         o.bulk.unwrap_or(state.ajuste.bulk)
-    );
-    println!(
+    ));
+    v.push(format!(
         "  prefetch           {} (en barrido secuencial sano no aporta)",
         if o.no_prefetch { "OFF" } else { "ON" }
-    );
+    ));
     match ctx.media {
-        MediaKind::Ssd => println!(
+        MediaKind::Ssd => v.push(format!(
             "  paralelismo jobs   {} · sólido DETECTADO (techo 4; sin flag el motor usa 2)",
             o.jobs.map(|j| j.to_string()).unwrap_or_else(|| "2".into())
-        ),
-        MediaKind::Hdd => println!("  paralelismo jobs   OFF · medio mecánico (varias hebras solo disputan el cabezal)"),
-        MediaKind::Unknown => println!("  paralelismo jobs   OFF · sólido no DETECTADO (la puerta es del motor, no de la interfaz)"),
+        )),
+        MediaKind::Hdd => v.push("  paralelismo jobs   OFF · medio mecánico (varias hebras solo disputan el cabezal)".into()),
+        MediaKind::Unknown => v.push("  paralelismo jobs   OFF · sólido no DETECTADO (la puerta es del motor, no de la interfaz)".into()),
     }
-    println!("  durabilidad        fsync al cerrar mapa y estado (garantía del motor, siempre)");
-    println!(
+    v.push("  durabilidad        fsync al cerrar mapa y estado (garantía del motor, siempre)".into());
+    v.push(format!(
         "  verificación       {} (degrada honestamente si el medio no la expone)",
         if o.verify { "ON" } else { "OFF" }
-    );
-    println!(
+    ));
+    v.push(format!(
         "  prescan            {} por defecto en escaneo",
         if o.no_prescan { "OFF (--no-prescan)" } else { "ON" }
-    );
+    ));
     match a {
         Action::Refresh => {
-            println!();
-            println!("Refrescar relee cada sector lento y reescribe sus MISMOS bytes para forzar su reasignación.");
-            println!("Solo toca sectores lentos o dañados (cualquier banda de latencia); los sanos no se escriben.");
-            println!("(Con --backup DIR guardas una copia previa de cada sector tocado.)");
+            v.push(String::new());
+            v.push("Refrescar relee cada sector lento y reescribe sus MISMOS bytes para forzar su reasignación.".into());
+            v.push("Solo toca sectores lentos o dañados (cualquier banda de latencia); los sanos no se escriben.".into());
+            v.push("(Con --backup DIR guardas una copia previa de cada sector tocado.)".into());
         }
         Action::Regenerate => {
-            println!();
-            println!("Atención: este modo necesita acceso exclusivo al disco.");
-            println!("Regenerar todos los sectores puede tardar mucho tiempo.");
-            println!("No lo uses si el disco contiene datos importantes sin copia de seguridad.");
+            v.push(String::new());
+            v.push("Atención: este modo necesita acceso exclusivo al disco.".into());
+            v.push("Regenerar todos los sectores puede tardar mucho tiempo.".into());
+            v.push("No lo uses si el disco contiene datos importantes sin copia de seguridad.".into());
         }
         Action::Testwrite => {
-            println!();
-            println!("Battery multipatrón: escribe 0x00, 0xAA, 0x55 y 0xFF en cada sector del rango,");
-            println!("relee y compara cada patrón, y al final restaura el contenido original (verificándolo).");
-            println!("Discrimina ilegibles (B), ruta de escritura mala (W) y sectores marginales (M):");
-            println!("escriben y restauran bien, pero fallan con algún patrón — sanos hoy, sospechosos mañana.");
-            println!("Nunca corre sobre un disco montado; los ilegibles no se escriben sin --allow-data-loss.");
-            println!("(†: para ejecutar hay que teclear la palabra ESCRIBIR)");
+            v.push(String::new());
+            v.push("Battery multipatrón: escribe 0x00, 0xAA, 0x55 y 0xFF en cada sector del rango,".into());
+            v.push("relee y compara cada patrón, y al final restaura el contenido original (verificándolo).".into());
+            v.push("Discrimina ilegibles (B), ruta de escritura mala (W) y sectores marginales (M):".into());
+            v.push("escriben y restauran bien, pero fallan con algún patrón — sanos hoy, sospechosos mañana.".into());
+            v.push("Nunca corre sobre un disco montado; los ilegibles no se escriben sin --allow-data-loss.".into());
+            v.push("(†: para ejecutar hay que teclear la palabra ESCRIBIR)".into());
         }
         Action::Reanudar => {
             if let Some(cp) = &ctx.pending {
-                println!();
-                println!("Reanudando: {}", resume_note(cp));
+                v.push(String::new());
+                v.push(format!("Reanudando: {}", resume_note(cp)));
             }
         }
         _ => {}
     }
-    println!("Enter: ejecutar · Esc: volver · o: cambiar objetivo");
+    v.push("Enter: ejecutar · Esc: volver · o: cambiar objetivo".into());
+    v
 }
 
 // ---------- ejecución de la pasada ----------
@@ -326,7 +384,7 @@ fn draw_launch(state: &AppState, ctx: &Ctx, o: &CommonOpts, a: Action) {
 /// Pipeline idéntico al bucle 0.7.0: oferta de reanudación → rango → apertura
 /// en modo escritura → `process_run` → relectura del checkpoint.
 fn run_pipeline(
-    reader: &mut dyn BufRead,
+    io: &mut dyn KeyIO,
     o: &mut CommonOpts,
     ctx: &mut Ctx,
     action: Action,
@@ -348,7 +406,7 @@ fn run_pipeline(
     let mode = match mode_of_action(action, cp.as_ref()) {
         Some(m) => m,
         None => {
-            println!("esa acción se lanza desde la CLI (todavía no desde el menú de texto)");
+            println!("esa acción se lanza desde la CLI (todavía no desde el menú)");
             return false;
         }
     };
@@ -364,7 +422,7 @@ fn run_pipeline(
         } else if ctx.media == MediaKind::Unknown {
             println!("No se pudo confirmar el tipo de medio: si fuera un SSD, regenerar desgastaría la NAND sin ningún beneficio.");
         }
-        match ask(reader, "¿Continuar? (y/N): ") {
+        match ask(io, "¿Continuar? (y/N): ") {
             Some(l) if l.trim().eq_ignore_ascii_case("y") => {}
             _ => return false,
         }
@@ -382,7 +440,7 @@ fn run_pipeline(
             let reanudar = if action == Action::Reanudar {
                 true // el usuario ya eligió reanudar
             } else {
-                match ask(reader, "¿Reanudar esa pasada? (Y/n): ") {
+                match ask(io, "¿Reanudar esa pasada? (Y/n): ") {
                     Some(l) => l.trim().is_empty() || l.trim().eq_ignore_ascii_case("y"),
                     None => false,
                 }
@@ -405,12 +463,12 @@ fn run_pipeline(
                 let e = o.end.map(|e| (e as u64).min(total64)).unwrap_or(total64);
                 (o.start as u64, e)
             } else {
-                let start = match ask_sector(reader, "primer sector (vacío = 0, Mb con 'M'): ", 0, total64) {
+                let start = match ask_sector(io, "primer sector (vacío = 0, Mb con 'M'): ", 0, total64) {
                     Some(v) => v,
                     None => return false,
                 };
                 let end = match ask_sector(
-                    reader,
+                    io,
                     "último sector exclusivo (vacío = total, Mb con 'M'): ",
                     total64,
                     total64,
@@ -466,7 +524,7 @@ fn run_pipeline(
 
 // ---------- forense de solo lectura (paridad de las opciones f/r) ----------
 
-fn run_fs_view(o: &CommonOpts) {
+pub fn run_fs_view(o: &CommonOpts) {
     let mut args: Vec<String> = vec!["status".into()];
     if let Some(p) = &o.image {
         args.push(p.display().to_string());
@@ -483,7 +541,7 @@ fn run_fs_view(o: &CommonOpts) {
     let _ = crate::fsops::cli_fs(&args);
 }
 
-fn run_recover_view(reader: &mut dyn BufRead, o: &CommonOpts) {
+fn run_recover_view(io: &mut dyn KeyIO, o: &CommonOpts) {
     let Some(p) = &o.image else {
         println!("recover trabaja sobre una imagen .raw; el menú apunta a un medio crudo");
         return;
@@ -492,7 +550,7 @@ fn run_recover_view(reader: &mut dyn BufRead, o: &CommonOpts) {
         println!("recover necesita el mapfile de la pasada (--map): sin mapa no hay reconstrucción honesta");
         return;
     };
-    let Some(out) = ask(reader, "directorio de salida para lo recuperado: ") else {
+    let Some(out) = ask(io, "directorio de salida para lo recuperado: ") else {
         return;
     };
     let out = out.trim();
@@ -556,7 +614,7 @@ fn drive_map(dir: &Path) -> io::Result<Vec<MapEntry>> {
 /// corrida; R y B mandan sobre las bandas, y entre bandas manda la peor
 /// . El span S…L pinta '█' solo donde la celda aún está '░'.
 /// span = (fin−inicio)/520.
-fn render_map(span_start: u64, span_end: u64, records: &[Record]) -> Vec<char> {
+pub fn render_map(span_start: u64, span_end: u64, records: &[Record]) -> Vec<char> {
     let mut cells = vec!['\u{2591}'; MAP_CELLS];
     let span = span_end.saturating_sub(span_start);
     if span == 0 {
@@ -615,7 +673,7 @@ fn render_map(span_start: u64, span_end: u64, records: &[Record]) -> Vec<char> {
     cells
 }
 
-fn statistics(reader: &mut dyn BufRead, o: &CommonOpts) {
+pub fn statistics(io: &mut dyn KeyIO, o: &CommonOpts) {
     let entries = match drive_map(&o.log_dir) {
         Ok(v) => v,
         Err(e) => {
@@ -684,7 +742,7 @@ fn statistics(reader: &mut dyn BufRead, o: &CommonOpts) {
         println!("4. Listar sectores lentos por banda");
         println!("5. Borrar estadísticas y checkpoints del mapa de unidades");
         println!("6. Volver");
-        let choice = match ask(reader, "Estadísticas [1-6]: ") {
+        let choice = match ask(io, "Estadísticas [1-6]: ") {
             Some(c) => c,
             None => return,
         };
@@ -695,7 +753,7 @@ fn statistics(reader: &mut dyn BufRead, o: &CommonOpts) {
             "4" => list_flag(&entries, &[Flag::T, Flag::U, Flag::V, Flag::X]),
             "5" => {
                 let ok = match ask(
-                    reader,
+                    io,
                     "¿Borrar DISK*.LOG y sus checkpoints DISKn.state (se conservan las copias rotadas .001-.005)? (y/N): ",
                 ) {
                     Some(l) => l.trim().eq_ignore_ascii_case("y"),
@@ -738,87 +796,91 @@ fn list_flag(entries: &[MapEntry], flags: &[Flag]) {
     }
 }
 
-// ---------- renderers de pantalla ----------
+// ---------- filas de pantalla ----------
 
-fn draw_header(ctx: &Ctx) {
-    println!(
+pub fn objective_bar(ctx: &Ctx) -> String {
+    format!(
         "regrow · objetivo {} · {} · [o]bjetivo [q]salir",
         ctx.target.path().display(),
         ctx.media.label()
-    );
+    )
 }
 
-fn draw_home_simple() {
-    println!();
-    println!("MENÚ SIMPLE");
-    println!(" 1. Escanear y reparar");
-    println!(" 2. Solo escanear");
-    println!(" 3. Regenerar rango (con las advertencias del original)");
-    println!(" 4. Estado y estadísticas");
-    println!(" 5. Reanudar donde quedó");
-    println!(" 9. Modo experto");
-    println!(" 0. Salir (checkpoint garantizado)");
+pub fn home_simple_lines() -> Vec<String> {
+    vec![
+        "MENÚ SIMPLE".into(),
+        " 1. Escanear y reparar".into(),
+        " 2. Solo escanear".into(),
+        " 3. Regenerar rango (con las advertencias del original)".into(),
+        " 4. Estado y estadísticas".into(),
+        " 5. Reanudar donde quedó".into(),
+        " 9. Modo experto".into(),
+        " 0. Salir (checkpoint garantizado)".into(),
+    ]
 }
 
-fn draw_home_expert() {
-    println!();
-    println!("MENÚ EXPERTO");
-    println!(" 1. Pasadas (scan · repair · refresh · regenerate · prescan · speedtest)");
-    println!(" 2. Rescate / copia (llega con el panel de lanzamiento †)");
-    println!(" 3. Forense (solo lectura): capa lógica fs · recuperar desde imagen");
-    println!(" 4. Mapas y visualización (llega con la interfaz viva)");
-    println!(" 5. Medio (llega con la interfaz viva)");
-    println!(" 6. Ajuste de la pasada");
-    println!(" 7. Islotes (llega con el mapa derivado M17)");
-    println!(" 9. Modo simple");
-    println!(" 0. Salir (checkpoint garantizado)");
+pub fn home_expert_lines() -> Vec<String> {
+    vec![
+        "MENÚ EXPERTO".into(),
+        " 1. Pasadas (scan · repair · refresh · regenerate · prescan · speedtest)".into(),
+        " 2. Rescate / copia (llega con el panel de lanzamiento †)".into(),
+        " 3. Forense (solo lectura): capa lógica fs · recuperar desde imagen".into(),
+        " 4. Mapas y visualización (llega con la interfaz viva)".into(),
+        " 5. Medio (llega con la interfaz viva)".into(),
+        " 6. Ajuste de la pasada".into(),
+        " 7. Islotes (llega con el mapa derivado M17)".into(),
+        " 9. Modo simple".into(),
+        " 0. Salir (checkpoint garantizado)".into(),
+    ]
 }
 
-fn draw_group(g: Group) {
-    println!();
+pub fn group_lines(g: Group) -> Vec<String> {
     match g {
-        Group::Pasadas => {
-            println!("GRUPO · PASADAS");
-            println!(" 1. Solo escanear");
-            println!(" 2. Escanear y reparar");
-            println!(" 3. Refrescar sectores lentos");
-            println!(" 4. Regenerar rango");
-            println!(" 5. Prescan (por ahora desde la CLI)");
-            println!(" 6. Speedtest (por ahora desde la CLI)");
-        }
-        Group::Rescate => {
-            println!("GRUPO · RESCATE / COPIA");
-            println!(" (el lanzamiento rescue/clone llega con el panel † de la spec;");
-            println!("  por ahora: `regrow rescue …` / `regrow clone …` desde la CLI)");
-        }
-        Group::Forense => {
-            println!("GRUPO · FORENSE (solo lectura)");
-            println!(" 1. Ver capa lógica sin montar (fs status: firmas, layout y estado según el mapa)");
-            println!(" 2. Recuperar desde la imagen (recover guiado por metadatos y tallado de último recurso: escribe solo en un directorio de salida; la imagen queda intacta)");
-        }
-        Group::Mapas => {
-            println!("GRUPO · MAPAS Y VISUALIZACIÓN");
-            println!(" (stats/diff/export/import/surfmap: por ahora desde la CLI `regrow maps …`)");
-        }
-        Group::Medio => {
-            println!("GRUPO · MEDIO");
-            println!(" 1. SMART (llega con la interfaz viva)");
-            println!(" 2. Selftest (llega con la interfaz viva)");
-            println!(" 3. Battery multipatrón († ESCRIBIR: escribe 00/AA/55/FF y restaura)");
-            println!(" 4. Sanitize († BORRAR: llega con la interfaz viva; por ahora desde la CLI)");
-        }
+        Group::Pasadas => vec![
+            "GRUPO · PASADAS".into(),
+            " 1. Solo escanear".into(),
+            " 2. Escanear y reparar".into(),
+            " 3. Refrescar sectores lentos".into(),
+            " 4. Regenerar rango".into(),
+            " 5. Prescan (por ahora desde la CLI)".into(),
+            " 6. Speedtest (por ahora desde la CLI)".into(),
+            "Esc: volver".into(),
+        ],
+        Group::Rescate => vec![
+            "GRUPO · RESCATE / COPIA".into(),
+            " (el lanzamiento rescue/clone llega con el panel † de la spec;".into(),
+            "  por ahora: `regrow rescue …` / `regrow clone …` desde la CLI)".into(),
+            "Esc: volver".into(),
+        ],
+        Group::Forense => vec![
+            "GRUPO · FORENSE (solo lectura)".into(),
+            " 1. Ver capa lógica sin montar (fs status: firmas, layout y estado según el mapa)".into(),
+            " 2. Recuperar desde la imagen (recover guiado: escribe solo en un directorio de salida; la imagen queda intacta)".into(),
+            "Esc: volver".into(),
+        ],
+        Group::Mapas => vec![
+            "GRUPO · MAPAS Y VISUALIZACIÓN".into(),
+            " (stats/diff/export/import/surfmap: por ahora desde la CLI `regrow maps …`)".into(),
+            "Esc: volver".into(),
+        ],
+        Group::Medio => vec![
+            "GRUPO · MEDIO".into(),
+            " 1. SMART (llega con la interfaz viva)".into(),
+            " 2. Selftest (llega con la interfaz viva)".into(),
+            " 3. Battery multipatrón († ESCRIBIR: escribe 00/AA/55/FF y restaura)".into(),
+            " 4. Sanitize († BORRAR: llega con la interfaz viva; por ahora desde la CLI)".into(),
+            "Esc: volver".into(),
+        ],
     }
-    println!("Esc: volver");
 }
 
-fn draw_objetivo(state: &AppState) {
-    println!();
-    println!("SELECCIÓN DE OBJETIVO (Enter o Esc en cualquier pantalla vuelve aquí con 'o')");
+pub fn objetivo_lines(state: &AppState) -> Vec<String> {
+    let mut v = vec!["SELECCIÓN DE OBJETIVO (desde cualquier pantalla con 'o')".into()];
     for (i, m) in state.objetivos.iter().enumerate() {
         let sel = if i == state.objetivo { "▶ " } else { "  " };
         let gate = if m.gate_image() { " · imagen: aviso (gate G)" } else { "" };
         let resume = if m.resumable { " · reanudable" } else { "" };
-        println!(
+        v.push(format!(
             "{sel}{}. {} — {} · {}{}{}",
             i + 1,
             m.path.display(),
@@ -826,73 +888,110 @@ fn draw_objetivo(state: &AppState) {
             m.media.label(),
             gate,
             resume
-        );
+        ));
     }
-    println!("(r + ruta para un objetivo explicito · Esc volver al menú)");
+    v.push("(o r + ruta para un objetivo explicito · Esc volver al menú)".into());
+    v
 }
 
-fn draw_reanudar(state: &AppState) {
-    println!();
-    println!("REANUDAR · checkpoints detectados");
+pub fn reanudar_lines(state: &AppState) -> Vec<String> {
+    let mut v = vec!["REANUDAR · checkpoints detectados".into()];
     if state.pendientes.is_empty() {
-        println!("(no hay pasadas interrumpidas pendientes)");
+        v.push("(no hay pasadas interrumpidas pendientes)".into());
     }
     for (i, p) in state.pendientes.iter().enumerate() {
-        println!(
-            " {}. unidad {} · {}",
-            i + 1,
-            p.unit,
-            action_label(p.accion)
-        );
+        v.push(format!(" {}. unidad {} · {}", i + 1, p.unit, action_label(p.accion)));
     }
-    println!("número elegir · Esc volver");
+    v.push("número elegir · Esc volver".into());
+    v
 }
 
-fn draw_ajuste(state: &AppState) {
-    println!();
-    println!("AJUSTE DE LA PASADA (lo que ves es lo que se aplica)");
-    println!(" 1. barrido bulk [{}] — números válidos 128/256/512/1024", state.ajuste.bulk);
-    println!(" 2. prefetch [{}] (edición completa llega con el panel de ajuste)", if state.ajuste.prefetch { "ON" } else { "OFF" });
-    println!(" 3. jobs [{}] · la puerta la decide el motor según el medio", state.ajuste.jobs.map(|j| j.to_string()).unwrap_or_else(|| "OFF".into()));
-    println!(" 4. durabilidad [auto] · fsync→mapfile SIEMPRE antes de informar");
-    println!(" 5. verificación [{}] (se activa con --verify; degrada si el medio no la expone)", if state.ajuste.verify { "ON" } else { "OFF" });
-    println!(" 6. bloque [{}] · reintentos [{}] — solo rescue/clone", state.ajuste.bloque, state.ajuste.reintentos);
-    println!(" 7. ventana [{}] (vacío = mapa completo)", match state.ajuste.ventana {
-        Some((s, e)) => format!("{s}..{e}"),
-        None => "—".into(),
-    });
-    println!("(por ahora editable en texto: «1 256» para el bulk; el resto desde la CLI)");
-    println!("Esc aplica y vuelve");
+pub fn ajuste_lines(state: &AppState) -> Vec<String> {
+    let mut v = vec![
+        "AJUSTE DE LA PASADA (lo que ves es lo que se aplica)".into(),
+        format!(
+            " 1. barrido bulk [{}] — números válidos 128/256/512/1024",
+            state.ajuste.bulk
+        ),
+        format!(
+            " 2. prefetch [{}] (edición completa llega con el panel de ajuste)",
+            if state.ajuste.prefetch { "ON" } else { "OFF" }
+        ),
+        format!(
+            " 3. jobs [{}] · la puerta la decide el motor según el medio",
+            state.ajuste.jobs.map(|j| j.to_string()).unwrap_or_else(|| "OFF".into())
+        ),
+        " 4. durabilidad [auto] · fsync→mapfile SIEMPRE antes de informar".into(),
+        format!(
+            " 5. verificación [{}] (se activa con --verify; degrada si el medio no la expone)",
+            if state.ajuste.verify { "ON" } else { "OFF" }
+        ),
+        format!(
+            " 6. bloque [{}] · reintentos [{}] — solo rescue/clone",
+            state.ajuste.bloque, state.ajuste.reintentos
+        ),
+        format!(
+            " 7. ventana [{}] (vacío = mapa completo)",
+            match state.ajuste.ventana {
+                Some((s, e)) => format!("{s}..{e}"),
+                None => "—".into(),
+            }
+        ),
+        "(por ahora editable en texto: «1 256» para el bulk; el resto desde la CLI)".into(),
+        "Esc aplica y vuelve".into(),
+    ];
+    if v.is_empty() {
+        v.push(String::new());
+    }
+    v
 }
 
-// ---------- bucle principal ----------
+// ---------- bucle principal de sesión (compartido por los dos renderers) ----------
 
 pub fn run(o: &CommonOpts) -> ExitCode {
-    let stdin = io::stdin();
-    let mut reader = stdin.lock();
-    run_with(&mut reader, o)
+    let mut io = TextIO::from_stdin();
+    let mut view = TextRenderer;
+    run_with(&mut io, &mut view, o)
 }
 
-fn run_with(reader: &mut dyn BufRead, o0: &CommonOpts) -> ExitCode {
+pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> ExitCode {
     let mut o = o0.clone();
     // Objetivo inicial: el fijado por argumentos, o el selector de siempre.
-    let initial = match model::from_opts(&o) {
-        Some(t) => t,
-        None => {
-            let disks = print_native_disks();
-            match ask(reader, "unidad: [nº de la lista], número de disco, /dev/… o imagen de archivo: ") {
-                Some(line) => match model::resolve_objective(&line, &disks) {
-                    Some(t) => t,
-                    None => {
-                        eprintln!("unidad no reconocida: {line}");
-                        return ExitCode::from(1);
-                    }
-                },
-                None => return ExitCode::SUCCESS,
+    // La apertura imprime la ficha y los avisos en modo plano (en el vivo,
+    // antes del primer frame, el usuario ve el texto completo).
+    let mut inicial: Option<Objective> = None;
+    let mut fallo = false;
+    let mut ctx_res: Option<Result<Ctx, ExitCode>> = None;
+    view.with_plain(&mut || {
+        inicial = match model::from_opts(&o) {
+            Some(t) => Some(t),
+            None => {
+                let disks = print_native_disks();
+                match ask(io, "unidad: [nº de la lista], número de disco, /dev/… o imagen de archivo: ") {
+                    Some(line) => match model::resolve_objective(&line, &disks) {
+                        Some(t) => Some(t),
+                        None => {
+                            eprintln!("unidad no reconocida: {line}");
+                            fallo = true;
+                            None
+                        }
+                    },
+                    None => None,
+                }
             }
+        };
+        if let Some(t) = &inicial {
+            ctx_res = Some(open_ctx(&mut o, t));
         }
+    });
+    if fallo {
+        return ExitCode::from(1);
+    }
+    let (Some(initial), Some(res)) = (inicial, ctx_res) else {
+        return ExitCode::SUCCESS;
     };
-    let mut ctx = match open_ctx(&mut o, &initial) {
+    let _ = initial;
+    let mut ctx = match res {
         Ok(c) => c,
         Err(code) => return code,
     };
@@ -908,18 +1007,26 @@ fn run_with(reader: &mut dyn BufRead, o0: &CommonOpts) -> ExitCode {
         match state.screen {
             Screen::Objetivo => {
                 state.objetivos = objetivos_for(&o, &ctx);
-                draw_objetivo(&state);
-                let line = match ask(reader, "Elige (o r + ruta): ") {
-                    Some(l) => l,
+                let lines = objetivo_lines(&state);
+                view.show_screen("OBJETIVO", &lines);
+                let key = match io.read_key("Elige (o r + ruta): ") {
+                    Some(k) => k,
                     None => return ExitCode::SUCCESS,
                 };
-                let key = key_from_line(&line);
                 if key == Key::Char('r') {
-                    match ask(reader, "ruta cruda o imagen: ") {
-                        Some(line) => match model::parse_objective(&line) {
-                            Some(t) => try_change_target(reader, &mut o, &mut ctx, t),
-                            None => println!("unidad no reconocida: {line}"),
-                        },
+                    match ask(io, "ruta cruda o imagen: ") {
+                        Some(line) => {
+                            if line.trim().eq_ignore_ascii_case("esc") {
+                                // Esc en el prompt vivo = cancelar (jamás una ruta)
+                            } else {
+                                match model::parse_objective(&line) {
+                                    Some(t) => {
+                                        view.with_plain(&mut || try_change_target(&mut o, &mut ctx, t.clone()))
+                                    }
+                                    None => println!("unidad no reconocida: {line}"),
+                                }
+                            }
+                        }
                         None => return ExitCode::SUCCESS,
                     }
                     continue;
@@ -931,74 +1038,74 @@ fn run_with(reader: &mut dyn BufRead, o0: &CommonOpts) -> ExitCode {
                 }
                 if matches!(tr, Transition::Volver) && state.objetivo != before {
                     let sel = state.objetivos[state.objetivo].objective.clone();
-                    try_change_target(reader, &mut o, &mut ctx, sel);
+                    view.with_plain(&mut || try_change_target(&mut o, &mut ctx, sel.clone()));
                 }
             }
             Screen::HomeSimple | Screen::HomeExpert => {
-                draw_header(&ctx);
-                if state.screen == Screen::HomeSimple {
-                    draw_home_simple();
-                } else {
-                    draw_home_expert();
-                }
-                let line = match ask(reader, "Elige: ") {
-                    Some(l) => l,
+                let expert = state.screen == Screen::HomeExpert;
+                let mut lines = vec![objective_bar(&ctx)];
+                lines.extend(if expert { home_expert_lines() } else { home_simple_lines() });
+                view.show_screen(if expert { "MODO EXPERTO" } else { "MODO SIMPLE" }, &lines);
+                let key = match io.read_key("Elige: ") {
+                    Some(k) => k,
                     None => return ExitCode::SUCCESS,
                 };
-                let tr = state.next(key_from_line(&line));
+                let tr = state.next(key);
                 if matches!(tr, Transition::Salir) {
                     return ExitCode::SUCCESS;
                 }
-                if tr == Transition::Nada && !line.trim().is_empty() {
+                if tr == Transition::Nada && key != Key::Enter {
                     println!("opción inválida");
                 }
             }
             Screen::Group(g) => {
-                draw_header(&ctx);
-                draw_group(g);
-                let line = match ask(reader, "Elige: ") {
-                    Some(l) => l,
+                let mut lines = vec![objective_bar(&ctx)];
+                lines.extend(group_lines(g));
+                view.show_screen("GRUPO", &lines);
+                let key = match io.read_key("Elige: ") {
+                    Some(k) => k,
                     None => return ExitCode::SUCCESS,
                 };
-                let tr = state.next(key_from_line(&line));
+                let tr = state.next(key);
                 if matches!(tr, Transition::Salir) {
                     return ExitCode::SUCCESS;
                 }
-                if tr == Transition::Nada && !line.trim().is_empty() {
+                if tr == Transition::Nada && key != Key::Enter {
                     println!("opción inválida");
                 }
             }
             Screen::Launch(a) => {
-                draw_header(&ctx);
-                draw_launch(&state, &ctx, &o, a);
-                let line = match ask(reader, "Enter ejecutar · Esc volver: ") {
-                    Some(l) => l,
+                let mut lines = vec![objective_bar(&ctx)];
+                lines.extend(launch_lines(&state, &ctx, &o, a));
+                view.show_screen(&format!("LANZAMIENTO · {}", action_label(a)), &lines);
+                let key = match io.read_key("Enter ejecutar · Esc volver: ") {
+                    Some(k) => k,
                     None => return ExitCode::SUCCESS,
                 };
-                let tr = state.next(key_from_line(&line));
+                let tr = state.next(key);
                 match tr {
                     Transition::Ejecutar(a2) => {
-                        launch_action(reader, &mut o, &mut ctx, &mut state, a2);
+                        view.with_plain(&mut || launch_action(io, &mut o, &mut ctx, &mut state, a2));
                     }
                     Transition::PedirPalabra { accion: _, es, en } => {
                         let prompt = format!("para ejecutar, teclee {es} (o {en}): ");
-                        let Some(word) = ask(reader, &prompt) else {
+                        let Some(word) = ask(io, &prompt) else {
                             return ExitCode::SUCCESS;
                         };
                         match state.confirmar(&word) {
-                            Transition::Ejecutar(a2) => {
-                                launch_action(reader, &mut o, &mut ctx, &mut state, a2)
-                            }
+                            Transition::Ejecutar(a2) => view.with_plain(&mut || {
+                                launch_action(io, &mut o, &mut ctx, &mut state, a2)
+                            }),
                             _ => println!("confirmación no recibida; la acción NO se ejecutó"),
                         }
                     }
                     Transition::PedirSobreescritura(_) => {
-                        let Some(ans) = ask(reader, "la imagen destino ya existe: ¿sobrescribir? (y/N): ") else {
+                        let Some(ans) = ask(io, "la imagen destino ya existe: ¿sobrescribir? (y/N): ") else {
                             return ExitCode::SUCCESS;
                         };
                         let yes = ans.trim().eq_ignore_ascii_case("y");
                         if let Transition::Ejecutar(a2) = state.confirmar_sobreescritura(yes) {
-                            launch_action(reader, &mut o, &mut ctx, &mut state, a2);
+                            view.with_plain(&mut || launch_action(io, &mut o, &mut ctx, &mut state, a2));
                         }
                     }
                     Transition::Salir => return ExitCode::SUCCESS,
@@ -1007,13 +1114,14 @@ fn run_with(reader: &mut dyn BufRead, o0: &CommonOpts) -> ExitCode {
             }
             Screen::Reanudar => {
                 state.pendientes = pendientes_from(&o);
-                draw_header(&ctx);
-                draw_reanudar(&state);
-                let line = match ask(reader, "Elige: ") {
-                    Some(l) => l,
+                let mut lines = vec![objective_bar(&ctx)];
+                lines.extend(reanudar_lines(&state));
+                view.show_screen("REANUDAR", &lines);
+                let key = match io.read_key("Elige: ") {
+                    Some(k) => k,
                     None => return ExitCode::SUCCESS,
                 };
-                let tr = state.next(key_from_line(&line));
+                let tr = state.next(key);
                 if matches!(tr, Transition::Salir) {
                     return ExitCode::SUCCESS;
                 }
@@ -1022,20 +1130,21 @@ fn run_with(reader: &mut dyn BufRead, o0: &CommonOpts) -> ExitCode {
                     if let Some(u) = state.reanudar_unit {
                         if u != o.id {
                             let t = Objective::Raw(PathBuf::from(crate::source::RawDisk::native_name(u)));
-                            try_change_target(reader, &mut o, &mut ctx, t);
+                            view.with_plain(&mut || try_change_target(&mut o, &mut ctx, t.clone()));
                             // la oferta debe traer el checkpoint de la unidad elegida
                             ctx.pending = load_pending(&o.log_dir, u).ok().flatten();
                         }
                     }
                 }
-                if tr == Transition::Nada && !line.trim().is_empty() {
+                if tr == Transition::Nada && key != Key::Enter {
                     println!("opción inválida");
                 }
             }
             Screen::Ajuste => {
-                draw_header(&ctx);
-                draw_ajuste(&state);
-                let line = match ask(reader, "ajuste (vacío = aplicar y volver): ") {
+                let mut lines = vec![objective_bar(&ctx)];
+                lines.extend(ajuste_lines(&state));
+                view.show_screen("AJUSTE", &lines);
+                let line = match ask(io, "ajuste (vacío = aplicar y volver): ") {
                     Some(l) => l,
                     None => return ExitCode::SUCCESS,
                 };
@@ -1057,60 +1166,72 @@ fn run_with(reader: &mut dyn BufRead, o0: &CommonOpts) -> ExitCode {
                 }
             }
             Screen::ViewerFs => {
-                run_fs_view(&o);
+                view.with_plain(&mut || run_fs_view(&o));
                 state.next(Key::Esc);
             }
             Screen::ViewerMaps(item) => {
-                println!(
-                    "(mapa {} llega con la interfaz viva; por ahora `regrow maps …` desde la CLI)",
-                    match item {
-                        MapasItem::Stats => "stats",
-                        MapasItem::Diff => "diff",
-                        MapasItem::Export => "export",
-                        MapasItem::Import => "import",
-                        MapasItem::Annotate => "annotate",
-                        MapasItem::Surfmap => "surfmap",
-                    }
-                );
+                view.with_plain(&mut || {
+                    println!(
+                        "(mapa {} llega con la interfaz viva; por ahora `regrow maps …` desde la CLI)",
+                        match item {
+                            super::app::MapasItem::Stats => "stats",
+                            super::app::MapasItem::Diff => "diff",
+                            super::app::MapasItem::Export => "export",
+                            super::app::MapasItem::Import => "import",
+                            super::app::MapasItem::Annotate => "annotate",
+                            super::app::MapasItem::Surfmap => "surfmap",
+                        }
+                    );
+                });
                 state.next(Key::Esc);
             }
             Screen::ViewerSmart(item) => {
-                println!(
-                    "({} llega con la interfaz viva; por ahora `regrow smart …` desde la CLI)",
-                    match item {
-                        SmartItem::Smart => "smart",
-                        SmartItem::Selftest => "selftest",
-                    }
-                );
+                view.with_plain(&mut || {
+                    println!(
+                        "({} llega con la interfaz viva; por ahora `regrow smart …` desde la CLI)",
+                        match item {
+                            super::app::SmartItem::Smart => "smart",
+                            super::app::SmartItem::Selftest => "selftest",
+                        }
+                    );
+                });
                 state.next(Key::Esc);
             }
             Screen::Islotes | Screen::IslotesVentana => {
-                println!("(el mapa de islotes y su ventana derivada llegan con M17)");
+                view.with_plain(&mut || {
+                    println!("(el mapa de islotes y su ventana derivada llegan con M17)");
+                });
                 state.next(Key::Esc);
             }
             Screen::Estado => {
-                draw_header(&ctx);
-                statistics(reader, &o);
+                view.with_plain(&mut || {
+                    println!("{}", objective_bar(&ctx));
+                    statistics(io, &o);
+                });
                 state.next(Key::Esc);
             }
             Screen::DriveMap => {
-                draw_header(&ctx);
-                statistics(reader, &o);
+                view.with_plain(&mut || {
+                    println!("{}", objective_bar(&ctx));
+                    statistics(io, &o);
+                });
                 state.next(Key::Esc);
             }
             Screen::Cierre { pendientes } => {
                 if pendientes {
-                    // en texto el mapa de islotes (M17) todavía no existe:
-                    // aviso honesto y vuelta a casa
-                    println!("(quedan sectores pendientes; el mapa de islotes para atacarlas llega con la interfaz viva)");
+                    // el mapa de islotes (M17) todavía no existe: aviso
+                    // honesto y vuelta a casa
+                    view.with_plain(&mut || {
+                        println!("(quedan sectores pendientes; el mapa de islotes para atacarlas llega con la interfaz viva)");
+                    });
                     state.ir_a_casa();
                 } else {
                     state.next(Key::Enter); // → menú
                 }
             }
             Screen::Run | Screen::Pause => {
-                // en texto la pasada es síncrona: estas pantallas las consume
-                // la interfaz viva; aquí se degradan a volver al menú
+                // la pasada es síncrona todavía (el panel vivo de progreso con
+                // hilo llega en T12/T13); aquí se degrada a volver al menú
                 state.next(Key::Esc);
             }
         }
@@ -1120,7 +1241,7 @@ fn run_with(reader: &mut dyn BufRead, o0: &CommonOpts) -> ExitCode {
 /// Ejecuta la decisión Ejecutar(action): forenses aparte y pasadas por el
 /// pipeline idéntico al 0.7.0.
 fn launch_action(
-    reader: &mut dyn BufRead,
+    io: &mut dyn KeyIO,
     o: &mut CommonOpts,
     ctx: &mut Ctx,
     state: &mut AppState,
@@ -1128,11 +1249,11 @@ fn launch_action(
 ) {
     match a {
         Action::Recover => {
-            run_recover_view(reader, o);
+            run_recover_view(io, o);
             state.next(Key::Esc);
         }
         _ => {
-            let ran = run_pipeline(reader, o, ctx, a, o.ssd_wear_ok);
+            let ran = run_pipeline(io, o, ctx, a, o.ssd_wear_ok);
             if ran {
                 state.fin_pasada(ctx.pending.is_some());
             } else {
@@ -1144,14 +1265,14 @@ fn launch_action(
     }
 }
 
-fn try_change_target(_reader: &mut dyn BufRead, o: &mut CommonOpts, ctx: &mut Ctx, t: Objective) {
+fn try_change_target(o: &mut CommonOpts, ctx: &mut Ctx, t: Objective) {
     match open_ctx(o, &t) {
         Ok(new) => *ctx = new,
         Err(_) => println!("el objetivo nuevo no se pudo abrir; se mantiene el anterior"),
     }
 }
 
-fn objetivos_for(o: &CommonOpts, ctx: &Ctx) -> Vec<super::model::MediaInfo> {
+pub fn objetivos_for(o: &CommonOpts, ctx: &Ctx) -> Vec<super::model::MediaInfo> {
     let natives = list_native_disks();
     let mut list = model::detect_list(&natives, o);
     // garantizar que el objetivo activo esté en la lista aunque no venga de opts
@@ -1161,7 +1282,7 @@ fn objetivos_for(o: &CommonOpts, ctx: &Ctx) -> Vec<super::model::MediaInfo> {
     list
 }
 
-fn pendientes_from(o: &CommonOpts) -> Vec<super::app::Pendiente> {
+pub fn pendientes_from(o: &CommonOpts) -> Vec<super::app::Pendiente> {
     list_pending(&o.log_dir)
         .into_iter()
         .map(|(unit, cp)| super::app::Pendiente {
@@ -1174,12 +1295,19 @@ fn pendientes_from(o: &CommonOpts) -> Vec<super::app::Pendiente> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::menucore::app::MapasItem;
 
     fn temp_dir(tag: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("regrow_render_{}_{}", tag, std::process::id()));
         let _ = fs::remove_dir_all(&d);
         fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    fn run_cursor(data: std::io::Cursor<&'static [u8]>, o: &CommonOpts) -> ExitCode {
+        let mut io = TextIO::from_cursor(data);
+        let mut view = TextRenderer;
+        run_with(&mut io, &mut view, o)
     }
 
     fn opts(image: PathBuf, dir: &PathBuf, id: u32) -> CommonOpts {
@@ -1308,8 +1436,7 @@ mod tests {
         let o = opts(img, &dir, 77);
         // 2 = solo escanear; Enter ejecutar; rango vacío ×2; 4 = estadísticas;
         // 1 = listar escaneados; 6 = volver; 0 = salir.
-        let mut input = std::io::Cursor::new(b"2\n\n\n\n4\n1\n6\n0\n");
-        let code = run_with(&mut input, &o);
+        let code = run_cursor(std::io::Cursor::new(b"2\n\n\n\n4\n1\n6\n0\n"), &o);
         assert_eq!(code, ExitCode::SUCCESS);
         let bytes = fs::read(o.log_dir.join("DISK77.LOG")).unwrap();
         let text = String::from_utf8_lossy(&bytes);
@@ -1330,8 +1457,7 @@ mod tests {
         fs::create_dir_all(&o.log_dir).unwrap();
         fs::write(o.log_dir.join("DISK80.journal"), b"4=B2\r\n9=R1\r\n").unwrap();
         // 2 = escanear; Enter; rango por defecto; 0 = salir.
-        let mut input = std::io::Cursor::new(b"2\n\n\n\n0\n");
-        let code = run_with(&mut input, &o);
+        let code = run_cursor(std::io::Cursor::new(b"2\n\n\n\n0\n"), &o);
         assert_eq!(code, ExitCode::SUCCESS);
         let t = fs::read_to_string(o.log_dir.join("DISK80.LOG")).unwrap();
         assert!(t.contains("4=B2"), "el menú perdió lo recuperado: {t}");
@@ -1350,8 +1476,7 @@ mod tests {
         fs::write(&img, vec![0xA5u8; 8 * 512]).unwrap();
         let o = opts(img.clone(), &dir, 78);
         // 3 = regenerar rango (simple); n = declinar las advertencias; 0 = salir.
-        let mut input = std::io::Cursor::new(b"3\nn\n0\n");
-        let code = run_with(&mut input, &o);
+        let code = run_cursor(std::io::Cursor::new(b"3\nn\n0\n"), &o);
         assert_eq!(code, ExitCode::SUCCESS);
         assert_eq!(fs::read(&img).unwrap(), vec![0xA5u8; 8 * 512]);
         assert!(!o.log_dir.join("DISK78.LOG").exists());
@@ -1367,8 +1492,7 @@ mod tests {
         fs::write(&img, vec![0xA5u8; 8 * 512]).unwrap();
         let o = opts(img.clone(), &dir, 79);
         // 9 experto · 1 pasadas · 3 refrescar; Enter; rango vacío ×2; 0 salir.
-        let mut input = std::io::Cursor::new(b"9\n1\n3\n\n\n\n0\n");
-        let code = run_with(&mut input, &o);
+        let code = run_cursor(std::io::Cursor::new(b"9\n1\n3\n\n\n\n0\n"), &o);
         assert_eq!(code, ExitCode::SUCCESS);
         assert_eq!(fs::read(&img).unwrap(), vec![0xA5u8; 8 * 512]);
         let t = fs::read_to_string(o.log_dir.join("DISK79.LOG")).unwrap();
@@ -1407,8 +1531,7 @@ mod tests {
         .unwrap();
         // 2 = escanear; Enter ejecutar; línea vacía = aceptar la oferta
         // (default Y); luego estadísticas (4), listar (1), volver (6), salir (0).
-        let mut input = std::io::Cursor::new(b"2\n\n\n4\n1\n6\n0\n");
-        let code = run_with(&mut input, &o);
+        let code = run_cursor(std::io::Cursor::new(b"2\n\n\n4\n1\n6\n0\n"), &o);
         assert_eq!(code, ExitCode::SUCCESS);
         let t = fs::read_to_string(o.log_dir.join("DISK42.LOG")).unwrap();
         assert!(t.contains("0=S1"), "span histórico preservado: {t}");
@@ -1449,8 +1572,7 @@ mod tests {
         )
         .unwrap();
         // 2 = escanear; Enter; "n" = no reanudar; rango vacío ×2; 0 = salir.
-        let mut input = std::io::Cursor::new(b"2\n\nn\n\n\n0\n");
-        let code = run_with(&mut input, &o);
+        let code = run_cursor(std::io::Cursor::new(b"2\n\nn\n\n\n0\n"), &o);
         assert_eq!(code, ExitCode::SUCCESS);
         let t = fs::read_to_string(o.log_dir.join("DISK43.LOG")).unwrap();
         assert!(t.contains("0=S1") && t.contains("99=L1"), "pasada nueva: {t}");
@@ -1470,8 +1592,7 @@ mod tests {
         fs::write(&img, vec![0u8; 16 * 512]).unwrap();
         let o = opts(img, &dir, 79);
         // 9 experto · 3 forense · 1 fs status sin mapa → el menú se repite → 0 salir.
-        let mut input = std::io::Cursor::new(b"9\n3\n1\n0\n");
-        let code = run_with(&mut input, &o);
+        let code = run_cursor(std::io::Cursor::new(b"9\n3\n1\n0\n"), &o);
         assert_eq!(code, ExitCode::SUCCESS);
         // fs status jamás escribe: ni logs ni checkpoints nuevos.
         assert!(!o.log_dir.join("DISK79.LOG").exists());
@@ -1486,8 +1607,7 @@ mod tests {
         fs::write(&img, vec![0xA5u8; 8 * 512]).unwrap();
         let o = opts(img.clone(), &dir, 76);
         // 9 experto · 5 medio · 3 battery; Enter ⇒ pide la palabra; "no" ⇒ no ejecuta; q sale.
-        let mut input = std::io::Cursor::new(b"9\n5\n3\n\nno\nq\n");
-        let code = run_with(&mut input, &o);
+        let code = run_cursor(std::io::Cursor::new(b"9\n5\n3\n\nno\nq\n"), &o);
         assert_eq!(code, ExitCode::SUCCESS);
         assert_eq!(fs::read(&img).unwrap(), vec![0xA5u8; 8 * 512]);
         assert!(!o.log_dir.join("DISK76.LOG").exists());
@@ -1501,5 +1621,30 @@ mod tests {
         assert_eq!(key_from_line("0"), Key::Num(0));
         assert_eq!(key_from_line("F"), Key::Char('f'));
         assert_eq!(key_from_line("xyz"), Key::Char('x'));
+        assert_eq!(key_from_line("esc"), Key::Esc);
+    }
+
+    #[test]
+    fn filas_de_pantalla_contienen_sus_claves() {
+        // el renderer vivo pinta estas mismas filas: si una cambia de sitio,
+        // este test lo detecta (títulos canónicos del flujo)
+        assert_eq!(home_simple_lines()[0], "MENÚ SIMPLE");
+        assert_eq!(home_expert_lines()[0], "MENÚ EXPERTO");
+        assert_eq!(group_lines(Group::Pasadas)[0], "GRUPO · PASADAS");
+        assert_eq!(group_lines(Group::Medio)[3], " 3. Battery multipatrón († ESCRIBIR: escribe 00/AA/55/FF y restaura)");
+        let state = AppState::nuevo(vec![], vec![]);
+        assert!(objetivo_lines(&state)[0].starts_with("SELECCIÓN DE OBJETIVO"));
+        assert!(reanudar_lines(&state)[0].starts_with("REANUDAR"));
+        assert!(ajuste_lines(&state)[0].starts_with("AJUSTE DE LA PASADA"));
+    }
+
+    #[test]
+    fn mapas_y_smart_degradan_a_nota_honest() {
+        // el bucle los imprime y vuelve; basta con que las filas existan
+        let v = group_lines(Group::Mapas);
+        assert!(v[1].contains("regrow maps"));
+        assert!(group_lines(Group::Medio)[1].contains("SMART"));
+        // MapasItem existe para el viewer vivo
+        let _ = MapasItem::Stats;
     }
 }
