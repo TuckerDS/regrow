@@ -805,6 +805,7 @@ mod tests {
             sectors: None,
             cells: crate::surfmap::SURFMAP_DEFAULT_CELLS,
             out_path: None,
+            lang: None,
         }
     }
 

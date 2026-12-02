@@ -38,6 +38,7 @@ mod source;
 mod speed;
 mod state;
 mod surfmap;
+mod textos;
 #[cfg(feature = "ui")]
 mod ui;
 mod tui;
@@ -125,6 +126,7 @@ pub struct CommonOpts {
     pub sectors: Option<u64>, // dominio; si falta se toma del checkpoint
     pub cells: usize,         // resolución del mapa (def 1024)
     pub out_path: Option<PathBuf>,
+    pub lang: Option<textos::Lang>,           // --lang es|en (por defecto: entorno, e inglés)
 }
 
 fn usage() -> ! {
@@ -302,6 +304,8 @@ fn usage() -> ! {
          \x20 --cells N          (surfmap) resolución 16..8192 (def 1024)\n\
          \x20 --raw N            unidad crudo nativa (root/admin requerido)\n\
          \x20 --dev PATH         ruta explícita de dispositivo crudo\n\
+         \x20 --lang es|en        idioma de los textos de interfaz (por defecto: en;\n\
+         \x20                    locale es-* del sistema también lo activa)\n\
          \x20 --version          versión y licencia\n\
          \x20 En menú, --start/--end fijan el rango sin preguntar; si no, se pregunta en cada pasada.\n\
          \x20 ReGrow © 2026 TuckerDS — software libre bajo licencia GPL-3.0-or-later,\n\
@@ -332,6 +336,16 @@ fn take_path(args: &[String], i: &mut usize, name: &str) -> PathBuf {
         std::process::exit(2);
     }
     PathBuf::from(&args[*i])
+}
+
+/// Valor de una palabra para flags de texto simple (idiomas, modos verbales).
+fn take_word(args: &[String], i: &mut usize, name: &str) -> String {
+    *i += 1;
+    if *i >= args.len() {
+        eprintln!("error: {name} necesita valor");
+        std::process::exit(2);
+    }
+    args[*i].clone()
 }
 
 /// Tasa en bytes/s con sufijos: `500K`, `2M`, `1048576`; `off`/`0` desactiva.
@@ -538,6 +552,7 @@ pub(crate) fn parse_common(args: &[String]) -> CommonOpts {
         sectors: None,
         cells: surfmap::SURFMAP_DEFAULT_CELLS,
         out_path: None,
+        lang: None,
     };
     let mut i = 0;
     let mut delay_given = false;
@@ -632,6 +647,19 @@ pub(crate) fn parse_common(args: &[String]) -> CommonOpts {
             "--sectors" => o.sectors = Some(take_num(args, &mut i, "--sectors")),
             "--cells" => o.cells = take_num(args, &mut i, "--cells").clamp(16, 8192) as usize,
             "--out" => o.out_path = Some(take_path(args, &mut i, "--out")),
+            "--lang" => {
+                let v = take_word(args, &mut i, "--lang");
+                match textos::parse_lang(&v) {
+                    Some(l) => {
+                        textos::set_override(l);
+                        o.lang = Some(l);
+                    }
+                    None => {
+                        eprintln!("{}", textos::tf("lang_err", &[("{x}", v.as_str())]));
+                        usage();
+                    }
+                }
+            }
             other => {
                 eprintln!("error: opción desconocida {other}");
                 usage();
@@ -760,6 +788,7 @@ fn resolve_range(src: &dyn SectorSource, o: &CommonOpts) -> Result<(u32, u32), E
 pub fn main() -> ExitCode {
     // Ctrl+C / kill abortan la pasada de forma limpia (registro parcial +
     // checkpoint), no matan el proceso dejando el progreso obsoleto.
+    textos::init_env();
     tui::install_signals();
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() {
@@ -3639,6 +3668,7 @@ mod tests {
             sectors: None,
             cells: surfmap::SURFMAP_DEFAULT_CELLS,
             out_path: None,
+            lang: None,
         }
     }
 
@@ -4453,6 +4483,18 @@ mod tests {
     }
 
     #[test]
+    /// El flag --lang se acepta (es/en, case-insensitive) y queda en CommonOpts;
+    /// sin flag, None (el idioma se resolverá por entorno).
+    #[test]
+    fn flag_lang_se_parsea_es_en_y_ausente() {
+        let o = parse_common(&["x.bin", "--lang", "es"].map(String::from));
+        assert_eq!(o.lang, Some(textos::Lang::Es));
+        let o2 = parse_common(&["x.bin", "--lang", "EN"].map(String::from));
+        assert_eq!(o2.lang, Some(textos::Lang::En));
+        let o3 = parse_common(&["x.bin"].map(String::from));
+        assert_eq!(o3.lang, None);
+    }
+
     fn jobs_rechaza_medio_sin_confirmar_y_no_toca_nada() {
         let dir = tw_dir("jobs_reject");
         let img = fixture_image(&dir, 64);
