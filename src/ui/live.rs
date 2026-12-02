@@ -26,6 +26,7 @@ use crate::CommonOpts;
 
 use super::keys::key_from_event;
 use super::layout;
+use super::runpanel;
 
 /// Hay una sección «plana» en curso (fuera de la pantalla alternativa):
 /// los prompts se leen entonces por stdin cocido, como en 0.7.0.
@@ -203,16 +204,49 @@ impl View for ScreenPainter {
         let _ = out.flush();
     }
 
-    /// Salida del motor o listado largo: baja a pantalla normal CON raw
-    /// mode apagado, de modo que la barra `\r`, la gramática y el Ctrl+C
-    /// (checkpoint) se comportan exactamente como en 0.7.0; luego sube.
-    fn with_plain(&mut self, f: &mut dyn FnMut()) {
+    /// Sección plana: baja de la pantalla alternativa CON raw mode apagado, de
+    /// modo que la barra `\r`, la gramática y el Ctrl+C (checkpoint) se
+    /// comportan exactamente como en 0.7.0; luego sube.
+    fn with_plain(&mut self, f: &mut dyn FnMut(&mut dyn View)) {
         let _ = disable_raw_mode();
         let _ = execute!(io::stdout(), LeaveAlternateScreen);
         PLANO.store(true, Ordering::SeqCst);
-        f();
+        f(self);
         PLANO.store(false, Ordering::SeqCst);
         let _ = io::stdout().flush();
+        self.subir();
+    }
+
+    fn run_pass(
+        &mut self,
+        job: Box<dyn FnOnce() -> ExitCode + Send>,
+        objetivo: &str,
+        rango: (u32, u32),
+    ) -> ExitCode {
+        // El panel vive EN la pantalla alternativa; al terminar se baja y el
+        // texto de la pasada (cabecera, avisos y resumen) se imprime tal cual,
+        // con el terminal ya restaurado.
+        self.subir();
+        let (code, notas) = runpanel::run_pass(job, objetivo, rango);
+        let _ = disable_raw_mode();
+        let _ = execute!(io::stdout(), LeaveAlternateScreen);
+        for l in &notas {
+            println!("{l}");
+        }
+        let _ = io::stdout().flush();
+        // Si quien llama está dentro de una sección plana, ESA sección es la que
+        // sube la sesión al cerrar: subir aquí dejaría a ciegas las notas que el
+        // llamador imprime después de la pasada.
+        if !PLANO.load(Ordering::SeqCst) {
+            self.subir();
+        }
+        code
+    }
+}
+
+impl ScreenPainter {
+    /// Subir a la pantalla alternativa con raw mode activo (la sesión viva).
+    fn subir(&mut self) {
         let _ = enable_raw_mode();
         let _ = execute!(io::stdout(), EnterAlternateScreen);
     }

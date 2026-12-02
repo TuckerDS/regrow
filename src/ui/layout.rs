@@ -55,6 +55,13 @@ pub fn frame(title: &str, lines: &[String], w: u16, h: u16) -> Vec<String> {
     out
 }
 
+/// Filas del cuerpo que ocupa una línea al envolverse a `usable` columnas
+/// (la misma regla que aplica `frame`). Sin esto, reservar espacio "por línea"
+/// miente: una fila de 83 columnas son 2 filas reales del frame.
+pub fn filas_de(line: &str, usable: usize) -> usize {
+    wrap(line, usable).len()
+}
+
 /// Parte una fila en segmentos de `w` columnas, cortando solo en espacios.
 /// El margen inicial de la fila se conserva en todos los segmentos (los
 /// paneles mantienen su alineación). Una palabra más larga que la columna
@@ -189,5 +196,13 @@ mod tests {
         // 24 filas de terminal: 1 arriba + 1 abajo + 1 prompt = 21 de cuerpo
         assert_eq!(filas_cuerpo(24), 21);
         assert_eq!(filas_cuerpo(26), 23);
+    }
+
+    #[test]
+    fn filas_de_cuenta_lo_que_realmente_envuelve() {
+        assert_eq!(filas_de("fila corta", 75), 1);
+        // una línea de 80 columnas en un cuerpo de 75 ocupa DOS filas reales
+        assert_eq!(filas_de(&"x".repeat(80), 75), 2);
+        assert_eq!(filas_de(&"x".repeat(75), 75), 1);
     }
 }

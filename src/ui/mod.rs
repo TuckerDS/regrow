@@ -12,6 +12,7 @@ pub mod guard;
 pub mod keys;
 pub mod layout;
 pub mod live;
+pub mod runpanel;
 
 /// Dimensiones mínimas para la interfaz viva (RNF-4).
 pub const MIN_ANCHO: u16 = 80;

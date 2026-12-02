@@ -2953,6 +2953,66 @@ pub(crate) fn jobs_decision(
     }
 }
 
+// El puente lo consume la capa viva (`ui`). En el build de campo, sin feature,
+// no hay panel que lo lea: las piezas se conservan igual (son la única puerta
+// de progreso y cancelación), así que aquí el código muerto es esperado.
+#[allow(dead_code)]
+/// Cadencia máxima de refresco del panel vivo: el motor emite un tick cada
+/// `UI_TICK` (100 ms), así que el panel nunca va más lento de 250 ms.
+pub(crate) const PANEL_REFRESCO_MS: u64 = 250;
+
+/// Un tick del panel: exactamente lo que el hook `ui` del motor ya emite.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PanelTick {
+    pub sector: u32,
+    pub stats: engine::EngineStats,
+    pub cells: [engine::Cell; engine::GRID_CELLS],
+}
+
+/// Lo que la pasada le cuenta a la interfaz viva: su progreso y sus líneas de
+/// texto (la cabecera, los avisos y el resumen salen del MISMO `say` de
+/// siempre, en el mismo orden).
+#[derive(Clone)]
+pub(crate) enum PanelMsg {
+    #[allow(dead_code)]
+    Tick(PanelTick),
+    #[allow(dead_code)]
+    Line(String),
+}
+
+/// Manija que la interfaz viva instala ANTES de lanzar una pasada. El motor no
+/// cambia nada: `cancel` usa la misma puerta que el ESC del panel de CLI (el
+/// hook devuelve `false` ⇒ el motor aborta y su llamada final de `progress`
+/// deja el checkpoint en el sector exacto).
+#[derive(Clone)]
+pub(crate) struct PanelBridge {
+    pub tx: std::sync::mpsc::Sender<PanelMsg>,
+    pub cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+thread_local! {
+    /// El puente vive en el HILO de la pasada: solo `process_run` corrido en
+    /// ese hilo lo ve, así ni otras pasadas concurrentes ni la CLI se enteran.
+    static PANEL: std::cell::RefCell<Option<PanelBridge>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[allow(dead_code)]
+pub(crate) fn panel_install(b: PanelBridge) {
+    PANEL.with(|p| *p.borrow_mut() = Some(b));
+}
+
+/// Copia del puente del hilo actual (None = sin panel: CLI o menú degradado).
+pub(crate) fn panel_take() -> Option<PanelBridge> {
+    PANEL.with(|p| p.borrow().clone())
+}
+
+#[allow(dead_code)]
+pub(crate) fn panel_remove() {
+    PANEL.with(|p| *p.borrow_mut() = None);
+}
+
 pub(crate) fn process_run(
     src: &mut dyn SectorSource,
     display: &str,
@@ -2967,6 +3027,11 @@ pub(crate) fn process_run(
     // Una interrupción pendiente de una pasada anterior (menú) no debe
     // abortar esta.
     tui::clear_interrupted();
+    // Puente con la interfaz viva (spec 006): si hay panel pintando, la salida
+    // de texto de esta pasada va al canal y su cancelación usa la misma puerta
+    // que el ESC del panel de CLI. El motor y sus hooks no cambian.
+    let bridge = panel_take();
+    let panelled = bridge.is_some();
     let mut opts = build_opts(o, mode, start, end, src.media(), plan.is_some());
     // Panel honesto (RF-6): garantía efectivamente aplicada en este destino
     // (resultado de la sonda de laboratorio), nada más que eso.
@@ -3013,7 +3078,13 @@ pub(crate) fn process_run(
     opts.jobs = match jobs_decision(o.jobs, mode, surgical, src.media()) {
         Ok((jobs, aviso)) => {
             if let Some(a) = aviso {
-                println!("{a}");
+                // el aviso del techo también llega al panel si lo hay
+                match &bridge {
+                    Some(b) => {
+                        let _ = b.tx.send(PanelMsg::Line(a));
+                    }
+                    None => println!("{a}"),
+                }
             }
             jobs
         }
@@ -3027,12 +3098,16 @@ pub(crate) fn process_run(
     // envoltado automático mezclándose con las filas vivas desalinea el
     // panel (bug de campo 2026-11-19, mensaje PASE ABORTADO de ~100 col).
     let paint = tui::paint();
-    let live = paint.on;
-    // Con terminal, los mensajes se terminan con \r\n: en modo raw (ONLCR
-    // apagado por cfmakeraw) un \n pelado NO resetea la columna — escalera
-    // (bug de campo 2026-11-19, resumen tras el panel). \r\n es correcto
-    // también en modo cooked.
+    // Con puente vivo el panel es el que pinta: el panel de CLI se aparta para
+    // no pelearse con el frame (la barra y las filas las dibuja el panel).
+    let live = paint.on && !panelled;
+    // Con raw activo (interfaz viva) un \n pelado escalona: el texto de la
+    // pasada viaja por el puente y se imprime al final, en modo cooked.
     let say = |s: String| {
+        if let Some(b) = &bridge {
+            let _ = b.tx.send(PanelMsg::Line(s));
+            return;
+        }
         if paint.on {
             let text = if paint.cols > 0 {
                 tui::wrap_text(&s, paint.cols)
@@ -3287,6 +3362,19 @@ pub(crate) fn process_run(
             if tui::interrupted() {
                 return false;
             }
+            if let Some(b) = &bridge {
+                // Cancelación del panel (ESC/Ctrl+C leídos por la interfaz):
+                // la misma salida que el ESC del panel de CLI, con su
+                // checkpoint garantizado por la llamada final de `progress`.
+                if b.cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                    return false;
+                }
+                let _ = b.tx.send(PanelMsg::Tick(PanelTick {
+                    sector,
+                    stats: *stats,
+                    cells: *cells,
+                }));
+            }
             if live {
                 if let Some(k) = tui::poll_key(0) {
                     if k == tui::ESC {
@@ -3294,7 +3382,7 @@ pub(crate) fn process_run(
                     }
                 }
             }
-            if !live && last_status.elapsed().as_secs() >= 30 {
+            if !live && !panelled && last_status.elapsed().as_secs() >= 30 {
                 last_status = Instant::now();
                 // Con tramos del mapa, el % y el ETA se miden sobre los sectores
                 // pendientes: el rango del disco no es el trabajo real.
@@ -3381,8 +3469,8 @@ pub(crate) fn process_run(
             },
         };
         let draw_bar = |cells: &[Cell; GRID_CELLS]| {
-            if live {
-                return; // la barra la pinta el panel vivo
+            if live || panelled {
+                return; // la barra la pinta el panel vivo (o el panel del menú)
             }
             let bar: String = cells.iter().map(|c| c.glyph()).collect();
             if bar != last_bar {
@@ -3405,7 +3493,7 @@ pub(crate) fn process_run(
         // El RawGuard se suelta aquí: el resumen, la cadena de logs y los
         // hints posteriores se imprimen con el modo cooked restaurado.
     }
-    if !live {
+    if !live && !panelled {
         // La barra degradada de pipe no termina en \n: cerrar la fila.
         let _ = writeln!(std::io::stdout());
     }
@@ -4283,7 +4371,7 @@ mod tests {
     /// Solo la sección de registros del log (hasta la primera línea en blanco).
     /// Contar banderas sobre el texto completo es un error de medida: el pie
     /// `Created=<asctime>` contiene `=T` los martes y los jueves (`Created=Tue`,
-    /// `Created=Thu`) y `=S` sábado y domingo, así el conteo dependía del día.
+    /// `Created=Thu`) y `=S` sábado y domingo, y el conteo dependería del día.
     fn solo_registros(text: &str) -> String {
         text.lines()
             .take_while(|l| !l.trim().is_empty())
@@ -4797,5 +4885,175 @@ mod tests {
         fs::set_permissions(&jp, fs::Permissions::from_mode(0o644)).ok();
         assert!(jp.exists(), "se retiró un journal que no pudimos leer");
         fs::remove_dir_all(&dir).ok();
+    }
+
+    // ---------- puente del panel vivo (progreso + cancelación con checkpoint) ----------
+
+    /// Fuente sintética lenta: permite ver el progreso crecer y cancelarlo a mitad.
+    struct SlowSrc {
+        n: u64,
+        tick: Duration,
+    }
+    impl SectorSource for SlowSrc {
+        fn sector_count(&self) -> u64 {
+            self.n
+        }
+        fn read_sector(&mut self, _lba: u64, buf: &mut [u8; source::SECTOR_SIZE]) -> std::io::Result<()> {
+            for b in buf.iter_mut() {
+                *b = 0x5A;
+            }
+            std::thread::sleep(self.tick);
+            Ok(())
+        }
+        fn write_sector(&mut self, _lba: u64, buf: &[u8; source::SECTOR_SIZE]) -> std::io::Result<()> {
+            let _ = buf;
+            Ok(())
+        }
+    }
+
+    fn panel_dir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("regrow_panel_{tag}_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    // Fuente sintética: 30 µs por sector ⇒ un bloque bulk de 1024 tarda ~31 ms,
+    // así que el motor emite su tick cada `UI_TICK` (como con un medio real
+    // rápido) y el rango da para varios ticks antes de cancelar.
+    const PANEL_SECTORES: u32 = 100_000;
+    const PANEL_TICK: Duration = Duration::from_micros(30);
+
+    #[test]
+    fn el_puente_entrega_progreso_y_cancelar_deja_checkpoint() {
+        let dir = panel_dir("cancel");
+        let o = opts(&dir, 4242, false);
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (tx, rx) = std::sync::mpsc::channel::<PanelMsg>();
+        let cancel_hilo = cancel.clone();
+        let h = std::thread::spawn(move || {
+            // el puente se instala EN el hilo de la pasada: solo él lo ve
+            panel_install(PanelBridge {
+                tx,
+                cancel: cancel_hilo,
+            });
+            let mut src = SlowSrc { n: PANEL_SECTORES as u64, tick: PANEL_TICK };
+            let code = process_run(&mut src, "lento.img", None, &o, 0, PANEL_SECTORES, RunMode::Scan, None, None);
+            panel_remove();
+            code
+        });
+        let mut sectores = Vec::new();
+        let mut lineas = Vec::new();
+        let mut cadencia = Duration::from_secs(0);
+        let mut ultimo = Instant::now();
+        let mut primer_tick = true;
+        let mut vistos_mapa = false;
+        let t0 = Instant::now();
+        while t0.elapsed() < Duration::from_secs(60) {
+            match rx.recv_timeout(Duration::from_millis(400)) {
+                Ok(PanelMsg::Tick(t)) => {
+                    if primer_tick {
+                        // la cadencia se mide entre ticks consecutivos: el arranque
+                        // de la pasada (sondas, cabecera) no es refresco del panel
+                        primer_tick = false;
+                    } else {
+                        cadencia = cadencia.max(ultimo.elapsed());
+                    }
+                    ultimo = Instant::now();
+                    sectores.push(t.sector);
+                    if t.cells.iter().any(|c| *c != Cell::Empty) {
+                        vistos_mapa = true;
+                    }
+                    if sectores.len() >= 5 {
+                        cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                }
+                Ok(PanelMsg::Line(l)) => lineas.push(l),
+                Err(_) => {
+                    if h.is_finished() {
+                        break;
+                    }
+                }
+            }
+        }
+        let code = h.join().unwrap();
+        assert!(sectores.len() >= 5, "el panel recibe ticks de progreso");
+        assert!(
+            sectores.windows(2).all(|w| w[1] >= w[0]),
+            "el progreso avanza: {sectores:?}"
+        );
+        assert!(vistos_mapa, "los ticks llegan con el mapa del motor pintado");
+        assert!(
+            cadencia <= Duration::from_millis(PANEL_REFRESCO_MS + 150),
+            "el motor emite cada {:?}: el panel nunca va más lento de {PANEL_REFRESCO_MS} ms (peor hueco {cadencia:?})",
+            engine::UI_TICK
+        );
+        assert!(
+            lineas.iter().any(|l| l.contains("modo ESCANEO")),
+            "la cabecera de la pasada llega al panel: {lineas:?}"
+        );
+        assert_ne!(code, ExitCode::SUCCESS, "cancelada: la pasada no se completó");
+        assert!(
+            lineas.iter().any(|l| l.contains("PASE ABORTADO")),
+            "el panel ve el aviso honesto de abortado: {lineas:?}"
+        );
+        // semántica 0.7.0 intacta: checkpoint en el sector exacto de la pausa
+        let cp = state::load_pending(&dir, 4242)
+            .unwrap()
+            .expect("cancelar debe dejar checkpoint");
+        assert!(
+            cp.last_sector > 0 && cp.last_sector < PANEL_SECTORES,
+            "checkpoint a mitad del rango: {}",
+            cp.last_sector
+        );
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn el_panel_no_ralentiza_la_pasada() {
+        // mismo trabajo, dos caminos: con panel activo y sin él (como `tail` de CLI)
+        let correr = |dir: &PathBuf, con_panel: bool| {
+            let o = opts(dir, 4343, false);
+            let (tx, rx) = std::sync::mpsc::channel::<PanelMsg>();
+            let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let t0 = Instant::now();
+            let h = std::thread::spawn(move || {
+                if con_panel {
+                    panel_install(PanelBridge { tx, cancel: cancel.clone() });
+                } else {
+                    drop(tx);
+                }
+                let mut src = SlowSrc { n: PANEL_SECTORES as u64, tick: PANEL_TICK };
+                let code = process_run(&mut src, "lento.img", None, &o, 0, PANEL_SECTORES, RunMode::Scan, None, None);
+                panel_remove();
+                code
+            });
+            if con_panel {
+                // el panel drena su canal sin bloquear al motor (try_send del hook)
+                while !h.is_finished() {
+                    let _ = rx.recv_timeout(Duration::from_millis(50));
+                }
+                while rx.try_recv().is_ok() {}
+            }
+            let code = h.join().unwrap();
+            let el = t0.elapsed();
+            assert_eq!(code, ExitCode::SUCCESS, "pasada completa sin cancelación");
+            el
+        };
+        let dir_a = panel_dir("sintecho");
+        let dir_b = panel_dir("conpanel");
+        let sin = correr(&dir_a, false);
+        let con = correr(&dir_b, true);
+        // tolerancia holgada: el puente no puede costar más de la mitad del trabajo
+        let techo = sin + sin / 2 + Duration::from_millis(400);
+        assert!(
+            con <= techo,
+            "con panel {:?} vs sin panel {:?} (techo {:?})",
+            con,
+            sin,
+            techo
+        );
+        fs::remove_dir_all(&dir_a).ok();
+        fs::remove_dir_all(&dir_b).ok();
     }
 }

@@ -52,8 +52,20 @@ pub trait View {
     /// Secciones cuya salida es del motor o un listado largo: el renderer de
     /// texto las imprime tal cual; el vivo baja de la pantalla alternativa
     /// para que salgan en pantalla normal (barra `\r` y Ctrl+C intactos).
-    fn with_plain(&mut self, f: &mut dyn FnMut()) {
-        f();
+    /// El cierre recibe el MISMO renderer para poder lanzar dentro una pasada
+    /// con panel (`run_pass`).
+    fn with_plain(&mut self, f: &mut dyn FnMut(&mut dyn View));
+    /// Pasada larga. El renderer de texto la corre tal cual (el camino de
+    /// siempre); la interfaz viva la corre en un hilo propio mientras pinta el
+    /// panel de ejecución. `rango` es el tramo real que recorre el motor.
+    fn run_pass(
+        &mut self,
+        job: Box<dyn FnOnce() -> ExitCode + Send>,
+        objetivo: &str,
+        rango: (u32, u32),
+    ) -> ExitCode {
+        let _ = (objetivo, rango);
+        job()
     }
 }
 
@@ -121,6 +133,12 @@ impl View for TextRenderer {
             println!("{l}");
         }
         let _ = title; // el texto plano ya trae su título en la primera fila
+    }
+    // El texto plano ya está plano: la sección se imprime tal cual y el cierre
+    // recibe el mismo renderer para lanzar su pasada sin panel.
+    fn with_plain(&mut self, f: &mut dyn FnMut(&mut dyn View)) {
+        let this = self as &mut dyn View;
+        f(this);
     }
 }
 
@@ -432,6 +450,7 @@ pub fn launch_lines(state: &AppState, ctx: &Ctx, o: &CommonOpts, a: Action) -> V
 /// en modo escritura → `process_run` → relectura del checkpoint.
 fn run_pipeline(
     io: &mut dyn KeyIO,
+    view: &mut dyn View,
     o: &mut CommonOpts,
     ctx: &mut Ctx,
     action: Action,
@@ -532,7 +551,7 @@ fn run_pipeline(
         return false;
     }
     let write_mode = mode != RunMode::Scan;
-    let (display, mut src) = match ctx.target.open(write_mode) {
+    let (display, src) = match ctx.target.open(write_mode) {
         Ok(v) => v,
         Err(e) => {
             eprintln!("error abriendo la unidad: {e}");
@@ -550,15 +569,27 @@ fn run_pipeline(
     } else {
         o.clone()
     };
-    let code = process_run_menu(
-        &mut *src,
-        &display,
-        ctx.dev_path.as_deref(),
-        &oo,
-        start as u32,
-        end as u32,
-        mode,
-        prev.as_ref(),
+    // La pasada corre en el renderer: texto plano = aquí mismo; interfaz viva =
+    // hilo del motor + panel de ejecución (con su checkpoint garantizado por el
+    // hook `progress` del motor, igual que en CLI).
+    let dev_path = ctx.dev_path.clone();
+    let etiqueta = display.clone();
+    let code = view.run_pass(
+        Box::new(move || {
+            let mut src = src;
+            process_run_menu(
+                &mut *src,
+                &display,
+                dev_path.as_deref(),
+                &oo,
+                start as u32,
+                end as u32,
+                mode,
+                prev.as_ref(),
+            )
+        }),
+        &etiqueta,
+        (start as u32, end as u32),
     );
     if code != ExitCode::SUCCESS {
         println!("(la pasada terminó con error o fue interrumpida; el menú continúa)");
@@ -1009,7 +1040,7 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
     let mut inicial: Option<Objective> = None;
     let mut fallo = false;
     let mut ctx_res: Option<Result<Ctx, ExitCode>> = None;
-    view.with_plain(&mut || {
+    view.with_plain(&mut |_v| {
         inicial = match model::from_opts(&o) {
             Some(t) => Some(t),
             None => {
@@ -1068,7 +1099,7 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                             } else {
                                 match model::parse_objective(&line) {
                                     Some(t) => {
-                                        view.with_plain(&mut || try_change_target(&mut o, &mut ctx, t.clone()))
+                                        view.with_plain(&mut |_v| try_change_target(&mut o, &mut ctx, t.clone()))
                                     }
                                     None => println!("unidad no reconocida: {line}"),
                                 }
@@ -1085,7 +1116,7 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                 }
                 if matches!(tr, Transition::Volver) && state.objetivo != before {
                     let sel = state.objetivos[state.objetivo].objective.clone();
-                    view.with_plain(&mut || try_change_target(&mut o, &mut ctx, sel.clone()));
+                    view.with_plain(&mut |_v| try_change_target(&mut o, &mut ctx, sel.clone()));
                 }
             }
             Screen::HomeSimple | Screen::HomeExpert => {
@@ -1132,7 +1163,7 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                 let tr = state.next(key);
                 match tr {
                     Transition::Ejecutar(a2) => {
-                        view.with_plain(&mut || launch_action(io, &mut o, &mut ctx, &mut state, a2));
+                        view.with_plain(&mut |v| launch_action(io, v, &mut o, &mut ctx, &mut state, a2));
                     }
                     Transition::PedirPalabra { accion: _, es, en } => {
                         let prompt = format!("para ejecutar, teclee {es} (o {en}): ");
@@ -1140,8 +1171,8 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                             return ExitCode::SUCCESS;
                         };
                         match state.confirmar(&word) {
-                            Transition::Ejecutar(a2) => view.with_plain(&mut || {
-                                launch_action(io, &mut o, &mut ctx, &mut state, a2)
+                            Transition::Ejecutar(a2) => view.with_plain(&mut |v| {
+                                launch_action(io, v, &mut o, &mut ctx, &mut state, a2)
                             }),
                             _ => println!("confirmación no recibida; la acción NO se ejecutó"),
                         }
@@ -1152,7 +1183,7 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                         };
                         let yes = ans.trim().eq_ignore_ascii_case("y");
                         if let Transition::Ejecutar(a2) = state.confirmar_sobreescritura(yes) {
-                            view.with_plain(&mut || launch_action(io, &mut o, &mut ctx, &mut state, a2));
+                            view.with_plain(&mut |v| launch_action(io, v, &mut o, &mut ctx, &mut state, a2));
                         }
                     }
                     Transition::Salir => return ExitCode::SUCCESS,
@@ -1177,7 +1208,7 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                     if let Some(u) = state.reanudar_unit {
                         if u != o.id {
                             let t = Objective::Raw(PathBuf::from(crate::source::RawDisk::native_name(u)));
-                            view.with_plain(&mut || try_change_target(&mut o, &mut ctx, t.clone()));
+                            view.with_plain(&mut |_v| try_change_target(&mut o, &mut ctx, t.clone()));
                             // la oferta debe traer el checkpoint de la unidad elegida
                             ctx.pending = load_pending(&o.log_dir, u).ok().flatten();
                         }
@@ -1213,11 +1244,11 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                 }
             }
             Screen::ViewerFs => {
-                view.with_plain(&mut || run_fs_view(&o));
+                view.with_plain(&mut |_v| run_fs_view(&o));
                 state.next(Key::Esc);
             }
             Screen::ViewerMaps(item) => {
-                view.with_plain(&mut || {
+                view.with_plain(&mut |_v| {
                     println!(
                         "(mapa {} llega con la interfaz viva; por ahora `regrow maps …` desde la CLI)",
                         match item {
@@ -1233,7 +1264,7 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                 state.next(Key::Esc);
             }
             Screen::ViewerSmart(item) => {
-                view.with_plain(&mut || {
+                view.with_plain(&mut |_v| {
                     println!(
                         "({} llega con la interfaz viva; por ahora `regrow smart …` desde la CLI)",
                         match item {
@@ -1245,20 +1276,20 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                 state.next(Key::Esc);
             }
             Screen::Islotes | Screen::IslotesVentana => {
-                view.with_plain(&mut || {
+                view.with_plain(&mut |_v| {
                     println!("(el mapa de islotes y su ventana derivada llegan con M17)");
                 });
                 state.next(Key::Esc);
             }
             Screen::Estado => {
-                view.with_plain(&mut || {
+                view.with_plain(&mut |_v| {
                     println!("{}", objective_bar(&ctx));
                     statistics(io, &o);
                 });
                 state.next(Key::Esc);
             }
             Screen::DriveMap => {
-                view.with_plain(&mut || {
+                view.with_plain(&mut |_v| {
                     println!("{}", objective_bar(&ctx));
                     statistics(io, &o);
                 });
@@ -1268,7 +1299,7 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                 if pendientes {
                     // el mapa de islotes (M17) todavía no existe: aviso
                     // honesto y vuelta a casa
-                    view.with_plain(&mut || {
+                    view.with_plain(&mut |_v| {
                         println!("(quedan sectores pendientes; el mapa de islotes para atacarlas llega con la interfaz viva)");
                     });
                     state.ir_a_casa();
@@ -1289,6 +1320,7 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
 /// pipeline idéntico al 0.7.0.
 fn launch_action(
     io: &mut dyn KeyIO,
+    view: &mut dyn View,
     o: &mut CommonOpts,
     ctx: &mut Ctx,
     state: &mut AppState,
@@ -1300,7 +1332,7 @@ fn launch_action(
             state.next(Key::Esc);
         }
         _ => {
-            let ran = run_pipeline(io, o, ctx, a, o.ssd_wear_ok);
+            let ran = run_pipeline(io, view, o, ctx, a, o.ssd_wear_ok);
             if ran {
                 state.fin_pasada(ctx.pending.is_some());
             } else {
