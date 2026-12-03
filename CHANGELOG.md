@@ -79,6 +79,17 @@ y el versionado sigue [Semantic Versioning](https://semver.org/lang/es/).
   conocen el objetivo elegido en el menú: al abrirse el contexto se espeja en
   las opciones de la CLI equivalente (antes respondían «el objetivo falta»
   cuando el objetivo no vino de argumentos).
+- El speedtest del menú y el arranque de selftest por letra viajan ahora por
+  la pantalla normal: las preguntas de sector con la gramática de la CLI y el
+  resumen a la vista hasta que el operador pulsa Enter (antes el resumen
+  imprimía bajo el menú y desaparecía).
+- Teclas cocidas por el terminal: cuando «Esc + tecla» llegaban juntas
+  mientras la interfaz redibujaba, crossterm las entregaba como un solo
+  combinación sin papel de menú y la navegación se clavaba; la máquina las separa en
+  las dos teclas que el operador realmente pulsó.
+- Las preguntas de la sección plana (sectores, rutas, ventana) usan el mismo
+  lector que la pantalla viva: ya no pueden quedarse colgadas por una tecla
+  consumida antes por el otro lector.
 
 ## [0.7.0] - 2026-12-02
 

@@ -9,7 +9,8 @@
 //! panel vivo de progreso con hilo llega en T12/T13.
 
 use std::cell::RefCell;
-use std::io::{self, BufRead, Write};
+use std::collections::VecDeque;
+use std::io::{self, Write};
 use std::process::ExitCode;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -25,7 +26,7 @@ use crate::menucore::app::{from_mouse, PasadaVista, FrameLayout, Key, MouseTap};
 use crate::menucore::render_text::{key_from_line, KeyIO, View};
 use crate::CommonOpts;
 
-use super::keys::key_from_event;
+use super::keys::{key_from_event, split_alt_combo};
 use super::layout;
 use super::runpanel;
 
@@ -65,19 +66,23 @@ impl Live {
 }
 
 struct KeyReader {
-    stdin: Box<dyn BufRead>,
     layout: Rc<RefCell<FrameLayout>>,
+    /// Teclas separadas de un combo ALT cocido (Esc+tecla) aún no consumidas.
+    pendientes: VecDeque<Key>,
 }
 
 impl KeyReader {
     fn new(layout: Rc<RefCell<FrameLayout>>) -> Self {
-        KeyReader { stdin: Box::new(io::stdin().lock()), layout }
+        KeyReader { layout, pendientes: VecDeque::new() }
     }
 
     /// Lee una tecla de menú en pantalla alternativa. Bloquea hasta que
     /// llega una tecla con papel (un timeout de poll jamás cierra la
     /// sesión: eso solo lo hace el cierre real del terminal).
     fn read_key_live(&mut self, prompt: &str) -> Option<Key> {
+        if let Some(k) = self.pendientes.pop_front() {
+            return Some(k);
+        }
         self.draw_prompt(prompt, "")?;
         loop {
             let ev = match crossterm::event::read() {
@@ -96,6 +101,17 @@ impl KeyReader {
             }
             if let Some(k) = key_from_event(&ev) {
                 return Some(k);
+            }
+            if let crossterm::event::Event::Key(k) = &ev {
+                if k.kind == crossterm::event::KeyEventKind::Press {
+                    if let Some((esc, tecla)) = split_alt_combo(k) {
+                        // «Esc + tecla» cocidos en un evento: la Esc manda
+                        // primero (es lo que el operador pulsó), la tecla
+                        // queda en cola para la siguiente lectura.
+                        self.pendientes.push_back(tecla);
+                        return Some(esc);
+                    }
+                }
             }
         }
     }
@@ -148,17 +164,46 @@ impl KeyReader {
 
     /// Sección plana: lectura por línea cocida, igual que el renderer de
     /// texto (la usan las estadísticas y las preguntas dentro de `with_plain`).
+    /// Viaja por los mismos eventos crossterm que la pantalla viva (campo A2
+    /// 2026-12-03): con el terminal cocido la línea llega entera al Enter y el
+    /// eco lo hace el tty; un lector distinto (BufReader sobre el fd) competía
+    /// por los bytes con crossterm y cocía Enter de regalo — la pregunta del
+    /// sector se colgaba esperando una tecla que ya había sido tragada.
     fn read_line_plain(&mut self, prompt: &str) -> Option<String> {
         print!("{prompt}");
         let _ = io::stdout().flush();
-        let mut line = String::new();
-        match self.stdin.read_line(&mut line) {
-            Ok(0) | Err(_) => None,
-            Ok(_) => {
-                while line.ends_with('\n') || line.ends_with('\r') {
-                    line.pop();
+        let mut buf = String::new();
+        loop {
+            use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
+            if !crossterm::event::poll(std::time::Duration::from_millis(250)).unwrap_or(false) {
+                continue;
+            }
+            let ev = match crossterm::event::read() {
+                Ok(ev) => ev,
+                Err(_) => return None, // terminal cerrada: como EOF en texto
+            };
+            if let Event::Key(k) = ev {
+                if k.kind != KeyEventKind::Press {
+                    continue;
                 }
-                Some(line)
+                match k.code {
+                    KeyCode::Enter => return Some(buf),
+                    // Cancelar con la misma señal que la pantalla viva: todas
+                    // las puertas entienden «esc» como declinación.
+                    KeyCode::Esc => return Some("esc".into()),
+                    KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => {
+                        return Some("esc".into())
+                    }
+                    KeyCode::Backspace => {
+                        buf.pop();
+                    }
+                    KeyCode::Char(c)
+                        if !k.modifiers.contains(KeyModifiers::CONTROL) && !c.is_control() =>
+                    {
+                        buf.push(c);
+                    }
+                    _ => {}
+                }
             }
         }
     }

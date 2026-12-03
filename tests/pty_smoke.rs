@@ -375,7 +375,46 @@ fn el_visor_deja_su_salida_visible() {
             "el visor debe conocer el objetivo elegido en el menú: {}",
             String::from_utf8_lossy(&out)
         );
-        teclear(master, b"\r"); // Enter: el operador devuelve el menú cuando quiere
+        // Fase speedtest (campo A2, tercera parte): (Group MEDIO→esc→experto
+        // 1→6). El resumen de la ejecución ligera también debe quedar a la
+        // vista: dos pistas de pausa en total (smart + speedtest).
+        teclear(master, b"\r"); // Enter: el operador devuelve el menú tras smart
+        std::thread::sleep(Duration::from_millis(500));
+        drain(master, &mut out);
+        teclear(master, b"\x1b"); // MEDIO → experto
+        std::thread::sleep(Duration::from_millis(500));
+        drain(master, &mut out);
+        teclear(master, b"1"); // GROUP · PASADAS
+        std::thread::sleep(Duration::from_millis(500));
+        drain(master, &mut out);
+        teclear(master, b"6"); // LAUNCH · speedtest
+        std::thread::sleep(Duration::from_millis(600));
+        drain(master, &mut out);
+        teclear(master, b"\r"); // Enter: ejecutar
+        std::thread::sleep(Duration::from_millis(600));
+        drain(master, &mut out);
+        teclear(master, b"\r"); // first sector: default 0
+        std::thread::sleep(Duration::from_millis(500));
+        drain(master, &mut out);
+        teclear(master, b"\r"); // last sector: default total (64 KiB = rápido)
+        let pista = b"return to the menu";
+        let mut pausas = 0usize;
+        // Presupuesto propio: t0 ya gastó el suyo en el bootstrap y el smart.
+        let t_speed = Instant::now();
+        while t_speed.elapsed() < Duration::from_secs(15) {
+            drain(master, &mut out);
+            pausas = out.windows(pista.len()).filter(|w| w == pista).count();
+            if pausas >= 2 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(
+            pausas >= 2,
+            "el resumen de la speedtest debía quedarse visible con su propia pausa: {}",
+            String::from_utf8_lossy(&out)
+        );
+        teclear(master, b"\r"); // Enter tras la speedtest
         std::thread::sleep(Duration::from_millis(500));
         drain(master, &mut out);
         teclear(master, b"q");

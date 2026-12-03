@@ -45,6 +45,23 @@ pub fn key_from_key_event(k: &KeyEvent) -> Option<Key> {
     }
 }
 
+/// Combo cocido por el terminal: si «Esc + tecla» llegaron juntos mientras la
+/// interfaz redibujaba, crossterm los cocina en UN solo evento ALT (ESC+1 →
+/// Alt+1). En regrow ningún Acorde Alt tiene papel de menú, así que el único
+/// sentido posible es el que el operador realmente pulsó: primero Esc, luego
+/// la tecla. La máquina los separa en dos teclas (campo A2 / smoke `el_visor`:
+/// sin separar, la Esc de navegación se tragaba entera y el menú se quedaba
+/// clavado redibujando el mismo grupo). None = combo sin papel (p. ej. Alt+↑).
+pub fn split_alt_combo(k: &KeyEvent) -> Option<(Key, Key)> {
+    if !k.modifiers.contains(KeyModifiers::ALT) || k.modifiers.contains(KeyModifiers::CONTROL) {
+        return None;
+    }
+    let mut mods = k.modifiers;
+    mods.remove(KeyModifiers::ALT);
+    let tecla = key_from_key_event(&KeyEvent::new(k.code, mods))?;
+    Some((Key::Esc, tecla))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -81,6 +98,24 @@ mod tests {
         assert_eq!(key_from_event(&key(KeyCode::Up, KeyModifiers::NONE)), None);
         assert_eq!(key_from_event(&key(KeyCode::Backspace, KeyModifiers::NONE)), None);
         assert_eq!(key_from_event(&key(KeyCode::Char('f'), KeyModifiers::ALT)), None);
+    }
+
+    #[test]
+    fn el_combo_alt_cocido_se_separa_en_esc_y_tecla() {
+        // «Esc + 1» llegados juntos (redibujo en medio): crossterm los entrega
+        // como un único Alt+1; la máquina los separa en las dos teclas reales.
+        let alt1 = KeyEvent::new(KeyCode::Char('1'), KeyModifiers::ALT);
+        assert_eq!(split_alt_combo(&alt1), Some((Key::Esc, Key::Num(1))));
+        let alt_shift_e = KeyEvent::new(KeyCode::Char('E'), KeyModifiers::ALT | KeyModifiers::SHIFT);
+        assert_eq!(split_alt_combo(&alt_shift_e), Some((Key::Esc, Key::Char('e'))));
+        // sin papel: combo sobre tecla sin menú, y Ctrl+Alt (Acorde real)
+        let alt_up = KeyEvent::new(KeyCode::Up, KeyModifiers::ALT);
+        assert_eq!(split_alt_combo(&alt_up), None);
+        let ctrl_alt_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::ALT | KeyModifiers::CONTROL);
+        assert_eq!(split_alt_combo(&ctrl_alt_c), None);
+        // un evento normal NO es un combo: nada que separar
+        let suelto = KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE);
+        assert_eq!(split_alt_combo(&suelto), None);
     }
 
     #[test]

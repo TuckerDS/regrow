@@ -2186,6 +2186,7 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                         Transition::EjecutarLigero(Action::Selftest(k)) => {
                             view.with_plain(&mut |_v| {
                                 let _ = run_selftest_view(&o, Some(k));
+                                pause_view(io);
                             });
                         }
                         Transition::Salir => return ExitCode::SUCCESS,
@@ -2373,35 +2374,29 @@ fn launch_action(
         }
         Action::Speedtest => {
             // No es un modo del motor: cronómetro puro de solo lectura, por el
-            // mismo camino de la CLI (build_opts dentro). El ajuste del panel
+            // mismo camino que la CLI (build_opts dentro). El ajuste del panel
             // se aplica como en cualquier pasada; el dominio es rango o ventana
-            // (si la CLI no lo fijó con --start/--end, se pregunta).
-            let mut oo = opts_efectivos(o, &state.ajuste, None);
+            // (si la CLI no lo fijó con --start/--end, se pregunta). Todo el
+            // trámite viaja EN plano (campo A2): preguntas con la gramática de
+            // la CLI, resumen visible hasta el Enter del operador.
             let total64 = ctx.total as u64;
-            if oo.start == 0 && oo.end.is_none() {
-                let start = match ask_sector(io, &textos::t("rt_first_q"), 0, total64) {
-                    Some(v) => v,
-                    None => {
-                        state.next(Key::Esc);
-                        return;
-                    }
-                };
-                let end = match ask_sector(
-                    io,
-                    &textos::t("rt_last_q"),
-                    total64,
-                    total64,
-                ) {
-                    Some(v) => v,
-                    None => {
-                        state.next(Key::Esc);
-                        return;
-                    }
-                };
-                oo.start = start.min(u32::MAX as u64) as u32;
-                oo.end = Some(end.min(u32::MAX as u64) as u32);
-            }
-            let _ = run_speedtest_view(&mut oo, state.speed_seek);
+            view.with_plain(&mut |_v| {
+                let mut oo = opts_efectivos(o, &state.ajuste, None);
+                if oo.start == 0 && oo.end.is_none() {
+                    let start = match ask_sector(io, &textos::t("rt_first_q"), 0, total64) {
+                        Some(v) => v,
+                        None => return,
+                    };
+                    let end = match ask_sector(io, &textos::t("rt_last_q"), total64, total64) {
+                        Some(v) => v,
+                        None => return,
+                    };
+                    oo.start = start.min(u32::MAX as u64) as u32;
+                    oo.end = Some(end.min(u32::MAX as u64) as u32);
+                }
+                let _ = run_speedtest_view(&mut oo, state.speed_seek);
+                pause_view(io);
+            });
             state.next(Key::Esc);
         }
         _ => {
