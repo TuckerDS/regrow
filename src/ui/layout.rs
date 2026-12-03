@@ -5,6 +5,8 @@
 //! así que el degradado y el vivo muestran el MISMO contenido.
 
 /// Columnas máximas del frame (los mockups normativos usan 78).
+use crate::textos;
+
 pub const ANCHO_MAX: usize = 78;
 
 /// Filas del cuerpo que caben en una terminal de `h` filas (borde superior,
@@ -39,7 +41,7 @@ pub fn frame(title: &str, lines: &[String], w: u16, h: u16) -> Vec<String> {
             body.push(String::new());
         }
         let last = body.len() - 1;
-        body[last] = format!("… {} filas más · la terminal es corta", hidden);
+        body[last] = textos::tf("lay_short_rows", &[&(hidden)]);
     }
     // altura FIJA del frame: siempre h−1 filas (el contenido corto se rellena)
     while body.len() < avail {
@@ -187,7 +189,7 @@ mod tests {
         let f = frame("ESTADO", &lineas, 78, 24);
         assert_eq!(f.len(), 23);
         let texto = f.join(" ");
-        assert!(texto.contains("filas más"), "debe decir cuántas quedan fuera");
+        assert!(texto.contains("more rows"), "debe decir cuántas quedan fuera");
         assert!(!texto.contains("fila 40"), "y no las pinta igual");
     }
 

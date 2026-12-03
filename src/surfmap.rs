@@ -13,6 +13,7 @@ use std::path::Path;
 
 use crate::log::{DiskLog, Flag};
 use crate::mapfile::{MapFile, MapStatus};
+use crate::textos;
 
 pub const SURFMAP_DEFAULT_CELLS: usize = 1024;
 
@@ -56,17 +57,17 @@ impl Severity {
             Severity::Clean => "#22303c",
         }
     }
-    fn label(self) -> &'static str {
+    fn label(self) -> String {
         match self {
-            Severity::WriteFail => "fallo de escritura (W)",
-            Severity::Bad => "ilegible",
-            Severity::T4 => "retardo severo (T4)",
-            Severity::T3 => "lento fuerte (T3)",
-            Severity::T2 => "lento (T2)",
-            Severity::T1 => "muy levemente lento (T1)",
-            Severity::Marginal => "marginal: sensible al patrón (M)",
-            Severity::Rec => "recuperado",
-            Severity::Clean => "sano / sin datos",
+            Severity::WriteFail => textos::t("surf_sev_wfail"),
+            Severity::Bad => textos::t("surf_sev_bad"),
+            Severity::T4 => textos::t("surf_sev_t4"),
+            Severity::T3 => textos::t("surf_sev_t3"),
+            Severity::T2 => textos::t("surf_sev_t2"),
+            Severity::T1 => textos::t("surf_sev_t1"),
+            Severity::Marginal => textos::t("surf_sev_marginal"),
+            Severity::Rec => textos::t("surf_sev_rec"),
+            Severity::Clean => textos::t("surf_sev_clean"),
         }
     }
 }
@@ -89,7 +90,7 @@ fn severity_of(flag: Flag) -> Severity {
 /// dominio escaneado (el `end` del rango de la pasada).
 pub fn render_surfmap(log_bytes: &[u8], total_sectors: u64, cells: usize) -> Result<String, String> {
     let cells = cells.clamp(16, 8192);
-    let log = DiskLog::parse(log_bytes).map_err(|e| format!("no se puede leer el registro: {e:?}"))?;
+    let log = DiskLog::parse(log_bytes).map_err(|e| textos::tf("surf_log_read_err", &[&format!("{:?}", e)]))?;
     let span = (total_sectors + cells as u64 - 1) / cells as u64;
     let mut worst = vec![Severity::Clean; cells];
     let mut counts = vec![0u64; 9]; // por severidad (rank 0..8)
@@ -109,22 +110,22 @@ pub fn render_surfmap(log_bytes: &[u8], total_sectors: u64, cells: usize) -> Res
     }
     let total_records = log.records.len();
     let mut html = String::new();
-    html.push_str("<!DOCTYPE html>\n<html lang=\"es\"><head><meta charset=\"utf-8\">\n");
-    html.push_str("<title>regrow — mapa de superficie</title>\n<style>\n");
+    html.push_str(&format!(
+        "<!DOCTYPE html>\n<html lang=\"{}\"><head><meta charset=\"utf-8\">\n",
+        textos::lang().code()
+    ));
+    html.push_str(&textos::t("surf_title_map"));
     html.push_str("body{font-family:sans-serif;background:#101820;color:#dfe6ee;margin:18px}\n");
     html.push_str(".map{display:flex;flex-wrap:wrap;gap:1px;max-width:1000px}\n");
     html.push_str(".c{width:9px;height:9px}\n");
     html.push_str("table{border-collapse:collapse;margin-top:12px}td{padding:3px 10px;border:1px solid #2c3e50}\n");
     html.push_str("</style></head><body>\n");
-    html.push_str(&format!(
-        "<h2>Mapa de superficie — {} sectores en {} celdas ({} sectores/celda)</h2>\n",
-        total_sectors, cells, span
-    ));
+    html.push_str(&textos::tf("surf_h2_map", &[&(total_sectors), &(cells), &(span)]));
     html.push_str("<div class=\"map\">");
     for sev in &worst {
         html.push_str(&format!("<div class=\"c\" style=\"background:{}\"></div>", sev.css()));
     }
-    html.push_str("</div>\n<table><tr><th>categoría</th><th>registros</th><th>columna</th></tr>\n");
+    html.push_str(&textos::t("surf_tbl_log"));
     for sev in [
         Severity::WriteFail,
         Severity::Bad,
@@ -143,10 +144,8 @@ pub fn render_surfmap(log_bytes: &[u8], total_sectors: u64, cells: usize) -> Res
             sev.rank()
         ));
     }
-    html.push_str(&format!(
-        "<tr><td>total registros en el log</td><td>{total_records}</td><td>—</td></tr>\n"
-    ));
-    html.push_str("</table>\n<p>regrow · mapa derivado del registro de la pasada; gris = sano o sin datos en la celda.</p>\n");
+    html.push_str(&textos::tf("surf_row_total", &[&(total_records)]));
+    html.push_str(&textos::t("surf_note_maplog"));
     html.push_str("</body></html>\n");
     Ok(html)
 }
@@ -161,14 +160,14 @@ pub fn write_surfmap(
 ) -> Result<std::path::PathBuf, String> {
     let log_path = log_dir.join(format!("DISK{unit}.LOG"));
     let bytes = std::fs::read(&log_path)
-        .map_err(|e| format!("no se puede leer {}: {e}", log_path.display()))?;
+        .map_err(|e| textos::tf("maps_cant_read", &[&(log_path.display()), &(e)]))?;
     let html = render_surfmap(&bytes, total_sectors, cells)?;
     let out_path = match out {
         Some(p) => p.to_path_buf(),
         None => log_dir.join(format!("DISK{unit}.surfmap.html")),
     };
     std::fs::write(&out_path, html.as_bytes())
-        .map_err(|e| format!("no se puede escribir {}: {e}", out_path.display()))?;
+        .map_err(|e| textos::tf("write_err", &[&(out_path.display()), &(e)]))?;
     Ok(out_path)
 }
 
@@ -202,12 +201,12 @@ impl MapCell {
             MapCell::Untried => "#22303c",
         }
     }
-    fn label(self) -> &'static str {
+    fn label(self) -> String {
         match self {
-            MapCell::Failed => "malo / pendiente de reintentar",
-            MapCell::Scraped => "rascado y sigue malo",
-            MapCell::Good => "rescatado",
-            MapCell::Untried => "sin intentar",
+            MapCell::Failed => textos::t("surf_cell_failed"),
+            MapCell::Scraped => textos::t("surf_cell_scraped"),
+            MapCell::Good => textos::t("surf_cell_good"),
+            MapCell::Untried => textos::t("surf_cell_untried"),
         }
     }
     fn of_status(s: MapStatus) -> MapCell {
@@ -237,10 +236,10 @@ pub fn render_mapfile(map: &MapFile, cells: usize, from: u64, to: u64) -> Result
     let cells = cells.clamp(16, 8192);
     let total = map.sector_count;
     if total == 0 {
-        return Err("el mapfile no tiene dominio".into());
+        return Err(textos::t("surf_mapfile_no_domain"));
     }
     if from >= to || to > total {
-        return Err(format!("ventana inválida [{from}..{to}) para un dominio de {total}"));
+        return Err(textos::tf("surf_bad_window", &[&(from), &(to), &(total)]));
     }
     let win = to - from;
     let span = (win + cells as u64 - 1) / cells as u64;
@@ -280,38 +279,24 @@ pub fn render_mapfile(map: &MapFile, cells: usize, from: u64, to: u64) -> Result
     by_size.sort_by_key(|p| std::cmp::Reverse(p.1 - p.0));
 
     let mut html = String::new();
-    html.push_str("<!DOCTYPE html>\n<html lang=\"es\"><head><meta charset=\"utf-8\">\n");
-    html.push_str("<title>regrow — estado del rescate (mapfile)</title>\n<style>\n");
+    html.push_str(&format!(
+        "<!DOCTYPE html>\n<html lang=\"{}\"><head><meta charset=\"utf-8\">\n",
+        textos::lang().code()
+    ));
+    html.push_str(&textos::t("surf_title_state"));
     html.push_str("body{font-family:sans-serif;background:#101820;color:#dfe6ee;margin:18px}\n");
     html.push_str(".map{display:flex;flex-wrap:wrap;gap:1px;max-width:1000px}\n");
     html.push_str(".c{width:9px;height:9px}\n");
     html.push_str("table{border-collapse:collapse;margin-top:12px}td{padding:2px 10px;border:1px solid #2c3e50;font-size:13px}\n");
     html.push_str("</style></head><body>\n");
-    html.push_str(&format!(
-        "<h2>Estado del rescate — ventana {}–{} ({}–{}, {}) — {} celdas ({} sectores/celda)</h2>\n",
-        from,
-        to,
-        fmt_gb(from),
-        fmt_gb(to),
-        fmt_gb(win),
-        cells,
-        span
-    ));
+    html.push_str(&textos::tf("surf_h2_state", &[&(from), &(to), &(fmt_gb(from)), &(fmt_gb(to)), &(fmt_gb(win)), &(cells), &(span)]));
     html.push_str("<div class=\"map\">");
     for (i, sev) in worst.iter().enumerate() {
         let a = from + i as u64 * span;
         let b = (a + span).min(to);
-        html.push_str(&format!(
-            "<div class=\"c\" style=\"background:{}\" title=\"sectores {}–{} ({}–{}): {}\"></div>",
-            sev.css(),
-            a,
-            b,
-            fmt_gb(a),
-            fmt_gb(b),
-            sev.label()
-        ));
+        html.push_str(&textos::tf("surf_cell_div", &[&(sev.css()), &(a), &(b), &(fmt_gb(a)), &(fmt_gb(b)), &(sev.label())]));
     }
-    html.push_str("</div>\n<table><tr><th>estado</th><th>bloques</th><th>sectores</th><th>%</th></tr>\n");
+    html.push_str(&textos::t("surf_tbl_state"));
     for sev in [MapCell::Failed, MapCell::Scraped, MapCell::Good, MapCell::Untried] {
         let sec = if sev == MapCell::Untried { untried } else { sectors_by[sev.rank() as usize] };
         html.push_str(&format!(
@@ -325,8 +310,8 @@ pub fn render_mapfile(map: &MapFile, cells: usize, from: u64, to: u64) -> Result
     }
     html.push_str("</table>\n");
     if !problems.is_empty() {
-        html.push_str("<h3>Tramos pendientes más grandes (top 10)</h3>\n");
-        html.push_str("<table><tr><th>sectores desde–hasta</th><th>tamaño</th><th>estado</th></tr>\n");
+        html.push_str(&textos::t("surf_h3_top"));
+        html.push_str(&textos::t("surf_tbl_ranges"));
         for (a, b, cell) in by_size.iter().take(10) {
             html.push_str(&format!(
                 "<tr><td>{}–{}</td><td>{} MB</td><td>{}</td></tr>\n",
@@ -337,11 +322,8 @@ pub fn render_mapfile(map: &MapFile, cells: usize, from: u64, to: u64) -> Result
             ));
         }
         html.push_str("</table>\n");
-        html.push_str(&format!(
-            "<h3>Todos los tramos pendientes de la ventana, ordenados ({} tramos — útiles para elegir una prueba quirúrgica: --start/--end exactos)</h3>\n",
-            problems.len()
-        ));
-        html.push_str("<table><tr><th>desde</th><th>hasta</th><th>MB</th><th>estado</th></tr>\n");
+        html.push_str(&textos::tf("surf_h3_all", &[&(problems.len())]));
+        html.push_str(&textos::t("surf_tbl_all"));
         for (a, b, cell) in &problems {
             html.push_str(&format!(
                 "<tr><td>{}</td><td>{}</td><td>{:.2}</td><td>{}</td></tr>\n",
@@ -353,9 +335,9 @@ pub fn render_mapfile(map: &MapFile, cells: usize, from: u64, to: u64) -> Result
         }
         html.push_str("</table>\n");
     } else {
-        html.push_str("<p>Sin tramos pendientes en esta ventana: todo lo que hay aquí está rescatado o sin intentar.</p>\n");
+        html.push_str(&textos::t("surf_no_pending"));
     }
-    html.push_str("<p>regrow · verde = ya rescatado (nunca se reescribe); rojo = malo confirmado; naranja = rascado y sigue malo; gris = sin intentar. Pasa el cursor sobre las celdas para ver el rango.</p>\n");
+    html.push_str(&textos::t("surf_legend"));
     html.push_str("</body></html>\n");
     Ok(html)
 }
@@ -449,7 +431,7 @@ mod tests {
         // Ventana 0..500 con 16 celdas: span 32; Failed 480..500 pinta la última.
         let html = render_mapfile(&m, 16, 0, 500).unwrap();
         let grid: Vec<&str> = html
-            .match_indices("title=\"sectores ")
+            .match_indices("title=\"sectors ")
             .map(|(i, _)| &html[i - 40..i])
             .collect();
         assert_eq!(grid.len(), 16);
@@ -458,11 +440,11 @@ mod tests {
         // Ventana alejada del problema: sin rojo en la rejilla y sin tabla.
         let html2 = render_mapfile(&m, 16, 100, 400).unwrap();
         let grid2: Vec<&str> = html2
-            .match_indices("title=\"sectores ")
+            .match_indices("title=\"sectors ")
             .map(|(i, _)| &html2[i - 40..i])
             .collect();
         assert_eq!(grid2.len(), 16);
         assert!(grid2.iter().all(|c| !c.contains("#c0392b")), "nada rojo en la ventana");
-        assert!(html2.contains("Sin tramos pendientes en esta ventana"));
+        assert!(html2.contains("No pending ranges in this window"));
     }
 }

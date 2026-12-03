@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 
 use crate::engine::{Cell, EngineStats, GRID_CELLS};
+use crate::textos;
 use crate::menucore::app::{PasadaVista, PostPasada};
 use crate::{
     panel_install, panel_remove, PanelBridge, PanelFin, PanelMsg, PanelTick, PANEL_REFRESCO_MS,
@@ -74,25 +75,27 @@ pub fn barra_progreso(done: u64, total: u64, ancho: usize) -> String {
 
 /// Pie del panel: lo que las teclas hacen aquí, dicho con la garantía real
 /// (el checkpoint lo escribe el motor al abortar, no el panel).
-pub const PIE_PANEL: &str = "Esc o q: checkpoint garantizado y volver al menú";
+pub fn pie_panel() -> String {
+    textos::t("rp_pie_panel")
+}
 
 /// Pie del overlay de pausa (mockup PAUSA DURANTE PASADA).
-pub const PIE_PAUSA: &str = "1-5 elegir · Esc continuar";
+pub fn pie_pausa() -> String {
+    textos::t("rp_pie_pausa")
+}
 
 /// Pie de las estadísticas vistas desde la pausa: decir lo que NO hacen
 /// (abortar la pasada) es tan importante como decir lo que hacen.
-pub const PIE_ESTADISTICAS: &str = "Esc volver a la pausa · la pasada sigue detenida";
+pub fn pie_estadisticas() -> String {
+    textos::t("rp_pie_estadisticas")
+}
 
 /// Las cinco opciones de la pausa, en el orden del mockup normativo. El motor
 /// siempre escribe su checkpoint al abortar; lo que la opción elige es adónde
 /// vuelve el menú.
-pub const OPCIONES_PAUSA: [&str; 5] = [
-    "1. Continuar proceso",
-    "2. Ver estadísticas",
-    "3. Cambiar rango (mantiene checkpoint)",
-    "4. Cambiar modo de pasada",
-    "5. Salir (checkpoint garantizado)",
-];
+pub fn opciones_pausa() -> Vec<String> {
+    ["rp_opt1", "rp_opt2", "rp_opt3", "rp_opt4", "rp_opt5"].iter().map(|k| textos::t(k)).collect()
+}
 
 /// Cabecera + avance + contadores: la medida del motor hasta ahora. La usan el
 /// panel, la pausa y las estadísticas, así que pausar no puede decir un número
@@ -119,36 +122,22 @@ fn progreso_lines(
                 .checked_mul(100)
                 .and_then(|m| m.checked_div(total))
                 .unwrap_or(0);
-            v.push(format!(
-                "sector {} · {}/{} sectores ({} %)",
-                t.sector, done, total, pct
-            ));
+            v.push(textos::tf("rp_sector", &[&(t.sector), &(done), &(total), &(pct)]));
             v.push(format!("  [{}]", barra_progreso(done, total, ancho_avance)));
             // el mapa del motor solo aparece si tiene algo que decir
             if t.cells.iter().any(|c| *c != Cell::Empty) {
-                v.push(format!("  mapa del motor |{}|", barra(Some(&t.cells), ancho_mapa)));
+                v.push(textos::tf("rp_map_live", &[&(barra(Some(&t.cells), ancho_mapa))]));
             }
-            v.push(format!(
-                "sanos {} · lentos T1 {} T2 {} T3 {} T4 {} · ilegibles {}",
-                s.scanned.saturating_sub(s.bad),
-                s.slow1,
-                s.slow2,
-                s.slow3,
-                s.delays,
-                s.bad
-            ));
+            v.push(textos::tf("rp_counts", &[&(s.scanned.saturating_sub(s.bad)), &(s.slow1), &(s.slow2), &(s.slow3), &(s.delays), &(s.bad)]));
             if s.recovered > 0 || s.regenerated_ok > 0 {
-                v.push(format!("recuperados {} · regenerados {}", s.recovered, s.regenerated_ok));
+                v.push(textos::tf("rp_recogen", &[&(s.recovered), &(s.regenerated_ok)]));
             }
             if s.sync_writes > 0 {
-                v.push(format!(
-                    "descargas {} ({} ms de coste medido)",
-                    s.sync_writes, s.sync_ms
-                ));
+                v.push(textos::tf("rp_flushes", &[&(s.sync_writes), &(s.sync_ms)]));
             }
         }
         None => {
-            v.push("esperando el primer tick del motor…".to_string());
+            v.push(textos::t("rp_wait_tick"));
             v.push(format!("  [{}]", barra_progreso(0, total, ancho_avance)));
         }
     }
@@ -169,13 +158,7 @@ fn progreso_lines(
         }
         None => "?".to_string(),
     };
-    v.push(format!(
-        "transcurrido {:02}:{:02}:{:02} · ETA ~{}",
-        secs / 3600,
-        (secs / 60) % 60,
-        secs % 60,
-        eta
-    ));
+    v.push(textos::tf("rp_elapsed", &[&format!("{:02}", secs / 3600), &format!("{:02}", (secs / 60) % 60), &format!("{:02}", secs % 60), &(eta)]));
     v
 }
 
@@ -194,7 +177,7 @@ fn recortar(v: &mut Vec<String>, cuerpo: usize, usable: usize, reservado: usize)
         perdidas += 1;
     }
     if perdidas > 0 {
-        v.push(format!("… {} filas de contadores fuera", perdidas));
+        v.push(textos::tf("rp_rows_dropped", &[&(perdidas)]));
     }
 }
 
@@ -214,29 +197,25 @@ pub fn panel_lines(
     usable: usize,
     rango: (u32, u32),
 ) -> Vec<String> {
-    let cabecera = format!(
-        "EJECUTANDO · {} · {}",
-        objetivo,
-        if est.cancelado {
-            "deteniendo…".to_string()
+    let cabecera = textos::tf("rp_head_exec", &[&(objetivo), &(if est.cancelado {
+            textos::t("rp_cancelling")
         } else {
-            "en curso".to_string()
-        }
-    );
+            textos::t("rp_in_progress")
+        })]);
     let mut v = progreso_lines(est, &cabecera, started, rango, usable);
     let hay_notas = !est.notes.is_empty();
     recortar(
         &mut v,
         cuerpo,
         usable,
-        layout::filas_de(PIE_PANEL, usable) + usize::from(hay_notas) * 2,
+        layout::filas_de(&pie_panel(), usable) + usize::from(hay_notas) * 2,
     );
     v.push(String::new());
     // cola del texto de la pasada: lo último que cabe, en orden, sin reescribir
     let usadas = v.iter().map(|l| layout::filas_de(l, usable)).sum::<usize>();
     let mut disponibles = cuerpo
         .saturating_sub(usadas)
-        .saturating_sub(layout::filas_de(PIE_PANEL, usable))
+        .saturating_sub(layout::filas_de(&pie_panel(), usable))
         .saturating_sub(usize::from(hay_notas) * 2);
     let mut desde = est.notes.len();
     while desde > 0 {
@@ -248,13 +227,13 @@ pub fn panel_lines(
         desde -= 1;
     }
     if hay_notas {
-        v.push("  ─ texto de la pasada ─".to_string());
+        v.push(textos::t("rp_notes_bar"));
     }
     if desde > 0 {
-        v.push(format!("… {} líneas más arriba", desde));
+        v.push(textos::tf("rp_lines_above", &[&(desde)]));
     }
     v.extend(est.notes[desde..].iter().cloned());
-    v.push(PIE_PANEL.to_string());
+    v.push(pie_panel());
     v
 }
 
@@ -269,72 +248,51 @@ pub fn pause_lines(
     usable: usize,
     rango: (u32, u32),
 ) -> Vec<String> {
-    let cabecera = format!("EN PAUSA · {} · el motor está quieto", objetivo);
+    let cabecera = textos::tf("rp_paused_header", &[&(objetivo)]);
     let mut v = progreso_lines(est, &cabecera, started, rango, usable);
     // el menú y su pie tienen prioridad: si la terminal es corta se sueltan
     // contadores, nunca opciones
-    let reservado = layout::filas_de(PIE_PAUSA, usable) + OPCIONES_PAUSA.len() + 1;
+    let reservado = layout::filas_de(&pie_pausa(), usable) + opciones_pausa().len() + 1;
     recortar(&mut v, cuerpo, usable, reservado);
     v.push(String::new());
-    v.extend(OPCIONES_PAUSA.iter().map(|o| o.to_string()));
-    v.push(PIE_PAUSA.to_string());
+    v.extend(opciones_pausa());
+    v.push(pie_pausa());
     v
 }
 
 /// Estadísticas de la pasada (opción 2 de la pausa): solo lo que el motor midió.
 /// Se ven con la pasada en pausa, sin abortarla ni reescribir nada.
 pub fn stats_lines(est: &EstadoPanel, cuerpo: usize, usable: usize, rango: (u32, u32)) -> Vec<String> {
-    let mut v = vec!["ESTADÍSTICAS DE LA PASADA (la pasada sigue en pausa)".to_string()];
+    let mut v = vec![textos::t("rp_stats_title")];
     match &est.tick {
         Some(t) => {
             let s: &EngineStats = &t.stats;
             let (start, end) = rango;
             let total = (end - start) as u64;
             let done = (t.sector as u64).saturating_sub(start as u64);
-            v.push(format!(
-                " progreso: sector {} · {}/{} sectores",
-                t.sector,
-                done,
-                total
-            ));
-            v.push(format!(
-                " inspeccionados {} · sanos {} · ilegibles {}",
-                s.scanned,
-                s.scanned.saturating_sub(s.bad),
-                s.bad
-            ));
-            v.push(format!(
-                " lentos T1 {} T2 {} T3 {} · retardos {}",
-                s.slow1, s.slow2, s.slow3, s.delays
-            ));
-            v.push(format!(
-                " dañados {} · recuperados {} · regenerados {}",
-                s.bad + s.recovered,
-                s.recovered,
-                s.regenerated_ok
-            ));
+            v.push(textos::tf("rp_progress", &[&(t.sector), &(done), &(total)]));
+            v.push(textos::tf("rp_s_inspected", &[&(s.scanned), &(s.scanned.saturating_sub(s.bad)), &(s.bad)]));
+            v.push(textos::tf("rp_s_slow", &[&(s.slow1), &(s.slow2), &(s.slow3), &(s.delays)]));
+            v.push(textos::tf("rp_s_damage", &[&(s.bad + s.recovered), &(s.recovered), &(s.regenerated_ok)]));
             if s.backed_up > 0 {
-                v.push(format!(" respaldados antes de reescribir: {}", s.backed_up));
+                v.push(textos::tf("rp_s_backed", &[&(s.backed_up)]));
             }
             if s.data_lost > 0 {
-                v.push(format!(" ilegibles reescritos con ceros: {}", s.data_lost));
+                v.push(textos::tf("rp_s_zeros", &[&(s.data_lost)]));
             }
             if s.healthy_skipped > 0 {
-                v.push(format!(" sanos salteados: {}", s.healthy_skipped));
+                v.push(textos::tf("rp_s_skipped", &[&(s.healthy_skipped)]));
             }
-            v.push(format!(
-                " durabilidad: {} descargas ({} ms de coste medido)",
-                s.sync_writes, s.sync_ms
-            ));
+            v.push(textos::tf("rp_s_dur", &[&(s.sync_writes), &(s.sync_ms)]));
             if t.cells.iter().any(|c| *c != Cell::Empty) {
                 let ancho = usable.saturating_sub(20).clamp(10, 72);
-                v.push(format!(" mapa del motor |{}|", barra(Some(&t.cells), ancho)));
+                v.push(textos::tf("rp_map_stats", &[&(barra(Some(&t.cells), ancho))]));
             }
         }
-        None => v.push("  el motor todavía no ha medido nada en esta pasada".to_string()),
+        None => v.push(textos::t("rp_no_measure")),
     }
-    recortar(&mut v, cuerpo, usable, layout::filas_de(PIE_ESTADISTICAS, usable));
-    v.push(PIE_ESTADISTICAS.to_string());
+    recortar(&mut v, cuerpo, usable, layout::filas_de(&pie_estadisticas(), usable));
+    v.push(pie_estadisticas());
     v
 }
 
@@ -342,37 +300,23 @@ pub fn stats_lines(est: &EstadoPanel, cuerpo: usize, usable: usize, rango: (u32,
 /// la pasada (los MISMOS que usó su resumen impreso), sin reinterpretarlos.
 pub fn resumen_lines(fin: &PanelFin) -> Vec<String> {
     let s = &fin.totals;
-    let mut v = vec![format!(
-        "inspeccionados {} · dañados detectados {} · recuperados {}",
-        s.scanned,
-        s.bad + s.recovered,
-        s.recovered
-    )];
+    let mut v = vec![textos::tf("rp_fin_inspected", &[&(s.scanned), &(s.bad + s.recovered), &(s.recovered)])];
     if s.regenerated_ok > 0 {
-        v.push(format!("sectores reescritos: {}", s.regenerated_ok));
+        v.push(textos::tf("rp_fin_rewritten", &[&(s.regenerated_ok)]));
     }
     if s.backed_up > 0 {
-        v.push(format!("respaldados antes de reescribir: {}", s.backed_up));
+        v.push(textos::tf("rp_fin_backed", &[&(s.backed_up)]));
     }
     if s.data_lost > 0 {
-        v.push(format!("ilegibles reescritos con ceros: {}", s.data_lost));
+        v.push(textos::tf("rp_fin_zeros", &[&(s.data_lost)]));
     }
     if s.delays > 0 || s.slow1 + s.slow2 + s.slow3 > 0 {
-        v.push(format!(
-            "lentos T1 {} T2 {} T3 {} · retardos {}",
-            s.slow1, s.slow2, s.slow3, s.delays
-        ));
+        v.push(textos::tf("rp_fin_slow", &[&(s.slow1), &(s.slow2), &(s.slow3), &(s.delays)]));
     }
     if s.marginal > 0 || s.write_fail > 0 {
-        v.push(format!(
-            "battery: marginales {} · escritura mala {}",
-            s.marginal, s.write_fail
-        ));
+        v.push(textos::tf("rp_fin_battery", &[&(s.marginal), &(s.write_fail)]));
     }
-    v.push(format!(
-        "durabilidad: {} descargas ({} ms de coste medido)",
-        s.sync_writes, s.sync_ms
-    ));
+    v.push(textos::tf("rp_fin_dur", &[&(s.sync_writes), &(s.sync_ms)]));
     v
 }
 
@@ -451,19 +395,19 @@ pub fn run_pass(
         let el = t0.elapsed();
         let (titulo, lines) = match vista {
             Vista::Ejecucion => (
-                "PANEL VIVO DE EJECUCIÓN",
+                textos::t("rp_title_live"),
                 panel_lines(&est, objetivo, el, cuerpo, usable, rango),
             ),
             Vista::Pausa => (
-                "PAUSA DURANTE PASADA",
+                textos::t("rp_title_pause"),
                 pause_lines(&est, objetivo, el, cuerpo, usable, rango),
             ),
             Vista::Estadisticas => (
-                "PAUSA DURANTE PASADA · ESTADÍSTICAS",
+                textos::t("rp_title_stats"),
                 stats_lines(&est, cuerpo, usable, rango),
             ),
         };
-        pinta(&layout::frame(titulo, &lines, w, h), h);
+        pinta(&layout::frame(&titulo, &lines, w, h), h);
         // 3) teclas y cadencia: poll con timeout ⇒ refresco ≤ PANEL_REFRESCO_MS
         if event::poll(cadencia).unwrap_or(false) {
             if let Ok(Event::Key(k)) = event::read() {
@@ -666,17 +610,17 @@ mod tests {
         };
         let v = panel_lines(&est, "lento.img", Duration::from_secs(190), 21, 75, (0, 6000));
         let txt = v.join("\n");
-        assert!(txt.contains("EJECUTANDO"), "{txt}");
+        assert!(txt.contains("RUNNING"), "{txt}");
         assert!(txt.contains("sector 4120"), "{txt}");
-        assert!(txt.contains(" ilegibles 2"), "{txt}");
-        assert!(txt.contains("descargas 4 (12 ms"), "el coste de durabilidad se dice: {txt}");
+        assert!(txt.contains(" unreadable 2"), "{txt}");
+        assert!(txt.contains("flushes 4 (12 ms"), "el coste de durabilidad se dice: {txt}");
         assert!(txt.contains("00:03:10"), "transcurrido: {txt}");
         // la barra es una FILA del panel (mockup): el mapa del motor, no un adorno
         assert!(txt.contains("(68 %)"), "el avance se dice en números: {txt}");
         assert!(txt.contains("[█"), "barra de avance dentro del frame: {txt}");
-        assert!(!txt.contains("mapa del motor"), "sin hallazgos no se inventa el mapa: {txt}");
+        assert!(!txt.contains("engine map"), "sin hallazgos no se inventa el mapa: {txt}");
         // el pie dice lo que las teclas hacen, con su garantía real
-        assert!(txt.contains(PIE_PANEL), "{txt}");
+        assert!(txt.contains(&pie_panel()), "{txt}");
         // el texto de la pasada aparece tal cual, sin reescribir
         assert!(txt.contains("— modo ESCANEO"), "{txt}");
         // y cuando no cabe, se anuncia cuántas líneas quedaron arriba
@@ -688,10 +632,10 @@ mod tests {
         };
         let v2 = panel_lines(&est2, "x", Duration::from_secs(1), 21, 75, (0, 100));
         let txt2 = v2.join("\n");
-        assert!(txt2.contains("30 líneas más arriba"), "{txt2}");
+        assert!(txt2.contains("30 more lines above"), "{txt2}");
         assert!(!txt2.contains("línea 29"), "lo que no cabe no se pinta: {txt2}");
         assert!(txt2.contains("línea 39"), "lo último sí: {txt2}");
-        assert!(txt2.contains(PIE_PANEL), "el pie sigue ahí aunque desborden: {txt2}");
+        assert!(txt2.contains(&pie_panel()), "el pie sigue ahí aunque desborden: {txt2}");
     }
 
     #[test]
@@ -702,8 +646,8 @@ mod tests {
             cancelado: true,
         };
         let txt = panel_lines(&est, "x", Duration::from_secs(2), 5, 75, (0, 100)).join("\n");
-        assert!(txt.contains("deteniendo…"), "{txt}");
-        assert!(!txt.contains("completada"), "no se declara un final que no ocurrió");
+        assert!(txt.contains("stopping…"), "{txt}");
+        assert!(!txt.contains("completed"), "no se declara un final que no ocurrió");
     }
 
     #[test]
@@ -736,13 +680,13 @@ mod tests {
         let txt = f.join("\n");
         assert!(txt.contains("[█"), "la barra de avance se ve: {}", txt.lines().nth(4).unwrap_or(""));
         assert!(
-            txt.contains("mapa del motor"),
+            txt.contains("engine map"),
             "con hallazgos el mapa del motor se muestra: {txt}"
         );
-        assert!(txt.contains(PIE_PANEL), "el pie va dentro del frame: {txt}");
-        assert!(txt.contains("líneas más arriba"), "y dice cuántas notas quedaron fuera: {txt}");
+        assert!(txt.contains(&pie_panel()), "el pie va dentro del frame: {txt}");
+        assert!(txt.contains("more lines above"), "y dice cuántas notas quedaron fuera: {txt}");
         assert!(
-            !txt.contains("la terminal es corta"),
+            !txt.contains("the terminal is short"),
             "el panel se compone para caber: el frame no sacrifica nada: {txt}"
         );
     }
@@ -757,21 +701,21 @@ mod tests {
         let v = pause_lines(&est, "lento.img", Duration::from_secs(190), 21, 75, (0, 6_000));
         let txt = v.join("\n");
         // el progreso NO se pierde al pausar: sigue dicho, en el mismo sitio
-        assert!(txt.contains("EN PAUSA"), "{txt}");
-        assert!(txt.contains("sector 4120 · 4120/6000 sectores (68 %)"), "{txt}");
+        assert!(txt.contains("PAUSED"), "{txt}");
+        assert!(txt.contains("sector 4120 · 4120/6000 sectors (68 %)"), "{txt}");
         // las cinco opciones del mockup normativo (PAUSA DURANTE PASADA)
         for opcion in [
-            "1. Continuar proceso",
-            "2. Ver estadísticas",
-            "3. Cambiar rango (mantiene checkpoint)",
-            "4. Cambiar modo de pasada",
-            "5. Salir (checkpoint garantizado)",
+            "1. Continue process",
+            "2. View statistics",
+            "3. Change range (keeps checkpoint)",
+            "4. Change pass mode",
+            "5. Exit (checkpoint guaranteed)",
         ] {
             assert!(txt.contains(opcion), "falta {opcion}: {txt}");
         }
-        assert!(txt.contains(PIE_PAUSA), "el pie de la pausa: {txt}");
+        assert!(txt.contains(&pie_pausa()), "el pie de la pausa: {txt}");
         // pausar no es terminar: nada del panel puede insinuar un cierre
-        assert!(!txt.contains("completada"), "{txt}");
+        assert!(!txt.contains("completed"), "{txt}");
         assert!(!txt.contains("PASE ABORTADO"), "el aviso lo escribe el motor: {txt}");
     }
 
@@ -792,10 +736,10 @@ mod tests {
         }
         let txt = f.join("\n");
         assert!(
-            txt.contains("5. Salir (checkpoint garantizado)"),
+            txt.contains("5. Exit (checkpoint guaranteed)"),
             "la opción de salir nunca la sacrifica el recorte: {txt}"
         );
-        assert!(txt.contains(PIE_PAUSA), "{txt}");
+        assert!(txt.contains(&pie_pausa()), "{txt}");
     }
 
     #[test]
@@ -806,15 +750,15 @@ mod tests {
             cancelado: false,
         };
         let txt = stats_lines(&est, 21, 75, (0, 6_000)).join("\n");
-        assert!(txt.contains("inspeccionados 4120"), "{txt}");
-        assert!(txt.contains("sanos 4118"), "{txt}");
-        assert!(txt.contains("ilegibles 2"), "{txt}");
+        assert!(txt.contains("inspected 4120"), "{txt}");
+        assert!(txt.contains("healthy 4118"), "{txt}");
+        assert!(txt.contains("unreadable 2"), "{txt}");
         assert!(txt.contains("T1 3"), "{txt}");
-        assert!(txt.contains("recuperados 1"), "{txt}");
-        assert!(txt.contains("durabilidad: 4 descargas (12 ms"), "{txt}");
+        assert!(txt.contains("recovered 1"), "{txt}");
+        assert!(txt.contains("durability: 4 flushes (12 ms"), "{txt}");
         // sin tick todavía no hay estadísticas que inventar
         let vacio = EstadoPanel::default();
         let txt2 = stats_lines(&vacio, 21, 75, (0, 100)).join("\n");
-        assert!(txt2.contains("todavía no ha medido nada"), "{txt2}");
+        assert!(txt2.contains("has not measured anything"), "{txt2}");
     }
 }

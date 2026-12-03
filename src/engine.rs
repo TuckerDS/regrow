@@ -1450,7 +1450,7 @@ pub fn run<S: SectorSource + ?Sized>(
                                 && matches!(opts.sync, SyncLevel::Every | SyncLevel::Sector)
                             {
                                 if let Err(e) = sync_now(src, false, &mut stats) {
-                                    run_error = Some(format!("fallo de descarga (fsync) en la battery: {e}"));
+                                    run_error = Some(textos::tf("eng_sync_battery", &[&(e)]));
                                 }
                             }
                         }
@@ -1526,7 +1526,7 @@ pub fn run<S: SectorSource + ?Sized>(
     // `--sync off` el operador renunció explícitamente a las descargas.
     if !aborted && run_error.is_none() && opts.sync != SyncLevel::Off {
         if let Err(e) = sync_now(src, true, &mut stats) {
-            run_error = Some(format!("fallo de descarga final: {e}"));
+            run_error = Some(textos::tf("eng_sync_final", &[&(e)]));
         }
     }
 
@@ -1666,7 +1666,7 @@ fn write_verify<S: SectorSource + ?Sized>(
             // de releer: la verificación ve datos ya descargados en el medio.
             if opts.sync == SyncLevel::Sector {
                 if let Err(e) = sync_now(src, false, stats) {
-                    *error = Some(format!("fallo de descarga (fsync) en el destino: {e}"));
+                    *error = Some(textos::tf("eng_sync_dest", &[&(e)]));
                 }
             }
             break;
@@ -1696,7 +1696,7 @@ fn write_verify<S: SectorSource + ?Sized>(
     // verificación (la garantía se aplica a lo que la verificación certificó).
     if wrote && opts.sync == SyncLevel::Every {
         if let Err(e) = sync_now(src, false, stats) {
-            *error = Some(format!("fallo de descarga (fsync) en el destino: {e}"));
+            *error = Some(textos::tf("eng_sync_dest", &[&(e)]));
         }
     }
 
@@ -1784,7 +1784,7 @@ fn bulk_flush<S: SectorSource + ?Sized>(
         // verificación (la garantía se aplica a lo verificado).
         if opts.sync == SyncLevel::Every {
             if let Err(e) = sync_now(src, false, stats) {
-                *error = Some(format!("fallo de descarga (fsync) tras el bloque bulk: {e}"));
+                *error = Some(textos::tf("eng_sync_bulk", &[&(e)]));
             }
         }
     } else {
@@ -1891,7 +1891,7 @@ fn poll_and_progress<S: SectorSource + ?Sized>(
         if let Some(b) = commit {
             if opts.sync == SyncLevel::Checkpoint {
                 if let Err(e) = sync_now(src, false, stats) {
-                    *error = Some(format!("fallo de descarga (fsync) antes del checkpoint: {e}"));
+                    *error = Some(textos::tf("eng_sync_checkpoint", &[&(e)]));
                     *aborted = true;
                     return;
                 }
