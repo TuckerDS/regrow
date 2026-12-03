@@ -18,6 +18,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use crate::engine::RunMode;
+use crate::textos;
 use crate::log::{DiskLog, Flag, PanelStats, Record};
 use crate::source::{list_native_disks, MediaKind, NativeDisk, SectorSource};
 use crate::state::{
@@ -401,7 +402,7 @@ fn opts_efectivos(
 /// El motivo NUNCA se recorta aquí: el frame lo envuelve (jamás trunca un
 /// motivo de puerta).
 fn ajuste_row(r: &model::OptRow) -> String {
-    let mut key: String = r.clave.chars().collect();
+    let mut key: String = textos::t(r.clave).chars().collect();
     while key.chars().count() < 18 {
         key.push(' ');
     }
@@ -2866,26 +2867,26 @@ mod tests {
         assert!(v.iter().any(|l| l.contains("Ajuste que SE APLICA")));
         // cada ajuste del motor aparece con su valor y su motivo
         for clave in [
-            "barrido bulk",
-            "prefetch",
-            "paralelismo jobs",
-            "durabilidad",
-            "verificación",
-            "comparación",
-            "prescan",
+            textos::t("opt_bulk"),
+            textos::t("opt_prefetch"),
+            textos::t("opt_jobs"),
+            textos::t("opt_durability"),
+            textos::t("opt_verify"),
+            textos::t("opt_compare"),
+            textos::t("opt_prescan"),
         ] {
-            let l = linea_de(&v, clave);
+            let l = linea_de(&v, &clave);
             assert!(!l.trim().is_empty());
         }
         // jobs apagado en imagen (medio sin confirmar) ⇒ marcado y con motivo
-        let j = linea_de(&v, "paralelismo jobs");
+        let j = linea_de(&v, &textos::t("opt_jobs"));
         assert!(j.starts_with('✗'), "puerta apagada marcada: {j}");
-        assert!(j.contains("no DETECTADO"), "el panel dice por qué: {j}");
+        assert!(j.contains("NOT DETECTED"), "el panel dice por qué: {j}");
         // scan: la verificación y la comparación tampoco aplican
-        assert!(linea_de(&v, "verificación").starts_with('✗'));
-        assert!(linea_de(&v, "comparación").starts_with('✗'));
+        assert!(linea_de(&v, &textos::t("opt_verify")).starts_with('✗'));
+        assert!(linea_de(&v, &textos::t("opt_compare")).starts_with('✗'));
         // prescan ON en scan
-        let p = linea_de(&v, "prescan");
+        let p = linea_de(&v, &textos::t("opt_prescan"));
         assert!(p.starts_with(' '), "ajuste activo sin marca: {p}");
         assert!(p.contains("ON"), "{p}");
         fs::remove_dir_all(&dir).ok();
