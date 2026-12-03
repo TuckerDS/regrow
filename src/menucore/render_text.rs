@@ -94,7 +94,7 @@ pub fn key_from_line(line: &str) -> Key {
     if s.is_empty() {
         return Key::Enter;
     }
-    if s.eq_ignore_ascii_case("esc") {
+    if s.eq_ignore_ascii_case("esc") || s == "\u{1b}" {
         return Key::Esc;
     }
     if let Ok(n) = s.parse::<u8>() {
@@ -279,6 +279,7 @@ pub fn print_native_disks() -> Vec<NativeDisk> {
     let disks = list_native_disks();
     if disks.is_empty() {
         println!("{}", textos::t("rt_no_native"));
+        println!("{}", textos::t("rt_unit_hint"));
         return disks;
     }
     println!("{}", textos::t("rt_native_list"));
@@ -291,6 +292,8 @@ pub fn print_native_disks() -> Vec<NativeDisk> {
             d.media.label()
         );
     }
+    // Salir del selector desnudo es una tecla, no un error (campo A1).
+    println!("{}", textos::t("rt_unit_hint"));
     disks
 }
 
@@ -1777,32 +1780,54 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
     // La apertura imprime la ficha y los avisos en modo plano (en el vivo,
     // antes del primer frame, el usuario ve el texto completo).
     let mut inicial: Option<Objective> = None;
-    let mut fallo = false;
+    let mut salir = false;
     let mut ctx_res: Option<Result<Ctx, ExitCode>> = None;
     view.with_plain(&mut |_v| {
         inicial = match model::from_opts(&o) {
             Some(t) => Some(t),
             None => {
                 let disks = print_native_disks();
-                match ask(io, &textos::t("rt_unit_q")) {
-                    Some(line) => match model::resolve_objective(&line, &disks) {
-                        Some(t) => Some(t),
-                        None => {
-                            eprintln!("{}", textos::tf("rt_bad_unit", &[&(line)]));
-                            fallo = true;
-                            None
+                // Selector con re-pregunta (campo A1): entrada inválida avisa
+                // y reintenta; línea vacía (p. ej. tras un Ctrl+C que ya solo
+                // marca la bandera) vuelve al prompt; EOF sale limpio.
+                let mut elegido = None;
+                loop {
+                    match ask(io, &textos::t("rt_unit_q")) {
+                        None => break,
+                        Some(line) => {
+                            // El vivo entrega ESC y Ctrl+C como «esc» y bajo
+                            // with_plain (canonical) la tecla física llega
+                            // como byte de control; «q»/«0» son la salida
+                            // global del menú.
+                            let t = line.trim().to_ascii_lowercase();
+                            if t == "esc" || t == "\u{1b}" || t == "q" || t == "0" {
+                                salir = true;
+                                break;
+                            }
+                            if t.is_empty() {
+                                continue;
+                            }
+                            match model::resolve_objective(&line, &disks) {
+                                Some(ob) => {
+                                    elegido = Some(ob);
+                                    break;
+                                }
+                                None => {
+                                    eprintln!("{}", textos::tf("rt_bad_unit", &[&(line)]));
+                                }
+                            }
                         }
-                    },
-                    None => None,
+                    }
                 }
+                elegido
             }
         };
         if let Some(t) = &inicial {
             ctx_res = Some(open_ctx(&mut o, t));
         }
     });
-    if fallo {
-        return ExitCode::from(1);
+    if salir {
+        return ExitCode::SUCCESS;
     }
     let (Some(initial), Some(res)) = (inicial, ctx_res) else {
         return ExitCode::SUCCESS;

@@ -12,6 +12,8 @@
 //!      de texto plano SIN tocar la pantalla alternativa (RNF-4).
 //!   3. ESC en plena pasada regenerando con `--sync sector` ⇒ checkpoint en
 //!      disco en menos de 60 s (RF-6).
+//!   4. arranque pelado en terminal capaz ⇒ menú vivo (alt-screen), como el
+//!      verbo `menu` (lo destapó la sesión A1 de campo 2026-12-03).
 //!
 //! Son `#[ignore]`: necesitan pseudo-terminal y binario de debug. Se
 //! ejecutan a propósito con `cargo test --test pty_smoke -- --ignored`.
@@ -39,8 +41,6 @@ const F_GETFL: c_int = 3;
 const F_SETFL: c_int = 4;
 #[cfg(target_os = "macos")]
 const TIOCSWINSZ: c_ulong = 0x8008_7467;
-#[cfg(target_os = "linux")]
-const TIOCSWINSZ: c_ulong = 0x0000_5414;
 #[cfg(target_os = "linux")]
 const TIOCSWINSZ: c_ulong = 0x0000_5414;
 
@@ -250,6 +250,45 @@ fn la_terminal_diminuta_degrada_a_texto_plano() {
         assert_eq!(st.unwrap().code(), Some(0), "salir de un menú degradado es un 0 limpio");
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+#[ignore = "smoke PTY (campo A1): el arranque desnudo abre el menú vivo en terminal capaz"]
+fn arranque_desnudo_abre_el_menu_vivo() {
+    // La sesión A1 de campo lo destapó: `regrow` pelado entraba al menú de
+    // texto sin consultar la capacidad, aunque su propio comentario promete
+    // «equivale a `regrow menu`». En una terminal capaz (120×40, TERM decente)
+    // el pelado debe entrar en la alt-screen como el verbo `menu`.
+    unsafe {
+        let (master, slave) = abrir_pty(120, 40);
+        let mut child = lanzar(master, slave, &[], &[]);
+        let mut out: Vec<u8> = Vec::new();
+        let t0 = Instant::now();
+        while t0.elapsed() < Duration::from_secs(8) {
+            drain(master, &mut out);
+            if encontrar(&out, b"\x1b[?1049h").is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(
+            encontrar(&out, b"\x1b[?1049h").is_some(),
+            "el arranque pelado en terminal capaz debía abrir el menú vivo: {}",
+            String::from_utf8_lossy(&out)
+        );
+        assert!(
+            encontrar(&out, b"non-interactive or tiny terminal").is_none(),
+            "120×40 con TERM=xterm-256color no debe degradar: {}",
+            String::from_utf8_lossy(&out)
+        );
+        thread::sleep(Duration::from_millis(600)); // lección T16: tecla con la
+        teclear(master, b"\x1b\r"); // pantalla ya redibujada; si no, se traga.
+        // Bajo with_plain el vivo lee en modo canonical: ESC necesita Enter.
+        // El selector lo traduce en «esc» → salida limpia 0.
+        let st = esperar_hijo(&mut child, master, 10);
+        limpiar(master, slave);
+        assert_eq!(st.map(|s| s.code()), Some(Some(0)), "el menú vivo cierra limpio con q");
+    }
 }
 
 #[test]

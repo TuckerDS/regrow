@@ -607,8 +607,11 @@ pub fn main() -> ExitCode {
         // Arranque pelado: abre el menú interactivo (la herramienta se maneja
         // principalmente por él; equivale a `regrow menu`). La ayuda para
         // scripting o modo por lotes sigue en `regrow --help`.
+        // Equivalencia REAL (campo A1, 2026-12-03): pasar directo al renderer
+        // de texto rompía la promesa del verbo `menu` — la capacidad de la
+        // terminal la decide `run_menu`, no el atajo.
         println!("{}", version_line());
-        return menucore::render_text::run(&parse_common(&[]));
+        return run_menu(&parse_common(&[]));
     }
     match args[0].as_str() {
         "--version" | "-V" | "version" => {
