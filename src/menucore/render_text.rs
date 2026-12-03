@@ -25,7 +25,9 @@ use crate::state::{
 };
 use crate::{process_run, CommonOpts};
 
-use super::app::{Action, AppState, Group, Key, Screen, Transition};
+use super::app::{
+    Action, AppState, Group, Key, PasadaVista, PostPasada, Screen, Transition,
+};
 use super::model::{self, Objective};
 
 /// 1 Mb = 1048576 B / 512 B por sector. Los rangos aceptan sufijo M/m para
@@ -63,9 +65,14 @@ pub trait View {
         job: Box<dyn FnOnce() -> ExitCode + Send>,
         objetivo: &str,
         rango: (u32, u32),
-    ) -> ExitCode {
+    ) -> PasadaVista {
         let _ = (objetivo, rango);
-        job()
+        // Camino de siempre: la pasada corre aquí y su texto ya se imprimió.
+        PasadaVista {
+            code: job(),
+            notas: Vec::new(),
+            post: PostPasada::Ninguna,
+        }
     }
 }
 
@@ -447,7 +454,9 @@ pub fn launch_lines(state: &AppState, ctx: &Ctx, o: &CommonOpts, a: Action) -> V
 // ---------- ejecución de la pasada ----------
 
 /// Pipeline idéntico al bucle 0.7.0: oferta de reanudación → rango → apertura
-/// en modo escritura → `process_run` → relectura del checkpoint.
+/// en modo escritura → pasada (`run_pass`) → relectura del checkpoint.
+/// `None` = se declinó o bloqueó ANTES de correr el motor (el menú vuelve atrás,
+/// como el `continue` de 0.7.0).
 fn run_pipeline(
     io: &mut dyn KeyIO,
     view: &mut dyn View,
@@ -455,7 +464,7 @@ fn run_pipeline(
     ctx: &mut Ctx,
     action: Action,
     ssd_wear_ok: bool,
-) -> bool {
+) -> Option<PasadaVista> {
     // Reanudar: el checkpoint manda (unidad y modo).
     let cp = if action == Action::Reanudar {
         let unit = o.id;
@@ -463,7 +472,7 @@ fn run_pipeline(
             Ok(Some(cp)) => Some(cp),
             _ => {
                 println!("no hay checkpoint pendiente para reanudar en esta unidad");
-                return false;
+                return None;
             }
         }
     } else {
@@ -473,7 +482,7 @@ fn run_pipeline(
         Some(m) => m,
         None => {
             println!("esa acción se lanza desde la CLI (todavía no desde el menú)");
-            return false;
+            return None;
         }
     };
     // Puertas y advertencias del modo (paridad 0.7.0).
@@ -481,7 +490,7 @@ fn run_pipeline(
         if ctx.media == MediaKind::Ssd && !ssd_wear_ok {
             println!("Bloqueado: el medio es sólido (SSD/NVMe). Regenerar páginas sanas consume ciclos P/E de toda la NAND sin beneficio.");
             println!("(Si aun así quieres continuar, relanza el menú con --ssd-wear-ok.)");
-            return false;
+            return None;
         }
         if ctx.media == MediaKind::Ssd {
             println!("Advertencia: el medio es sólido; --ssd-wear-ok acepta explícitamente ese desgaste.");
@@ -490,7 +499,7 @@ fn run_pipeline(
         }
         match ask(io, "¿Continuar? (y/N): ") {
             Some(l) if l.trim().eq_ignore_ascii_case("y") => {}
-            _ => return false,
+            _ => return None,
         }
     }
     // Oferta de reanudación solo si el checkpoint corresponde a este modo.
@@ -529,33 +538,27 @@ fn run_pipeline(
                 let e = o.end.map(|e| (e as u64).min(total64)).unwrap_or(total64);
                 (o.start as u64, e)
             } else {
-                let start = match ask_sector(io, "primer sector (vacío = 0, Mb con 'M'): ", 0, total64) {
-                    Some(v) => v,
-                    None => return false,
-                };
-                let end = match ask_sector(
+                let start = ask_sector(io, "primer sector (vacío = 0, Mb con 'M'): ", 0, total64)?;
+                let end = ask_sector(
                     io,
                     "último sector exclusivo (vacío = total, Mb con 'M'): ",
                     total64,
                     total64,
-                ) {
-                    Some(v) => v,
-                    None => return false,
-                };
+                )?;
                 (start, end)
             }
         }
     };
     if start >= end {
         println!("rango vacío (start={start} end={end}, total={})", ctx.total);
-        return false;
+        return None;
     }
     let write_mode = mode != RunMode::Scan;
     let (display, src) = match ctx.target.open(write_mode) {
         Ok(v) => v,
         Err(e) => {
             eprintln!("error abriendo la unidad: {e}");
-            return false;
+            return None;
         }
     };
     // Reanudar implica preservar el histórico de la cadena de logs (misma
@@ -574,7 +577,7 @@ fn run_pipeline(
     // hook `progress` del motor, igual que en CLI).
     let dev_path = ctx.dev_path.clone();
     let etiqueta = display.clone();
-    let code = view.run_pass(
+    let vista = view.run_pass(
         Box::new(move || {
             let mut src = src;
             process_run_menu(
@@ -591,17 +594,16 @@ fn run_pipeline(
         &etiqueta,
         (start as u32, end as u32),
     );
-    if code != ExitCode::SUCCESS {
+    if vista.code != ExitCode::SUCCESS {
         println!("(la pasada terminó con error o fue interrumpida; el menú continúa)");
     }
     // El checkpoint cambia con cada pasada (se borra al completar y se
     // actualiza al abortar): se relee para la próxima oferta.
     ctx.pending = load_pending(&o.log_dir, o.id).ok().flatten();
-    true
+    Some(vista)
 }
 
 // ---------- forense de solo lectura (paridad de las opciones f/r) ----------
-
 pub fn run_fs_view(o: &CommonOpts) {
     let mut args: Vec<String> = vec!["status".into()];
     if let Some(p) = &o.image {
@@ -1332,14 +1334,21 @@ fn launch_action(
             state.next(Key::Esc);
         }
         _ => {
-            let ran = run_pipeline(io, view, o, ctx, a, o.ssd_wear_ok);
-            if ran {
-                state.fin_pasada(ctx.pending.is_some());
-            } else {
-                // declinado o interrumpido antes de ejecutar: volver al menú,
-                // como el `continue` del bucle 0.7.0
-                state.next(Key::Esc);
+            let vista = match run_pipeline(io, view, o, ctx, a, o.ssd_wear_ok) {
+                Some(v) => v,
+                None => {
+                    // declinado o interrumpido antes de ejecutar: volver al menú,
+                    // como el `continue` del bucle 0.7.0
+                    state.next(Key::Esc);
+                    return;
+                }
+            };
+            // Si la pausa pidió cambiar rango o modo, el checkpoint YA lo escribió
+            // el motor al abortar: lo único que cambia es adónde vuelve el menú.
+            if state.pausa_salida(vista.post).is_some() {
+                return;
             }
+            state.fin_pasada(ctx.pending.is_some());
         }
     }
 }

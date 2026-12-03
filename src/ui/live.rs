@@ -20,7 +20,7 @@ use crossterm::terminal::{
 };
 use crossterm::{execute, queue};
 
-use crate::menucore::app::{from_mouse, FrameLayout, Key, MouseTap};
+use crate::menucore::app::{from_mouse, PasadaVista, FrameLayout, Key, MouseTap};
 use crate::menucore::render_text::{key_from_line, KeyIO, View};
 use crate::CommonOpts;
 
@@ -222,15 +222,15 @@ impl View for ScreenPainter {
         job: Box<dyn FnOnce() -> ExitCode + Send>,
         objetivo: &str,
         rango: (u32, u32),
-    ) -> ExitCode {
+    ) -> PasadaVista {
         // El panel vive EN la pantalla alternativa; al terminar se baja y el
         // texto de la pasada (cabecera, avisos y resumen) se imprime tal cual,
         // con el terminal ya restaurado.
         self.subir();
-        let (code, notas) = runpanel::run_pass(job, objetivo, rango);
+        let vista = runpanel::run_pass(job, objetivo, rango);
         let _ = disable_raw_mode();
         let _ = execute!(io::stdout(), LeaveAlternateScreen);
-        for l in &notas {
+        for l in &vista.notas {
             println!("{l}");
         }
         let _ = io::stdout().flush();
@@ -240,7 +240,7 @@ impl View for ScreenPainter {
         if !PLANO.load(Ordering::SeqCst) {
             self.subir();
         }
-        code
+        vista
     }
 }
 

@@ -2984,11 +2984,14 @@ pub(crate) enum PanelMsg {
 /// Manija que la interfaz viva instala ANTES de lanzar una pasada. El motor no
 /// cambia nada: `cancel` usa la misma puerta que el ESC del panel de CLI (el
 /// hook devuelve `false` ⇒ el motor aborta y su llamada final de `progress`
-/// deja el checkpoint en el sector exacto).
+/// deja el checkpoint en el sector exacto). `pause` congela la pasada en la
+/// frontera del tick: no se avanza, así que el último checkpoint escrito sigue
+/// siendo exacto mientras dura la pausa.
 #[derive(Clone)]
 pub(crate) struct PanelBridge {
     pub tx: std::sync::mpsc::Sender<PanelMsg>,
     pub cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pub pause: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 thread_local! {
@@ -3368,6 +3371,17 @@ pub(crate) fn process_run(
                 // checkpoint garantizado por la llamada final de `progress`.
                 if b.cancel.load(std::sync::atomic::Ordering::SeqCst) {
                     return false;
+                }
+                // Pausa del menú: el hook espera EN la frontera del tick, así
+                // que el motor se para de verdad (no es un truco de render).
+                // Sin avance no hay nada nuevo que checkpointear: el último
+                // estado escrito sigue siendo exacto. Si durante la pausa se
+                // pide salir, se aborta por la misma puerta que ESC.
+                while b.pause.load(std::sync::atomic::Ordering::SeqCst) {
+                    if b.cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                        return false;
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
                 }
                 let _ = b.tx.send(PanelMsg::Tick(PanelTick {
                     sector,
@@ -4936,6 +4950,7 @@ mod tests {
             panel_install(PanelBridge {
                 tx,
                 cancel: cancel_hilo,
+                pause: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             });
             let mut src = SlowSrc { n: PANEL_SECTORES as u64, tick: PANEL_TICK };
             let code = process_run(&mut src, "lento.img", None, &o, 0, PANEL_SECTORES, RunMode::Scan, None, None);
@@ -5010,6 +5025,167 @@ mod tests {
     }
 
     #[test]
+    fn la_pausa_detiene_el_avance_y_reanudar_lo_retoma() {
+        // La pausa del menú (RF-6) es una puerta del puente, no un truco de
+        // render: el hook deja de avanzar, así que el motor se para de verdad.
+        let dir = panel_dir("pausa");
+        let o = opts(&dir, 4243, false);
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let pause = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (tx, rx) = std::sync::mpsc::channel::<PanelMsg>();
+        let (c2, p2) = (
+            cancel.clone(),
+            pause.clone(),
+        );
+        let h = std::thread::spawn(move || {
+            panel_install(PanelBridge {
+                tx,
+                cancel: c2,
+                pause: p2,
+            });
+            let mut src = SlowSrc {
+                n: PANEL_SECTORES as u64,
+                tick: PANEL_TICK,
+            };
+            let code = process_run(
+                &mut src,
+                "lento.img",
+                None,
+                &o,
+                0,
+                PANEL_SECTORES,
+                RunMode::Scan,
+                None,
+                None,
+            );
+            panel_remove();
+            code
+        });
+        let mut sectores: Vec<u32> = Vec::new();
+        while sectores.len() < 3 {
+            match rx.recv_timeout(Duration::from_secs(30)) {
+                Ok(PanelMsg::Tick(t)) => sectores.push(t.sector),
+                Ok(_) => {}
+                Err(_) => panic!("el panel no recibió progreso"),
+            }
+        }
+        pause.store(true, std::sync::atomic::Ordering::SeqCst);
+        let quieto = Instant::now();
+        let mut siguio = None;
+        while quieto.elapsed() < Duration::from_millis(900) {
+            if let Ok(PanelMsg::Tick(t)) = rx.recv_timeout(Duration::from_millis(150)) {
+                siguio = Some(t.sector);
+                break;
+            }
+        }
+        assert!(
+            siguio.is_none(),
+            "en pausa el motor siguió avanzando (llegó el sector {:?})",
+            siguio
+        );
+        pause.store(false, std::sync::atomic::Ordering::SeqCst);
+        let mut retomo = None;
+        while retomo.is_none() && Instant::now().elapsed() < Duration::from_secs(30) {
+            if let Ok(PanelMsg::Tick(t)) = rx.recv_timeout(Duration::from_millis(500)) {
+                if t.sector > *sectores.last().unwrap() {
+                    retomo = Some(t.sector);
+                }
+            }
+        }
+        assert!(retomo.is_some(), "reanudada, la pasada no volvió a avanzar");
+        cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+        let code = h.join().unwrap();
+        assert_ne!(code, ExitCode::SUCCESS, "cancelada tras reanudar: sin completar");
+        // pausa + salida: el checkpoint sigue siendo válido y está dentro del rango
+        let cp = state::load_pending(&dir, 4243)
+            .unwrap()
+            .expect("salir de una pausa deja checkpoint");
+        assert!(
+            cp.last_sector > 0 && cp.last_sector < PANEL_SECTORES,
+            "checkpoint dentro del rango tras pausar: {}",
+            cp.last_sector
+        );
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn pausar_y_salir_deja_checkpoint_en_el_sector_donde_se_pauso() {
+        // Pausar congela la pasada en la frontera del tick: al salir, el
+        // checkpoint queda en ese mismo sector (no se pierde trabajo hecho).
+        let dir = panel_dir("pausa_salir");
+        let o = opts(&dir, 4244, false);
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let pause = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (tx, rx) = std::sync::mpsc::channel::<PanelMsg>();
+        let (c2, p2) = (cancel.clone(), pause.clone());
+        let h = std::thread::spawn(move || {
+            panel_install(PanelBridge {
+                tx,
+                cancel: c2,
+                pause: p2,
+            });
+            let mut src = SlowSrc {
+                n: PANEL_SECTORES as u64,
+                tick: PANEL_TICK,
+            };
+            let code = process_run(
+                &mut src,
+                "lento.img",
+                None,
+                &o,
+                0,
+                PANEL_SECTORES,
+                RunMode::Scan,
+                None,
+                None,
+            );
+            panel_remove();
+            code
+        });
+        let mut ultimo = 0u32;
+        let mut pausada = false;
+        loop {
+            match rx.recv_timeout(Duration::from_secs(30)) {
+                Ok(PanelMsg::Tick(t)) => {
+                    ultimo = t.sector;
+                    if !pausada {
+                        pausada = true;
+                        pause.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                }
+                Ok(_) => {}
+                Err(_) => {
+                    if h.is_finished() {
+                        break;
+                    }
+                }
+            }
+            if pausada {
+                // deja de llegar progreso y entonces se sale
+                let t0 = Instant::now();
+                while t0.elapsed() < Duration::from_millis(900) {
+                    if let Ok(PanelMsg::Tick(t)) = rx.recv_timeout(Duration::from_millis(150)) {
+                        panic!("pausada: llegó un tick más (sector {})", t.sector);
+                    }
+                }
+                cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let code = h.join().unwrap();
+        assert_ne!(code, ExitCode::SUCCESS, "salir de la pausa aborta la pasada");
+        let cp = state::load_pending(&dir, 4244)
+            .unwrap()
+            .expect("salir de la pausa deja checkpoint");
+        assert!(
+            cp.last_sector >= ultimo && cp.last_sector < PANEL_SECTORES,
+            "el checkpoint no pierde lo ya recorrido (pausado tras el sector {ultimo}, \
+             checkpoint {})",
+            cp.last_sector
+        );
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
     fn el_panel_no_ralentiza_la_pasada() {
         // mismo trabajo, dos caminos: con panel activo y sin él (como `tail` de CLI)
         let correr = |dir: &PathBuf, con_panel: bool| {
@@ -5019,7 +5195,11 @@ mod tests {
             let t0 = Instant::now();
             let h = std::thread::spawn(move || {
                 if con_panel {
-                    panel_install(PanelBridge { tx, cancel: cancel.clone() });
+                    panel_install(PanelBridge {
+                        tx,
+                        cancel: cancel.clone(),
+                        pause: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                    });
                 } else {
                     drop(tx);
                 }

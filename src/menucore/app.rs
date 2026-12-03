@@ -122,6 +122,31 @@ pub enum Key {
     Esc,
 }
 
+/// Lo que la máquina sabe que quiere el operador cuando una pasada termina o se
+/// interrumpe. El motor SIEMPRE escribe su checkpoint al abortar: lo único que
+/// estas variantes deciden es adónde vuelve el menú.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PostPasada {
+    /// La pasada terminó sola (o falló por su cuenta).
+    Ninguna,
+    /// El operador la detuvo: ESC, q, Ctrl+C o «salir» de la pausa.
+    Abortada,
+    /// Pausa → «cambiar rango»: checkpoint intacto, se reabre el lanzamiento.
+    CambiarRango,
+    /// Pausa → «cambiar modo de pasada»: checkpoint intacto, se vuelve a la lista.
+    CambiarModo,
+}
+
+/// Qué se hizo con una pasada larga, dicho por quien la ejecutó. El texto de la
+/// pasada viaja intacto (`notas`): la interfaz no reescribe el resumen del motor.
+#[derive(Debug)]
+pub struct PasadaVista {
+    pub code: std::process::ExitCode,
+    /// TODO el texto que la pasada produjo, en su orden.
+    pub notas: Vec<String>,
+    pub post: PostPasada,
+}
+
 /// Decisión pura que la máquina entrega al renderer.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Transition {
@@ -305,6 +330,39 @@ impl AppState {
         let s = Screen::Cierre { pendientes };
         self.screen = s;
         Transition::Ir(s)
+    }
+
+    /// Salida de la pausa durante una pasada larga. El checkpoint YA lo escribió
+    /// el motor al abortar; lo que la pausa elige es adónde vuelve el menú SIN
+    /// perder la acción en curso (cambiar rango) ni obligar a rehacer la cola
+    /// (cambiar modo). `None` = que decida el cierre de la pasada.
+    pub fn pausa_salida(&mut self, post: PostPasada) -> Option<Transition> {
+        match post {
+            PostPasada::CambiarRango => match self.ejecutando {
+                Some(a) => {
+                    let s = Screen::Launch(a);
+                    if self.screen == s {
+                        // El menú ya estaba en este lanzamiento: NO se duplica en
+                        // la pila (si no, Esc devolvería al mismo lanzamiento
+                        // para siempre).
+                        self.screen = s;
+                        Some(Transition::Ir(s))
+                    } else {
+                        Some(self.ir(s))
+                    }
+                }
+                None => None,
+            },
+            PostPasada::CambiarModo => {
+                let s = Screen::Group(Group::Pasadas);
+                if self.screen == s {
+                    Some(Transition::Ir(s))
+                } else {
+                    Some(self.ir(s))
+                }
+            }
+            PostPasada::Ninguna | PostPasada::Abortada => None,
+        }
     }
 
     /// Ajuste: valor bulk solo se acepta si es de la lista del motor.
@@ -724,6 +782,32 @@ mod tests {
             a.next(Key::Num(1));
             assert_eq!(a.screen, s, "O vuelve a {s:?}");
         }
+    }
+
+    #[test]
+    fn la_pausa_del_panel_cambia_rango_o_modo_sin_perder_la_accion() {
+        let mut a = app();
+        a.screen = Screen::Launch(Action::Regenerate);
+        assert_eq!(a.next(Key::Enter), Transition::Ejecutar(Action::Regenerate));
+        // pausa 3: volver al lanzamiento de la MISMA acción. El checkpoint ya lo
+        // escribió el motor al abortar; lo que se reabre es la elección de rango.
+        assert_eq!(
+            a.pausa_salida(PostPasada::CambiarRango),
+            Some(Transition::Ir(Screen::Launch(Action::Regenerate))),
+        );
+        assert_eq!(
+            a.ejecutando,
+            Some(Action::Regenerate),
+            "la pausa no descarta la pasada en curso"
+        );
+        // pausa 4: cambiar el modo de pasada ⇒ la lista de pasadas
+        assert_eq!(
+            a.pausa_salida(PostPasada::CambiarModo),
+            Some(Transition::Ir(Screen::Group(Group::Pasadas))),
+        );
+        // pausa 5 / ESC: eso lo decide el cierre de la pasada, no la pausa
+        assert_eq!(a.pausa_salida(PostPasada::Abortada), None);
+        assert_eq!(a.pausa_salida(PostPasada::Ninguna), None);
     }
 
     #[test]
