@@ -6,6 +6,54 @@ y el versionado sigue [Semantic Versioning](https://semver.org/lang/es/).
 
 ## [Unreleased]
 
+### Added
+
+- **Interfaz viva opcional** (feature `ui`, única dependencia directa del
+  binario: crossterm): arranque pelado o `regrow menu` abre un menú en
+  pantalla alternativa con teclado y ratón (click equivale a tecla), panel de
+  progreso en vivo con el motor corriendo en su hilo, superposición de pausa
+  con las cinco opciones del mockup clásico, y panel de cierre que ofrece
+  reanudar. Menús simple y experto con grupos: pasadas, rescate/copia,
+  forense, mapas y medio.
+- **Panel AJUSTE honesto**: la pasada muestra cada opción con su valor real y
+  su puerta con motivo (bulk, prefetch, jobs, durabilidad, verificación,
+  bloque/reintentos, ventana), y no puede ofrecer lo que la CLI rechazaría:
+  los quince rechazos de edición son idénticos a los del CLI.
+- **ISLOTES pendientes**: lista de zonas malas ordenada por tamaño (rango,
+  sectores, MiB y situación honesta desde el propio mapfile), marcado por
+  número y ventana derivada que actúa sin editar jamás el mapa maestro.
+- **Guardián de terminal**: el modo crudo y la pantalla alternativa vuelven
+  SIEMPRE a un estado utilizable en cualquier salida, incluido un fallo
+  abrupto (la restauración ocurre antes de imprimir el error). Sin terminal
+  real, sin `TERM` o con terminal menor de 80×24 la interfaz degrada con
+  aviso al menú de texto, con el mismo motor y las mismas garantías.
+- **Interfaz bilingüe completa, inglés por defecto**: todos los mensajes de
+  motor, menús y paneles viajan por un catálogo interno; el idioma lo elige
+  el sistema (`LANG`/`LC_ALL`) y `--lang es|en` manda sobre él. Los artefactos
+  no cambian de idioma: mapfiles, `DISKn.LOG`, `disklist.cfg` y exports son
+  byte a byte idénticos en ambos (con la única excepción de la estampa
+  horaria `Created=` del log).
+- **Panel de estadísticas del mapa de unidades**: sectores inspeccionados,
+  dañados persistentes, recuperados y lentos por banda, span de la pasada,
+  listas de cada clase y borrado de estadísticas/checkpoints con confirmación.
+- `scripts/dist.sh` publica las dos variantes por sistema: los binarios de
+  siempre (con interfaz viva) y sus gemelos «-std»
+  (`--no-default-features`): el build de campo puro de la biblioteca
+  estándar, cero *crates*.
+- CI (GitHub Actions) prueba las dos variantes sobre Linux, macOS y Windows.
+- Pruebas de proceso: golden bilingüe byte a byte (tres caminos del idioma)
+  y smokes contra pseudo-terminales reales (panic en pantalla viva,
+  degradado 40×10, ESC en plena pasada con checkpoint en disco).
+
+### Changed
+
+- El menú interactivo de texto pasa a ser el mismo estado máquina que la
+  pantalla viva: una sola máquina de teclas, dos renderers, misma gramática
+  de salida del motor (logs, mapfiles y checkpoints intactos).
+- El README detalla el build de campo sin dependencias; el wording público de
+  «cero dependencias» se acota con exactitud: motor y build de campo sí; la
+  interfaz viva añade una única dependencia directa.
+
 ## [0.7.0] - 2026-12-02
 
 ### Added
