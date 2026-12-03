@@ -19,6 +19,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use crate::mapfile::{crc32, MapFile, MapStatus};
+use crate::textos;
 
 const SECTOR_BYTES: u64 = crate::source::SECTOR_SIZE as u64;
 
@@ -87,26 +88,11 @@ pub fn maps_stats_lines(m: &MapFile) -> Vec<String> {
     let a_scraped = areas.iter().filter(|a| a.2 == MapStatus::Scraped).count();
     let a_failed = areas.len() - a_scraped;
     vec![
-        format!(
-            "dominio: {} sectores = {} · {} rangos",
-            m.sector_count,
-            gib_of(m.sector_count),
-            m.entries().len()
-        ),
-        format!("  + terminados : {:>12} ({:6.2} %)", good, pct(good, m.sector_count)),
-        format!(
-            "  - pendientes : {:>12} (explícitos {:>12} + huecos sin mapear {:>12})",
-            failed + untried,
-            failed,
-            untried
-        ),
-        format!("  ? agotados   : {:>12} ({:6.2} %)", scraped, pct(scraped, m.sector_count)),
-        format!(
-            "  áreas de daño: {:>12} (pendientes {} · agotadas {})",
-            areas.len(),
-            a_failed,
-            a_scraped
-        ),
+        textos::tf("maps_dom", &[&(m.sector_count), &(gib_of(m.sector_count)), &(m.entries().len())]),
+        textos::tf("maps_st_good", &[&format!("{:>12}", good), &format!("{:6.2}", pct(good, m.sector_count))]),
+        textos::tf("maps_st_pending", &[&format!("{:>12}", failed + untried), &format!("{:>12}", failed), &format!("{:>12}", untried)]),
+        textos::tf("maps_st_scraped", &[&format!("{:>12}", scraped), &format!("{:6.2}", pct(scraped, m.sector_count))]),
+        textos::tf("maps_st_damage", &[&format!("{:>12}", areas.len()), &(a_failed), &(a_scraped)]),
     ]
 }
 
@@ -177,15 +163,12 @@ fn combine_two(a: &[(u64, u64, MapStatus)], b: &[(u64, u64, MapStatus)], total: 
 /// Fusiona dos o más mapas (mismo dominio) con la operación pedida.
 pub fn merge(maps: &[MapFile], mode: MergeMode) -> Result<MapFile, String> {
     if maps.len() < 2 {
-        return Err("la fusión necesita al menos dos mapfiles".into());
+        return Err(textos::t("maps_merge_need_two"));
     }
     let dom = maps[0].sector_count;
     for m in maps.iter().skip(1) {
         if m.sector_count != dom {
-            return Err(format!(
-                "dominios distintos ({} vs {}): usa `shift` antes de fusionar",
-                dom, m.sector_count
-            ));
+            return Err(textos::tf("maps_merge_dom_diff", &[&(dom), &(m.sector_count)]));
         }
     }
     let mut cur = coverage(&maps[0]);
@@ -206,10 +189,7 @@ pub fn merge(maps: &[MapFile], mode: MergeMode) -> Result<MapFile, String> {
 /// diferencia, solo importa quién es `+`.
 pub fn diff(a: &MapFile, b: &MapFile, finished_only: bool) -> Result<Vec<(u64, u64, MapStatus, MapStatus)>, String> {
     if a.sector_count != b.sector_count {
-        return Err(format!(
-            "dominios distintos ({} vs {}): usa `shift` antes de comparar",
-            a.sector_count, b.sector_count
-        ));
+        return Err(textos::tf("maps_diff_dom_diff", &[&(a.sector_count), &(b.sector_count)]));
     }
     let ca = coverage(a);
     let cb = coverage(b);
@@ -349,29 +329,14 @@ pub fn annotate_text(m: &MapFile, now: &str) -> String {
     let a_scraped = areas.iter().filter(|a| a.2 == MapStatus::Scraped).count();
     let a_failed = areas.len() - a_scraped;
     let mut s = String::new();
-    s.push_str(&format!(
-        "# Mapfile anotado por regrow — {now} (copia de lectura; el maestro no se toca)\n"
-    ));
-    s.push_str(&format!(
-        "# Dominio: {total} sectores = {} · {} rangos\n",
-        gib_of(total),
-        m.entries().len()
-    ));
-    s.push_str(&format!(
-        "#   + terminados: {good} ({:.2} %) · - pendientes: {} · ? agotados: {scraped} ({:.2} %)\n",
-        pct(good, total),
-        failed + untried,
-        pct(scraped, total)
-    ));
-    s.push_str(&format!(
-        "#   áreas de daño: {} (pendientes {a_failed} · agotadas {a_scraped}){}\n",
-        areas.len(),
-        if areas.is_empty() {
-            " — rescate terminado"
+    s.push_str(&textos::tf("ann_h1", &[&(now)]));
+    s.push_str(&textos::tf("ann_h2", &[&(total), &(gib_of(total)), &(m.entries().len())]));
+    s.push_str(&textos::tf("ann_h3", &[&(good), &format!("{:.2}", pct(good, total)), &(failed + untried), &(scraped), &format!("{:.2}", pct(scraped, total))]));
+    s.push_str(&textos::tf("ann_h4", &[&(areas.len()), &(a_failed), &(a_scraped), &(if areas.is_empty() {
+            textos::t("ann_done_frag")
         } else {
-            ""
-        }
-    ));
+            String::new()
+        })]));
     s.push_str("#      pos        size  status\n");
     let mut ai = 0usize;
     for (start, len, st, retries) in coverage_detailed(m) {
@@ -390,25 +355,18 @@ pub fn annotate_text(m: &MapFile, now: &str) -> String {
             }
         };
         let label = match st {
-            MapStatus::Good => "terminado",
-            MapStatus::Scraped => "agotado",
-            MapStatus::Failed if retries.is_some() => "pendiente",
-            MapStatus::Failed => "sin mapear",
+            MapStatus::Good => textos::t("ann_lbl_good"),
+            MapStatus::Scraped => textos::t("ann_lbl_scraped"),
+            MapStatus::Failed if retries.is_some() => textos::t("ann_lbl_pending"),
+            MapStatus::Failed => textos::t("ann_lbl_unmapped"),
         };
-        let mut line = format!(
-            "0x{:08x}  0x{:08x}  {}   # {label} · {} ({:.2} %)",
-            start * SECTOR_BYTES,
-            len * SECTOR_BYTES,
-            st.char(),
-            human_of(len),
-            pct(len, total),
-        );
+        let mut line = textos::tf("ann_row", &[&format!("{:08x}", start * SECTOR_BYTES), &format!("{:08x}", len * SECTOR_BYTES), &(st.char()), &(label), &(human_of(len)), &format!("{:.2}", pct(len, total))]);
         if let Some(n) = area_id {
-            line.push_str(&format!(" · área {n}"));
+            line.push_str(&textos::tf("ann_area", &[&(n)]));
         }
         if let Some(r) = retries {
             if r > 0 {
-                line.push_str(&format!(" · reintentos {r}"));
+                line.push_str(&textos::tf("ann_retries", &[&(r)]));
             }
         }
         s.push_str(&line);
@@ -474,7 +432,7 @@ pub fn bitmap_bytes(m: &MapFile, wanted: &[MapStatus], big_endian: bool) -> Vec<
 /// bloques malos no dice el tamaño del disco).
 pub fn from_list(text: &str, domain: u64) -> Result<MapFile, String> {
     if domain == 0 {
-        return Err("el dominio de una lista debe declararse con --domain N".into());
+        return Err(textos::t("maps_list_need_domain"));
     }
     let mut m = MapFile::new(domain);
     m.set(0, domain, MapStatus::Good, 0);
@@ -511,10 +469,10 @@ pub fn from_list(text: &str, domain: u64) -> Result<MapFile, String> {
         listed += end - start + 1;
     }
     if !bad.is_empty() {
-        return Err(format!("entrada inválida en la lista: '{bad}' (se esperan bloques o rangos 'inicio-fin')"));
+        return Err(textos::tf("maps_list_bad", &[&(bad)]));
     }
     if listed == 0 {
-        return Err("la lista no contiene ningún bloque del dominio".into());
+        return Err(textos::t("maps_list_empty"));
     }
     Ok(m)
 }
@@ -524,15 +482,12 @@ pub fn from_list(text: &str, domain: u64) -> Result<MapFile, String> {
 /// 8 sectores.
 pub fn from_bitmap(bytes: &[u8], domain: u64, big_endian: bool) -> Result<MapFile, String> {
     if bytes.is_empty() {
-        return Err("bitmap vacío".into());
+        return Err(textos::t("maps_bitmap_empty"));
     }
     let bits_available = bytes.len() as u64 * 8;
     let dom = if domain == 0 { bits_available } else { domain };
     if dom > bits_available {
-        return Err(format!(
-            "el bitmap cubre {} sectores pero el dominio declarado es {}",
-            bits_available, dom
-        ));
+        return Err(textos::tf("maps_bitmap_dom_small", &[&(bits_available), &(dom)]));
     }
     let mut m = MapFile::new(dom);
     m.set(0, dom, MapStatus::Good, 0);
@@ -608,33 +563,7 @@ pub fn min_domain_from_text(text: &str) -> Option<u64> {
 // ----------------------------------------------------------------- CLI -------
 
 fn maps_usage() -> ExitCode {
-    eprintln!(
-        "uso: regrow maps <orden> [mapfiles] [opciones]\n\
-         \x20 status <map>                     resumen por estado (conteos, %, tamaños, áreas de daño)\n\
-         \x20 done <map>                       sale 0 si el dominio está enteramente terminado\n\
-         \x20 annotate <map> --out <archivo>   copia de texto comentada (cabecera con totales y\n\
-         \x20     áreas; líneas legibles por humanos que siguen siendo mapfile de texto válido;\n\
-         \x20     jamás reescribe la entrada)\n\
-         \x20 diff <mapA> <mapB> [--finished-only]   contrastar; sale 0 si iguales, 1 si difieren\n\
-         \x20 merge --mode <or|and|xor> <mapA> <mapB> […] --out <map>   fusionar lo terminado\n\
-         \x20 invert <map> --out <map>         lo terminado ↔ lo pendiente\n\
-         \x20 complete <map> --out <map> [--type +|-|?]   rellenar huecos sin mapear (def -)\n\
-         \x20 retype <map> --out <map> --from \"<-?>\" --to <+|-|?>   cambiar estados\n\
-         \x20 shift <map> --out <map> --shift N   desplazar rangos N sectores (recorta)\n\
-         \x20 list <map> [--types \"-|+|?…\"] [--format list|bitmap-be|bitmap-le] [--out F]\n\
-         \x20     exportar bloques (lista estilo badblocks 'inicio-fin' o bitmap 1 bit/sector)\n\
-         \x20 from-list <archivo> --out <map> [--format list|bitmap-be|bitmap-le] [--domain N]\n\
-         \x20     crear mapa desde una lista badblocks o un bitmap (lo listado queda pendiente)\n\
-         \x20 import <map-texto> --out <map> [--domain N]\n\
-         \x20     convertir un mapfile de texto (ddrescue o exportación propia) a binario;\n\
-         \x20     sin --domain se usa el dominio mínimo sugerido por el propio texto\n\
-         \x20 export <map> --out <archivo-texto>   exportar al formato de texto de ddrescue\n\
-         \x20 dfxml <map> --out <archivo.xml> [--source ETIQUETA]\n\
-         \x20     exportar evidencia forense DFXML: un byte_run por tramo (offsets en\n\
-         \x20     bytes, estado finished/pending/exhausted, huecos como pendientes) más\n\
-         \x20     tamaño de sector y huella CRC32 del mapa\n\
-         Ningún orden toca discos ni imágenes: operan solo sobre mapfiles."
-    );
+    eprintln!("{}", textos::t("maps_usage"));
     ExitCode::from(2)
 }
 
@@ -822,16 +751,11 @@ pub fn cli_maps(args: &[String]) -> ExitCode {
             match MapFile::load(&PathBuf::from(path)) {
                 Ok(m) => {
                     if is_done(&m) {
-                        println!("rescate terminado: {} sectores al 100 %", m.sector_count);
+                        println!("{}", textos::tf("maps_done_ok", &[&(m.sector_count)]));
                         ExitCode::SUCCESS
                     } else {
                         let (g, _, _, _) = m.stats();
-                        println!(
-                            "rescate incompleto: {}/{} sectores terminados ({:.2} %)",
-                            g,
-                            m.sector_count,
-                            pct(g, m.sector_count)
-                        );
+                        println!("{}", textos::tf("maps_done_incomplete", &[&(g), &(m.sector_count), &format!("{:.2}", pct(g, m.sector_count))]));
                         ExitCode::from(1)
                     }
                 }
@@ -854,7 +778,7 @@ pub fn cli_maps(args: &[String]) -> ExitCode {
                 Err(e) => return err(e),
             };
             if ranges.is_empty() {
-                println!("mapas iguales en {} sectores", a.sector_count);
+                println!("{}", textos::tf("maps_diff_equal", &[&(a.sector_count)]));
                 return ExitCode::SUCCESS;
             }
             let shown = ranges.iter().take(40);
@@ -869,10 +793,10 @@ pub fn cli_maps(args: &[String]) -> ExitCode {
                 );
             }
             if ranges.len() > 40 {
-                println!("  … y {} tramos más", ranges.len() - 40);
+                println!("{}", textos::tf("maps_diff_more", &[&(ranges.len() - 40)]));
             }
             let total: u64 = ranges.iter().map(|r| r.1).sum();
-            println!("mapas distintos: {} sectores en {} tramos", total, ranges.len());
+            println!("{}", textos::tf("maps_diff_differ", &[&(total), &(ranges.len())]));
             ExitCode::from(1)
         }
         "merge" => {
@@ -888,7 +812,7 @@ pub fn cli_maps(args: &[String]) -> ExitCode {
                             "or" => MergeMode::Or,
                             "and" => MergeMode::And,
                             "xor" => MergeMode::Xor,
-                            _ => return err(format!("modo de fusión desconocido '{v}' (or|and|xor)")),
+                            _ => return err(textos::tf("maps_merge_mode_bad", &[&(v)])),
                         });
                         i += 1;
                     }
@@ -898,11 +822,11 @@ pub fn cli_maps(args: &[String]) -> ExitCode {
                 i += 1;
             }
             let Some(mode) = mode else {
-                return err("falta --mode <or|and|xor>".into());
+                return err(textos::t("maps_merge_need_mode"));
             };
-            let Some(out) = out else { return err("falta --out <mapfile destino>".into()) };
+            let Some(out) = out else { return err(textos::t("maps_need_out")) };
             if maps.len() < 2 {
-                return err("la fusión necesita al menos dos mapfiles".into());
+                return err(textos::t("maps_merge_need_two"));
             }
             let loaded: Vec<MapFile> = match maps.iter().map(|p| MapFile::load(p)).collect::<Result<Vec<_>, _>>() {
                 Ok(v) => v,
@@ -913,16 +837,10 @@ pub fn cli_maps(args: &[String]) -> ExitCode {
                     match m.save(&out) {
                         Ok(()) => {
                             let (g, _, _, _) = m.stats();
-                            println!(
-                                "fusión ({}): {} sectores terminados de {} — guardado en {}",
-                                format!("{:?}", mode).to_lowercase(),
-                                g,
-                                m.sector_count,
-                                out.display()
-                            );
+                            println!("{}", textos::tf("maps_merge_done", &[&(format!("{:?}", mode).to_lowercase()), &(g), &(m.sector_count), &(out.display())]));
                             ExitCode::SUCCESS
                         }
-                        Err(e) => err(format!("no se puede escribir {}: {e}", out.display())),
+                        Err(e) => err(textos::tf("write_err", &[&(out.display()), &(e)])),
                     }
                 }
                 Err(e) => err(e),
@@ -943,7 +861,7 @@ pub fn cli_maps(args: &[String]) -> ExitCode {
                         let Some(v) = args.get(i + 1) else { return maps_usage() };
                         let c = v.chars().next().unwrap_or(' ');
                         let Some(st) = parse_status_char(c) else {
-                            return err(format!("estado desconocido '{v}' (+|-|?)"));
+                            return err(textos::tf("maps_status_bad", &[&(v)]));
                         };
                         fill = st;
                         i += 1;
@@ -952,7 +870,7 @@ pub fn cli_maps(args: &[String]) -> ExitCode {
                         let Some(v) = args.get(i + 1) else { return maps_usage() };
                         for c in v.chars() {
                             let Some(st) = parse_status_char(c) else {
-                                return err(format!("estado desconocido '{c}' en --from"));
+                                return err(textos::tf("maps_status_bad_from", &[&(c)]));
                             };
                             from.push(st);
                         }
@@ -962,7 +880,7 @@ pub fn cli_maps(args: &[String]) -> ExitCode {
                         let Some(v) = args.get(i + 1) else { return maps_usage() };
                         let c = v.chars().next().unwrap_or(' ');
                         let Some(st) = parse_status_char(c) else {
-                            return err(format!("estado desconocido '{v}' (+|-|?)"));
+                            return err(textos::tf("maps_status_bad", &[&(v)]));
                         };
                         to = Some(st);
                         i += 1;
@@ -971,15 +889,15 @@ pub fn cli_maps(args: &[String]) -> ExitCode {
                         let Some(v) = args.get(i + 1) else { return maps_usage() };
                         match v.parse::<i64>() {
                             Ok(n) => delta = Some(n),
-                            Err(_) => return err(format!("--shift necesita un entero de desplazamiento, no '{v}'")),
+                            Err(_) => return err(textos::tf("maps_shift_bad", &[&(v)])),
                         }
                         i += 1;
                     }
-                    _ => return err(format!("opción no reconocida '{}'", args[i])),
+                    _ => return err(textos::tf("maps_bad_option", &[&(args[i])])),
                 }
                 i += 1;
             }
-            let Some(out) = out else { return err("falta --out <mapfile destino>".into()) };
+            let Some(out) = out else { return err(textos::t("maps_need_out")) };
             let m = match MapFile::load(&PathBuf::from(path)) {
                 Ok(m) => m,
                 Err(e) => return err(e),
@@ -988,14 +906,14 @@ pub fn cli_maps(args: &[String]) -> ExitCode {
                 "invert" => invert(&m),
                 "complete" => complete(&m, fill),
                 "retype" => {
-                    let Some(to) = to else { return err("retype necesita --from \"…\" y --to <+|-|?>".into()) };
+                    let Some(to) = to else { return err(textos::t("maps_retype_need_to")) };
                     if from.is_empty() {
-                        return err("retype necesita --from \"…\" con los estados a cambiar".into());
+                        return err(textos::t("maps_retype_need_from"));
                     }
                     retype(&m, &from, to)
                 }
                 _ => {
-                    let Some(delta) = delta else { return err("shift necesita --shift N (sectores)".into()) };
+                    let Some(delta) = delta else { return err(textos::t("maps_shift_need")) };
                     shift(&m, delta)
                 }
             };
@@ -1004,10 +922,10 @@ pub fn cli_maps(args: &[String]) -> ExitCode {
                     for line in maps_stats_lines(&result) {
                         println!("{line}");
                     }
-                    println!("guardado en {}", out.display());
+                    println!("{}", textos::tf("maps_saved", &[&(out.display())]));
                     ExitCode::SUCCESS
                 }
-                Err(e) => err(format!("no se puede escribir {}: {e}", out.display())),
+                Err(e) => err(textos::tf("write_err", &[&(out.display()), &(e)])),
             }
         }
         "list" => {
@@ -1023,7 +941,7 @@ pub fn cli_maps(args: &[String]) -> ExitCode {
                         wanted.clear();
                         for c in v.chars() {
                             let Some(st) = parse_status_char(c) else {
-                                return err(format!("estado desconocido '{c}' en --types"));
+                                return err(textos::tf("maps_status_bad_types", &[&(c)]));
                             };
                             wanted.push(st);
                         }
@@ -1032,13 +950,13 @@ pub fn cli_maps(args: &[String]) -> ExitCode {
                     "--format" => {
                         let Some(v) = args.get(i + 1) else { return maps_usage() };
                         if v != "list" && v != "bitmap-be" && v != "bitmap-le" {
-                            return err(format!("formato desconocido '{v}' (list|bitmap-be|bitmap-le)"));
+                            return err(textos::tf("maps_format_bad", &[&(v)]));
                         }
                         format = v;
                         i += 1;
                     }
                     "--out" => out = take_out(args, &mut i),
-                    _ => return err(format!("opción no reconocida '{}'", args[i])),
+                    _ => return err(textos::tf("maps_bad_option", &[&(args[i])])),
                 }
                 i += 1;
             }
@@ -1051,9 +969,9 @@ pub fn cli_maps(args: &[String]) -> ExitCode {
                 match &out {
                     Some(p) => {
                         if let Err(e) = std::fs::write(p, text.as_bytes()) {
-                            return err(format!("no se puede escribir {}: {e}", p.display()));
+                            return err(textos::tf("write_err", &[&(p.display()), &(e)]));
                         }
-                        println!("guardado en {}", p.display());
+                        println!("{}", textos::tf("maps_saved", &[&(p.display())]));
                     }
                     None => print!("{text}"),
                 }
@@ -1062,20 +980,14 @@ pub fn cli_maps(args: &[String]) -> ExitCode {
                 let big_endian = format == "bitmap-be";
                 let bytes = bitmap_bytes(&m, &wanted, big_endian);
                 let Some(out) = out else {
-                    return err("los bitmaps requieren --out <archivo> (no se imprimen)".into());
+                    return err(textos::t("maps_bitmap_need_out"));
                 };
                 match std::fs::write(&out, &bytes) {
                     Ok(()) => {
-                        println!(
-                            "bitmap ({}): {} bytes = {} sectores — guardado en {}",
-                            format,
-                            bytes.len(),
-                            m.sector_count,
-                            out.display()
-                        );
+                        println!("{}", textos::tf("maps_bitmap_done", &[&(format), &(bytes.len()), &(m.sector_count), &(out.display())]));
                         ExitCode::SUCCESS
                     }
-                    Err(e) => err(format!("no se puede escribir {}: {e}", out.display())),
+                    Err(e) => err(textos::tf("write_err", &[&(out.display()), &(e)])),
                 }
             }
         }
@@ -1090,7 +1002,7 @@ pub fn cli_maps(args: &[String]) -> ExitCode {
                     "--format" => {
                         let Some(v) = args.get(i + 1) else { return maps_usage() };
                         if v != "list" && v != "bitmap-be" && v != "bitmap-le" {
-                            return err(format!("formato desconocido '{v}' (list|bitmap-be|bitmap-le)"));
+                            return err(textos::tf("maps_format_bad", &[&(v)]));
                         }
                         format = v;
                         i += 1;
@@ -1099,21 +1011,21 @@ pub fn cli_maps(args: &[String]) -> ExitCode {
                         let Some(v) = args.get(i + 1) else { return maps_usage() };
                         match v.parse::<u64>() {
                             Ok(n) => domain = n,
-                            Err(_) => return err(format!("--domain necesita un número de sectores, no '{v}'")),
+                            Err(_) => return err(textos::tf("maps_domain_bad", &[&(v)])),
                         }
                         i += 1;
                     }
                     "--out" => out = take_out(args, &mut i),
-                    _ => return err(format!("opción no reconocida '{}'", args[i])),
+                    _ => return err(textos::tf("maps_bad_option", &[&(args[i])])),
                 }
                 i += 1;
             }
-            let Some(out) = out else { return err("falta --out <mapfile destino>".into()) };
+            let Some(out) = out else { return err(textos::t("maps_need_out")) };
             let path = Path::new(path);
             let m = if format == "list" {
                 let text = match std::fs::read_to_string(path) {
                     Ok(t) => t,
-                    Err(e) => return err(format!("no se puede leer {}: {e}", path.display())),
+                    Err(e) => return err(textos::tf("maps_cant_read", &[&(path.display()), &(e)])),
                 };
                 match from_list(&text, domain) {
                     Ok(m) => m,
@@ -1122,7 +1034,7 @@ pub fn cli_maps(args: &[String]) -> ExitCode {
             } else {
                 let bytes = match std::fs::read(path) {
                     Ok(b) => b,
-                    Err(e) => return err(format!("no se puede leer {}: {e}", path.display())),
+                    Err(e) => return err(textos::tf("maps_cant_read", &[&(path.display()), &(e)])),
                 };
                 match from_bitmap(&bytes, domain, format == "bitmap-be") {
                     Ok(m) => m,
@@ -1134,10 +1046,10 @@ pub fn cli_maps(args: &[String]) -> ExitCode {
                     for line in maps_stats_lines(&m) {
                         println!("{line}");
                     }
-                    println!("guardado en {}", out.display());
+                    println!("{}", textos::tf("maps_saved", &[&(out.display())]));
                     ExitCode::SUCCESS
                 }
-                Err(e) => err(format!("no se puede escribir {}: {e}", out.display())),
+                Err(e) => err(textos::tf("write_err", &[&(out.display()), &(e)])),
             }
         }
         "annotate" => {
@@ -1147,16 +1059,16 @@ pub fn cli_maps(args: &[String]) -> ExitCode {
             while i < args.len() {
                 match args[i].as_str() {
                     "--out" => out = take_out(args, &mut i),
-                    _ => return err(format!("opción no reconocida '{}'", args[i])),
+                    _ => return err(textos::tf("maps_bad_option", &[&(args[i])])),
                 }
                 i += 1;
             }
             let Some(out) = out else {
-                return err("annotate necesita --out <archivo> (nunca reescribe la entrada)".into());
+                return err(textos::t("maps_annotate_need_out"));
             };
             let inp = Path::new(path);
             if same_path(inp, &out) {
-                return err("annotate no escribe sobre su propia entrada: usa --out distinto".into());
+                return err(textos::t("maps_annotate_no_overwrite"));
             }
             let m = match MapFile::load(inp) {
                 Ok(m) => m,
@@ -1171,16 +1083,10 @@ pub fn cli_maps(args: &[String]) -> ExitCode {
             match write_text_atomic(&out, &annotate_text(&m, &now)) {
                 Ok(()) => {
                     let areas = damage_areas(&m);
-                    println!(
-                        "anotación escrita en {} — {} áreas de daño (pendientes {}, agotadas {})",
-                        out.display(),
-                        areas.len(),
-                        areas.iter().filter(|a| a.2 == MapStatus::Failed).count(),
-                        areas.iter().filter(|a| a.2 == MapStatus::Scraped).count(),
-                    );
+                    println!("{}", textos::tf("maps_annotate_done", &[&(out.display()), &(areas.len()), &(areas.iter().filter(|a| a.2 == MapStatus::Failed).count()), &(areas.iter().filter(|a| a.2 == MapStatus::Scraped).count())]));
                     ExitCode::SUCCESS
                 }
-                Err(e) => err(format!("no se puede escribir {}: {e}", out.display())),
+                Err(e) => err(textos::tf("write_err", &[&(out.display()), &(e)])),
             }
         }
         "dfxml" => {
@@ -1196,12 +1102,12 @@ pub fn cli_maps(args: &[String]) -> ExitCode {
                         source = Some(v.clone());
                         i += 1;
                     }
-                    _ => return err(format!("opción no reconocida '{}'", args[i])),
+                    _ => return err(textos::tf("maps_bad_option", &[&(args[i])])),
                 }
                 i += 1;
             }
             let Some(out) = out else {
-                return err("dfxml necesita --out <archivo.xml>".into());
+                return err(textos::t("maps_dfxml_need_out"));
             };
             let m = match MapFile::load(Path::new(path)) {
                 Ok(m) => m,
@@ -1210,15 +1116,10 @@ pub fn cli_maps(args: &[String]) -> ExitCode {
             let label = source.unwrap_or_else(|| path.to_string());
             match write_text_atomic(&out, &dfxml_document(&m, &label)) {
                 Ok(()) => {
-                    println!(
-                        "DFXML escrito en {} — {} sectores de evidencia ({} rangos del mapa + huecos)",
-                        out.display(),
-                        m.sector_count,
-                        m.entries().len()
-                    );
+                    println!("{}", textos::tf("maps_dfxml_done", &[&(out.display()), &(m.sector_count), &(m.entries().len())]));
                     ExitCode::SUCCESS
                 }
-                Err(e) => err(format!("no se puede escribir {}: {e}", out.display())),
+                Err(e) => err(textos::tf("write_err", &[&(out.display()), &(e)])),
             }
         }
         "import" => {
@@ -1232,33 +1133,30 @@ pub fn cli_maps(args: &[String]) -> ExitCode {
                         let Some(v) = args.get(i + 1) else { return maps_usage() };
                         match v.parse::<u64>() {
                             Ok(n) => domain = n,
-                            Err(_) => return err(format!("--domain necesita un número de sectores, no '{v}'")),
+                            Err(_) => return err(textos::tf("maps_domain_bad", &[&(v)])),
                         }
                         i += 1;
                     }
                     "--out" => out = take_out(args, &mut i),
-                    _ => return err(format!("opción no reconocida '{}'", args[i])),
+                    _ => return err(textos::tf("maps_bad_option", &[&(args[i])])),
                 }
                 i += 1;
             }
-            let Some(out) = out else { return err("falta --out <mapfile destino>".into()) };
+            let Some(out) = out else { return err(textos::t("maps_need_out")) };
             let path = Path::new(path);
             let text = match std::fs::read_to_string(path) {
                 Ok(t) => t,
-                Err(e) => return err(format!("no se puede leer {}: {e}", path.display())),
+                Err(e) => return err(textos::tf("maps_cant_read", &[&(path.display()), &(e)])),
             };
             let domain = if domain > 0 {
                 domain
             } else {
                 match min_domain_from_text(&text) {
                     Some(d) => {
-                        eprintln!(
-                            "aviso: dominio derivado del propio mapfile ({d} sectores); \
-                             confirme con --domain si el disco es más grande"
-                        );
+                        eprintln!("{}", textos::tf("maps_import_domain_note", &[&(d)]));
                         d
                     }
-                    None => return err("no se puede derivar el dominio del texto: use --domain N".into()),
+                    None => return err(textos::t("maps_import_no_domain")),
                 }
             };
             match MapFile::import_text(path, domain) {
@@ -1267,10 +1165,10 @@ pub fn cli_maps(args: &[String]) -> ExitCode {
                         for line in maps_stats_lines(&m) {
                             println!("{line}");
                         }
-                        println!("guardado en {}", out.display());
+                        println!("{}", textos::tf("maps_saved", &[&(out.display())]));
                         ExitCode::SUCCESS
                     }
-                    Err(e) => err(format!("no se puede escribir {}: {e}", out.display())),
+                    Err(e) => err(textos::tf("write_err", &[&(out.display()), &(e)])),
                 },
                 Err(e) => err(e),
             }
@@ -1285,7 +1183,7 @@ pub fn cli_maps(args: &[String]) -> ExitCode {
                 match args[i].as_str() {
                     "--out" => out = take_out(args, &mut i),
                     _ if out.is_none() && !args[i].starts_with("--") => out = Some(PathBuf::from(&args[i])),
-                    _ => return err(format!("opción no reconocida '{}'", args[i])),
+                    _ => return err(textos::tf("maps_bad_option", &[&(args[i])])),
                 }
                 i += 1;
             }
@@ -1296,10 +1194,10 @@ pub fn cli_maps(args: &[String]) -> ExitCode {
             };
             match m.export_text(&out) {
                 Ok(()) => {
-                    println!("exportado {} (formato de texto ddrescue) a {}", path, out.display());
+                    println!("{}", textos::tf("maps_export_done", &[&(path), &(out.display())]));
                     ExitCode::SUCCESS
                 }
-                Err(e) => err(format!("no se puede escribir {}: {e}", out.display())),
+                Err(e) => err(textos::tf("write_err", &[&(out.display()), &(e)])),
             }
         }
         _ => maps_usage(),
@@ -1381,7 +1279,7 @@ mod tests {
         assert_eq!(or.entries().len(), 5);
         let d = mapa(200, &[(0, 10, MapStatus::Good)]);
         let e = merge(&[a, d], MergeMode::Or).unwrap_err();
-        assert!(e.contains("dominios distintos"), "{e}");
+        assert!(e.contains("different domains"), "{e}");
     }
 
     #[test]
@@ -1529,7 +1427,7 @@ mod tests {
         let loaded = MapFile::load(&p).unwrap();
         assert_eq!(loaded.entries(), or.entries());
         let lines = maps_stats_lines(&loaded);
-        assert!(lines[1].contains("terminados"), "{lines:?}");
+        assert!(lines[1].contains("finished"), "{lines:?}");
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1580,7 +1478,7 @@ mod tests {
     fn status_incluye_areas_de_dano() {
         let m = mapa(100, &[(10, 5, MapStatus::Good), (15, 10, MapStatus::Scraped)]);
         let lines = maps_stats_lines(&m);
-        let areas = lines.iter().find(|l| l.contains("áreas de daño"));
+        let areas = lines.iter().find(|l| l.contains("damage areas"));
         assert!(areas.is_some(), "{lines:?}");
         // 3 áreas: hueco inicial (-), agotado (?), hueco final (-).
         assert!(areas.unwrap().contains("3"), "{areas:?}");
@@ -1594,11 +1492,11 @@ mod tests {
         assert_eq!(
             maps_stats_lines(&m),
             vec![
-                "dominio: 100 sectores = 0.00 GiB · 2 rangos".to_string(),
-                "  + terminados :            5 (  5.00 %)".to_string(),
-                "  - pendientes :           85 (explícitos            0 + huecos sin mapear           85)".to_string(),
-                "  ? agotados   :           10 ( 10.00 %)".to_string(),
-                "  áreas de daño:            3 (pendientes 2 · agotadas 1)".to_string(),
+                "domain: 100 sectors = 0.00 GiB · 2 ranges".to_string(),
+                "  + finished   :            5 (  5.00 %)".to_string(),
+                "  - pending    :           85 (explicit            0 + unmapped gaps           85)".to_string(),
+                "  ? exhausted  :           10 ( 10.00 %)".to_string(),
+                "  damage areas :            3 (pending 2 · exhausted 1)".to_string(),
             ]
         );
     }
@@ -1611,18 +1509,18 @@ mod tests {
         m.set(30, 4, MapStatus::Failed, 1);
         let text = annotate_text(&m, "2026-11-24 12:00:00 UTC");
         let expected = "\
-# Mapfile anotado por regrow — 2026-11-24 12:00:00 UTC (copia de lectura; el maestro no se toca)
-# Dominio: 50 sectores = 0.00 GiB · 3 rangos
-#   + terminados: 5 (10.00 %) · - pendientes: 42 · ? agotados: 3 (6.00 %)
-#   áreas de daño: 4 (pendientes 3 · agotadas 1)
+# Mapfile annotated by regrow — 2026-11-24 12:00:00 UTC (read-only copy; the master is not touched)
+# Domain: 50 sectors = 0.00 GiB · 3 ranges
+#   + finished: 5 (10.00 %) · - pending: 42 · ? exhausted: 3 (6.00 %)
+#   damage areas: 4 (pending 3 · exhausted 1)
 #      pos        size  status
-0x00000000  0x00001400  -   # sin mapear · 5.0 KiB (20.00 %) · área 1
-0x00001400  0x00000a00  +   # terminado · 2.5 KiB (10.00 %)
-0x00001e00  0x00000a00  -   # sin mapear · 2.5 KiB (10.00 %) · área 2
-0x00002800  0x00000600  ?   # agotado · 1.5 KiB (6.00 %) · área 3 · reintentos 2
-0x00002e00  0x00000e00  -   # sin mapear · 3.5 KiB (14.00 %) · área 4
-0x00003c00  0x00000800  -   # pendiente · 2.0 KiB (8.00 %) · área 4 · reintentos 1
-0x00004400  0x00002000  -   # sin mapear · 8.0 KiB (32.00 %) · área 4
+0x00000000  0x00001400  -   # unmapped · 5.0 KiB (20.00 %) · area 1
+0x00001400  0x00000a00  +   # finished · 2.5 KiB (10.00 %)
+0x00001e00  0x00000a00  -   # unmapped · 2.5 KiB (10.00 %) · area 2
+0x00002800  0x00000600  ?   # exhausted · 1.5 KiB (6.00 %) · area 3 · retries 2
+0x00002e00  0x00000e00  -   # unmapped · 3.5 KiB (14.00 %) · area 4
+0x00003c00  0x00000800  -   # pending · 2.0 KiB (8.00 %) · area 4 · retries 1
+0x00004400  0x00002000  -   # unmapped · 8.0 KiB (32.00 %) · area 4
 ";
         assert_eq!(text, expected);
     }
@@ -1631,8 +1529,8 @@ mod tests {
     fn annotate_mapa_completo_y_reparsing_del_anotado() {
         let done = mapa(100, &[(0, 100, MapStatus::Good)]);
         let text = annotate_text(&done, "2026-11-24 12:00:00 UTC");
-        assert!(text.contains("rescate terminado"), "{text}");
-        assert!(text.contains("áreas de daño: 0"), "{text}");
+        assert!(text.contains("rescue finished"), "{text}");
+        assert!(text.contains("damage areas: 0"), "{text}");
 
         // El cuerpo anotado sigue siendo un mapfile de texto válido: los
         // importadores ignoran los comentarios y recuperan el mismo conjunto.
@@ -1689,7 +1587,7 @@ mod tests {
             .collect();
         assert!(residuos.is_empty(), "quedó tmp: {residuos:?}");
         let text = fs::read_to_string(&outp).unwrap();
-        assert!(text.contains("áreas de daño"), "{text}");
+        assert!(text.contains("damage areas"), "{text}");
         let back = MapFile::import_text(&outp, 50).unwrap();
         assert_eq!(back.stats().0, m.stats().0);
         let _ = fs::remove_dir_all(&dir);
