@@ -27,7 +27,7 @@ use crate::{process_run, CommonOpts};
 
 use super::app::{
     Action, AppState, Group, Key, PasadaVista, PostPasada, RecoverMode, Screen, SelftestKind,
-    Transition,
+    Transition, VentanaIslotes,
 };
 use super::model::{self, Objective};
 
@@ -275,8 +275,9 @@ fn process_run_menu(
     end: u32,
     mode: RunMode,
     prev: Option<&Checkpoint>,
+    plan: Option<crate::SurgicalPlan>,
 ) -> ExitCode {
-    process_run(src, display, dev_path, o, start, end, mode, prev, None)
+    process_run(src, display, dev_path, o, start, end, mode, prev, plan)
 }
 
 pub fn print_native_disks() -> Vec<NativeDisk> {
@@ -367,7 +368,14 @@ fn ficha(ctx: &Ctx) -> model::MediaInfo {
 /// operador lo edita: estos valores son exactamente los que se materializan
 /// en las opciones del pipeline (así `effective_options` y el motor ven lo
 /// mismo que ve el panel — «lo que ves es lo que se aplica»).
-fn opts_efectivos(o: &CommonOpts, a: &super::app::Ajuste) -> CommonOpts {
+/// Con ventana derivada (`ventana`), la pasada se convierte en quirúrgica:
+/// recibe el ARTIFACTO como mapfile ajeno (`--import-map`) y su resultado se
+/// anota en `<artefacto>.regrow.map`, jamás en el maestro (`map_path = None`).
+fn opts_efectivos(
+    o: &CommonOpts,
+    a: &super::app::Ajuste,
+    ventana: Option<&VentanaIslotes>,
+) -> CommonOpts {
     let mut v = o.clone();
     v.bulk = Some(a.bulk);
     v.no_prefetch = !a.prefetch;
@@ -379,6 +387,12 @@ fn opts_efectivos(o: &CommonOpts, a: &super::app::Ajuste) -> CommonOpts {
     if let Some((s, e)) = a.ventana {
         v.start = s as u32;
         v.end = Some(e as u32);
+    }
+    if let Some(w) = ventana {
+        v.start = w.start;
+        v.end = Some(w.end);
+        v.import_map = Some(w.artefacto.clone());
+        v.map_path = None;
     }
     v
 }
@@ -398,7 +412,13 @@ fn ajuste_row(r: &model::OptRow) -> String {
     }
 }
 
-pub fn launch_lines(state: &AppState, ctx: &Ctx, o: &CommonOpts, a: Action) -> Vec<String> {
+pub fn launch_lines(
+    state: &AppState,
+    ctx: &Ctx,
+    o: &CommonOpts,
+    a: Action,
+    ventana: Option<&VentanaIslotes>,
+) -> Vec<String> {
     let mut v = Vec::new();
     v.push(format!(
         "Objetivo: {} — {} sectores · {}",
@@ -406,11 +426,33 @@ pub fn launch_lines(state: &AppState, ctx: &Ctx, o: &CommonOpts, a: Action) -> V
         ctx.total,
         ctx.media.label()
     ));
+    // Pasada quirúrgica: la del bisturí sobre los islotes marcados, o la que
+    // la CLI pidió con --import-map. Se anuncia ANTES del ajuste, porque es lo
+    // que cambia el tamaño y el recorrido de la pasada.
+    let surgical = ventana.is_some() || o.import_map.is_some();
+    if let Some(w) = ventana {
+        v.push(String::new());
+        v.push(format!(
+            "bisturí sobre el artefacto derivado {} (el maestro no se edita)",
+            nombre_archivo(&w.artefacto)
+        ));
+        v.push(format!(
+            "  ventana {}..{} · {} sectores · {}",
+            w.start,
+            w.end,
+            w.sectores,
+            tramos_pendentes_menu(w.tramos)
+        ));
+    } else if let Some(imp) = &o.import_map {
+        v.push(String::new());
+        v.push(format!("bisturí sobre el mapa ajeno {}", imp.display()));
+    }
     v.push(String::new());
     v.push("Ajuste que SE APLICA realmente a esta pasada:".into());
     // Una sola fuente: las filas son las decisiones del motor (RF-4/RF-5).
     if let Some(mode) = mode_of_action(a, ctx.pending.as_ref()) {
-        for r in model::effective_options(a, &ficha(ctx), &opts_efectivos(o, &state.ajuste), mode, false) {
+        let opts = opts_efectivos(o, &state.ajuste, ventana);
+        for r in model::effective_options(a, &ficha(ctx), &opts, mode, surgical) {
             v.push(ajuste_row(&r));
         }
     }
@@ -500,7 +542,7 @@ fn run_pipeline(
     ctx: &mut Ctx,
     ajuste: &super::app::Ajuste,
     action: Action,
-    ssd_wear_ok: bool,
+    ventana: Option<&VentanaIslotes>,
 ) -> Option<PasadaVista> {
     // Reanudar: el checkpoint manda (unidad y modo).
     let cp = if action == Action::Reanudar {
@@ -524,7 +566,7 @@ fn run_pipeline(
     };
     // Puertas y advertencias del modo (paridad 0.7.0).
     if mode == RunMode::Regenerate {
-        if ctx.media == MediaKind::Ssd && !ssd_wear_ok {
+        if ctx.media == MediaKind::Ssd && !o.ssd_wear_ok {
             println!("Bloqueado: el medio es sólido (SSD/NVMe). Regenerar páginas sanas consume ciclos P/E de toda la NAND sin beneficio.");
             println!("(Si aun así quieres continuar, relanza el menú con --ssd-wear-ok.)");
             return None;
@@ -542,12 +584,58 @@ fn run_pipeline(
     // Oferta de reanudación solo si el checkpoint corresponde a este modo.
     let mut resume_from: Option<ResumePlan> = None;
     let mut prev: Option<Checkpoint> = None;
+    // Ventana derivada: la pasada es quirúrgica, así que SOLO puede reanudar el
+    // plan de tramos que quedó guardado (barrer su rango de forma continua está
+    // prohibido por la red de seguridad del motor). Si el checkpoint pendiente
+    // es de otra cosa, esta ventana es una pasada nueva y lo dice.
+    let mut reanudar_tramos = false;
+    let mut ventana_agotada = false;
     let cp_oferta: Option<Checkpoint> = match action {
         Action::Reanudar => cp.clone(),
         _ => ctx.pending.clone(),
     };
     if let Some(cp) = cp_oferta {
-        if let Some(plan) = resume_plan(&cp, mode, ctx.total as u64) {
+        if let Some(w) = ventana {
+            let rp = crate::state::ranges_path(&o.log_dir, o.id);
+            let plan_guardado = crate::state::RangePlan::load(&rp).ok();
+            let coincide = plan_guardado
+                .as_ref()
+                .map(|s| {
+                    s.unit == o.id
+                        && s.mode == mode
+                        && cp.mode == mode
+                        && s.window_start == w.start
+                        && s.window_end == w.end
+                })
+                .unwrap_or(false);
+            if coincide {
+                println!("Reanudando la ventana derivada: {}", resume_note(&cp));
+                println!(
+                    "los tramos pendientes están en {}: la pasada no vuelve a pedir el mapfile",
+                    rp.display()
+                );
+                prev = Some(cp.clone());
+                reanudar_tramos = true;
+                match resume_plan(&cp, mode, w.end as u64) {
+                    // El checkpoint fija DÓNDE vuelve el bisturí: los tramos se
+                    // recortan desde su último sector completado.
+                    Some(p) => resume_from = Some(p),
+                    None => {
+                        println!(
+                            "la ventana derivada ya está recorrida hasta el final según {}",
+                            crate::state::state_path(&o.log_dir, o.id).display()
+                        );
+                        ventana_agotada = true;
+                    }
+                }
+            } else {
+                println!(
+                    "hay una pasada interrumpida ({}); esta ventana es una pasada NUEVA: su checkpoint reemplaza a {}",
+                    resume_note(&cp),
+                    crate::state::state_path(&o.log_dir, o.id).display()
+                );
+            }
+        } else if let Some(plan) = resume_plan(&cp, mode, ctx.total as u64) {
             println!("Pasada {}", resume_note(&cp));
             let reanudar = if action == Action::Reanudar {
                 true // el usuario ya eligió reanudar
@@ -570,11 +658,24 @@ fn run_pipeline(
     // Aquí es donde el ajuste declarado en el panel se convierte en las
     // opciones que ve el motor (opts_efectivos): lo que el panel muestra ES lo
     // que la pasada aplica, con los mismos topes con que fue editado.
-    let opciones = opts_efectivos(o, ajuste);
+    if ventana_agotada {
+        // El checkpoint dice que la ventana ya está recorrida: no hay nada que
+        // relanzar (y barrirla otra vez sería tocar lo ya reparado).
+        return None;
+    }
+    let opciones = opts_efectivos(o, ajuste, ventana);
     let total64 = ctx.total as u64;
-    let (start, end) = match resume_from {
-        Some(p) => (p.start as u64, p.end as u64),
-        None => {
+    let (start, end) = match (ventana, resume_from) {
+        // La ventana derivada manda sobre el rango: sus coordenadas son
+        // absolutas (lo que la máquina anunció en ISLOTES). Si hay checkpoint
+        // reanudable, el bisturí vuelve donde lo dejó, nunca antes.
+        (Some(w), Some(p)) => (
+            (w.start as u64).max(p.start as u64),
+            (w.end as u64).min(p.end as u64),
+        ),
+        (Some(w), None) => (w.start as u64, w.end as u64),
+        (None, Some(p)) => (p.start as u64, p.end as u64),
+        (None, None) => {
             if opciones.start != 0 || opciones.end.is_some() {
                 let e = opciones
                     .end
@@ -608,14 +709,56 @@ fn run_pipeline(
     // Reanudar implica preservar el histórico de la cadena de logs (misma
     // regla que el CLI con --resume). El clone por pasada evita que el
     // merge se propague a las pasadas siguientes del menú.
-    let oo = if prev.is_some() {
+    let mut oo = if prev.is_some() {
         CommonOpts {
             merge: true,
+            resume: reanudar_tramos,
             ..opciones.clone()
         }
     } else {
         opciones
     };
+    // Ventana derivada: el artefacto se escribe AQUÍ (el anuncio no escribe
+    // nada) y la pasada se arma como quirúrgica, con el mismo verbo y las
+    // mismas puertas que `--import-map` por CLI. El maestro solo se leyó.
+    let plan = match ventana {
+        Some(w) => {
+            let maestro = match crate::mapfile::MapFile::load(&w.maestro) {
+                Ok(m) => m,
+                Err(e) => {
+                    eprintln!("error leyendo el mapa maestro {}: {e}", w.maestro.display());
+                    return None;
+                }
+            };
+            if let Err(e) = escribir_artefacto_ventana(&maestro, w) {
+                eprintln!("error escribiendo el artefacto derivado {}: {e}", w.artefacto.display());
+                return None;
+            }
+            println!("artefacto derivado escrito en {}", w.artefacto.display());
+            match crate::build_surgical_plan(&oo, mode, src.sector_count(), (start as u32, end as u32)) {
+                Ok(p) => p,
+                Err(_) => return None,
+            }
+        }
+        None => None,
+    };
+    let plan = match plan {
+        Some(p) if p.ranges.is_empty() => {
+            println!("no queda ningún tramo pendiente en la ventana: nada que hacer");
+            crate::state::Checkpoint::remove(&crate::state::state_path(&o.log_dir, o.id));
+            crate::state::RangePlan::remove(&crate::state::ranges_path(&o.log_dir, o.id));
+            return None;
+        }
+        other => other,
+    };
+    // La ventana efectiva de la pasada es la del plan: del primer al último
+    // tramo (la barra y los contadores zooman sobre la zona dañada).
+    let (run_start, run_end) = match &plan {
+        Some(p) => (p.window.0, p.window.1),
+        None => (start as u32, end.min(u32::MAX as u64) as u32),
+    };
+    oo.start = run_start;
+    oo.end = Some(run_end);
     // La pasada corre en el renderer: texto plano = aquí mismo; interfaz viva =
     // hilo del motor + panel de ejecución (con su checkpoint garantizado por el
     // hook `progress` del motor, igual que en CLI).
@@ -629,14 +772,15 @@ fn run_pipeline(
                 &display,
                 dev_path.as_deref(),
                 &oo,
-                start as u32,
-                end as u32,
+                run_start,
+                run_end,
                 mode,
                 prev.as_ref(),
+                plan,
             )
         }),
         &etiqueta,
-        (start as u32, end as u32),
+        (run_start, run_end),
     );
     if vista.code != ExitCode::SUCCESS {
         println!("(la pasada terminó con error o fue interrumpida; el menú continúa)");
@@ -1584,6 +1728,138 @@ pub fn islotes_lines(state: &AppState, islas: &[crate::mapfile::Island]) -> Vec<
     v
 }
 
+// ---------- pasada-ventana derivada de los islotes (RF-9 · M17) ----------
+
+fn nombre_archivo(p: &Path) -> String {
+    p.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| p.display().to_string())
+}
+
+/// Deriva la ventana de los islotes marcados. Rechaza con su palabra lo que no
+/// puede lanzarse: nada marcado, ninguna entrada pendiente dentro de la
+/// ventana, o coordenadas por encima del dominio que esta versión maneja.
+pub fn ventana_derivada(
+    state: &AppState,
+    maestro: &Path,
+    mapa: &crate::mapfile::MapFile,
+) -> Result<VentanaIslotes, String> {
+    let marcados: Vec<&super::app::Islote> = state
+        .marcados
+        .iter()
+        .filter_map(|i| state.islotes.get(*i))
+        .collect();
+    if marcados.is_empty() {
+        return Err(
+            "ningún islote marcado: pulsa su nº para marcarlo y luego l para derivar la ventana"
+                .to_string(),
+        );
+    }
+    let start = marcados.iter().map(|i| i.start).min().unwrap_or(0);
+    let end = marcados.iter().map(|i| i.end).max().unwrap_or(0);
+    if end > u32::MAX as u64 {
+        return Err(format!(
+            "la ventana llega al sector {end}, por encima de los {} sectores (≈2 TiB) que esta versión maneja",
+            u32::MAX
+        ));
+    }
+    let pendientes = [crate::mapfile::MapStatus::Failed, crate::mapfile::MapStatus::Scraped];
+    let tramos = mapa.pending_ranges(start, end, &pendientes).len();
+    if tramos == 0 {
+        return Err("los islotes marcados no dejan ningún tramo pendiente en su ventana".to_string());
+    }
+    let mut artefacto = maestro.to_string_lossy().into_owned();
+    artefacto.push_str(".ventana.map");
+    Ok(VentanaIslotes {
+        start: start as u32,
+        end: end as u32,
+        sectores: end - start,
+        marcados: marcados.len(),
+        tramos,
+        maestro: maestro.to_path_buf(),
+        artefacto: PathBuf::from(artefacto),
+    })
+}
+
+/// Anuncio de la ventana derivada (ISLOTES → LANZAMIENTO-VENTANA). Como toda
+/// fila de pantalla, cada línea cabe en el ancho útil del frame: aquí no hay
+/// filas numeradas que el click traduzca, pero el envoltado desalinea el frame.
+pub fn ventana_lines(v: &VentanaIslotes, maestro: &Path) -> Vec<String> {
+    let marcados = if v.marcados == 1 {
+        "1 islote marcado".to_string()
+    } else {
+        format!("{} islotes marcados", v.marcados)
+    };
+    vec![
+        format!(
+            "ventana derivada de {marcados}: {}..{} ({} sectores · {:.2} MiB)",
+            v.start,
+            v.end,
+            v.sectores,
+            v.sectores as f64 * 512.0 / 1_048_576.0
+        ),
+        format!(
+            "  tramos pendientes dentro de la ventana: {}",
+            tramos_pendentes_menu(v.tramos)
+        ),
+        "el mapa maestro NO se edita: la pasada recibe un artefacto derivado".into(),
+        format!(
+            "  maestro: {}  ·  artefacto: {}",
+            nombre_archivo(maestro),
+            nombre_archivo(&v.artefacto)
+        ),
+        "  puertas intactas: jobs OFF en tramo · tramo del mapa sin prescan".into(),
+        "Enter lanzar (→ EJECUCIÓN VIVA) · Esc descartar".into(),
+    ]
+}
+
+fn tramos_pendentes_menu(n: usize) -> String {
+    if n == 1 {
+        "1 tramo".to_string()
+    } else {
+        format!("{n} tramos")
+    }
+}
+
+/// Escribe el artefacto derivado: el maestro RECORTADO a la ventana, con la
+/// gramática golden de `export_text` (mismos estados, ningún invento). Lo que
+/// el maestro declaraba sano sigue declarado sano dentro de la ventana — así
+/// el bisturí no barre el terreno sano que quede entre dos islotes marcados.
+/// Los huecos del maestro dentro de la ventana se declaran PENDIENTES: es la
+/// misma regla con la que ISLOTES los contó (un hueco vale por pendiente);
+/// dejarlos sin declarar dejaría un artefacto que el motor rechazaría con
+/// razón («sin rangos utilizables»).
+pub fn escribir_artefacto_ventana(
+    mapa: &crate::mapfile::MapFile,
+    v: &VentanaIslotes,
+) -> std::io::Result<()> {
+    let (a, b) = (v.start as u64, v.end as u64);
+    let mut recortado = crate::mapfile::MapFile::new(mapa.sector_count);
+    let mut pos = a;
+    for e in mapa.entries() {
+        if e.start + e.len <= pos {
+            continue;
+        }
+        if e.start >= b {
+            break;
+        }
+        if e.start > pos {
+            recortado.set(pos, e.start - pos, crate::mapfile::MapStatus::Failed, 0);
+            pos = e.start;
+        }
+        let desde = e.start.max(a).max(pos);
+        let hasta = (e.start + e.len).min(b);
+        if hasta > desde {
+            recortado.set(desde, hasta - desde, e.status, e.retries);
+        }
+        pos = (e.start + e.len).max(pos);
+    }
+    if pos < b {
+        recortado.set(pos, b - pos, crate::mapfile::MapStatus::Failed, 0);
+    }
+    recortado.export_text(&v.artefacto)
+}
+
 // ---------- bucle principal de sesión (compartido por los dos renderers) ----------
 
 pub fn run(o: &CommonOpts) -> ExitCode {
@@ -1650,6 +1926,12 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
     let mut nota_ajuste: Option<String> = None;
 
     loop {
+        // La ventana derivada de los islotes marcados vive solo el trayecto
+        // ISLOTES → VENTANA → LANZAMIENTO → EJECUCIÓN. Fuera de ese trayecto se
+        // descarta: una ventana no puede sobrevolar hasta otra pasada.
+        if !matches!(state.screen, Screen::IslotesVentana | Screen::Launch(_)) {
+            state.ventana = None;
+        }
         match state.screen {
             Screen::Objetivo => {
                 state.objetivos = objetivos_for(&o, &ctx);
@@ -1722,7 +2004,7 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
             }
             Screen::Launch(a) => {
                 let mut lines = vec![objective_bar(&ctx)];
-                lines.extend(launch_lines(&state, &ctx, &o, a));
+                lines.extend(launch_lines(&state, &ctx, &o, a, state.ventana.as_ref()));
                 view.show_screen(&format!("LANZAMIENTO · {}", action_label(a)), &lines);
                 let key = match io.read_key("Enter ejecutar · Esc volver: ") {
                     Some(k) => k,
@@ -1731,7 +2013,9 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                 let tr = state.next(key);
                 match tr {
                     Transition::Ejecutar(a2) => {
-                        view.with_plain(&mut |v| launch_action(io, v, &mut o, &mut ctx, &mut state, a2, &mut ultimo));
+                        view.with_plain(&mut |v| {
+                            launch_action(io, v, &mut o, &mut ctx, &mut state, a2, &mut ultimo)
+                        });
                     }
                     Transition::PedirPalabra { accion: _, es, en } => {
                         let prompt = format!("para ejecutar, teclee {es} (o {en}): ");
@@ -1751,7 +2035,9 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                         };
                         let yes = ans.trim().eq_ignore_ascii_case("y");
                         if let Transition::Ejecutar(a2) = state.confirmar_sobreescritura(yes) {
-                            view.with_plain(&mut |v| launch_action(io, v, &mut o, &mut ctx, &mut state, a2, &mut ultimo));
+                            view.with_plain(&mut |v| {
+                                launch_action(io, v, &mut o, &mut ctx, &mut state, a2, &mut ultimo)
+                            });
                         }
                     }
                     Transition::Salir => return ExitCode::SUCCESS,
@@ -1891,13 +2177,60 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                 }
             },
             Screen::IslotesVentana => {
-                // La pasada-ventana derivada (artefacto a partir de los
-                // marcados) se materializa en la siguiente tarea; por ahora,
-                // aviso honesto y vuelta a la lista.
-                view.with_plain(&mut |_v| {
-                    println!("(la pasada-ventana sobre los islotes marcados llega con el artefacto derivado; marca con nº y pulsa l para verla anunciada)");
+                // Anuncio de la ventana derivada de los islotes marcados: aquí
+                // NO se escribe nada todavía (el artefacto se materializa al
+                // lanzar). El maestro solo se lee, como en la lista.
+                let derivada: Option<Result<VentanaIslotes, String>> = o.map_path.as_ref().map(|mp| {
+                    match crate::mapfile::MapFile::load(mp) {
+                        Ok(mapa) => ventana_derivada(&state, mp, &mapa),
+                        Err(e) => Err(format!("no se pudo leer el mapfile: {e}")),
+                    }
                 });
-                state.next(Key::Esc);
+                match derivada {
+                    Some(Ok(v)) => {
+                        let mut lines = vec![objective_bar(&ctx)];
+                        lines.extend(ventana_lines(&v, o.map_path.as_ref().unwrap()));
+                        view.show_screen("ISLOTES · VENTANA DERIVADA", &lines);
+                        let key = match io.read_key("Enter lanzar · Esc descartar: ") {
+                            Some(k) => k,
+                            None => return ExitCode::SUCCESS,
+                        };
+                        // Enter enmarca la ventana del lanzamiento que sigue;
+                        // Esc la descarta antes de que se escriba un solo byte.
+                        state.ventana = (key == Key::Enter).then_some(v);
+                        state.next(key);
+                    }
+                    Some(Err(e)) => {
+                        view.show_screen(
+                            "ISLOTES · VENTANA DERIVADA",
+                            &[objective_bar(&ctx), e, "Esc: volver a la lista".into()],
+                        );
+                        match io.read_key("Esc: volver: ") {
+                            Some(k) => {
+                                state.ventana = None;
+                                state.next(k);
+                            }
+                            None => return ExitCode::SUCCESS,
+                        }
+                    }
+                    None => {
+                        view.show_screen(
+                            "ISLOTES · VENTANA DERIVADA",
+                            &[
+                                objective_bar(&ctx),
+                                "la ventana se deriva del mapfile de la pasada: señálalo con --map al arrancar el menú".into(),
+                                "Esc: volver".into(),
+                            ],
+                        );
+                        match io.read_key("Esc: volver: ") {
+                            Some(k) => {
+                                state.ventana = None;
+                                state.next(k);
+                            }
+                            None => return ExitCode::SUCCESS,
+                        }
+                    }
+                }
             }
             Screen::Islotes => {
                 // Lista viva sobre el mapfile de la pasada (solo lectura del
@@ -2024,7 +2357,7 @@ fn launch_action(
             // mismo camino de la CLI (build_opts dentro). El ajuste del panel
             // se aplica como en cualquier pasada; el dominio es rango o ventana
             // (si la CLI no lo fijó con --start/--end, se pregunta).
-            let mut oo = opts_efectivos(o, &state.ajuste);
+            let mut oo = opts_efectivos(o, &state.ajuste, None);
             let total64 = ctx.total as u64;
             if oo.start == 0 && oo.end.is_none() {
                 let start = match ask_sector(io, "primer sector (vacío = 0, Mb con 'M'): ", 0, total64) {
@@ -2053,8 +2386,7 @@ fn launch_action(
             state.next(Key::Esc);
         }
         _ => {
-            let wear = o.ssd_wear_ok;
-            let vista = match run_pipeline(io, view, o, ctx, &state.ajuste, a, wear) {
+            let vista = match run_pipeline(io, view, o, ctx, &state.ajuste, a, state.ventana.as_ref()) {
                 Some(v) => v,
                 None => {
                     // declinado o interrumpido antes de ejecutar: volver al menú,
@@ -2072,9 +2404,33 @@ fn launch_action(
             if state.pausa_salida(vista.post).is_some() {
                 return;
             }
-            state.fin_pasada(ctx.pending.is_some());
+            // El cierre dice la verdad del maestro: la pasada-ventana reparó su
+            // tramo en el artefacto derivado y el maestro no cambió — si allí
+            // siguen habiendo islotes, el cierre los ofrece (ISLOTES) en lugar de
+            // afirmar que no queda nada pendiente.
+            let maestro_con_islas = maestro_pendiente(state.ventana.as_ref());
+            if maestro_con_islas {
+                println!(
+                    "el mapa maestro sigue declarando islotes pendientes: el cierre los ofrece (esta pasada anotó en el artefacto derivado)"
+                );
+            }
+            state.fin_pasada(ctx.pending.is_some() || maestro_con_islas);
         }
     }
+}
+
+/// ¿El mapa maestro sigue declarando islotes pendientes? La pasada-ventana
+/// annotate en su artefacto, jamás en el maestro, así que lo que el maestro
+/// declaraba sigue ahí: el cierre necesita saberlo para no decir «no queda nada
+/// pendiente» mientras el trabajo del maestro continúa. Sin maestro legible no
+/// se puede afirmar nada: se ofrece ISLOTES, que dice la palabra honesta.
+pub fn maestro_pendiente(ventana: Option<&VentanaIslotes>) -> bool {
+    ventana
+        .map(|w| match crate::mapfile::MapFile::load(&w.maestro) {
+            Ok(m) => !m.islands().is_empty(),
+            Err(_) => true,
+        })
+        .unwrap_or(false)
 }
 
 fn try_change_target(o: &mut CommonOpts, ctx: &mut Ctx, t: Objective) {
@@ -2506,7 +2862,7 @@ mod tests {
         let (_, ctx) = ctx_imagen(&dir, "img.raw", 8);
         let o = opts(dir.join("img.raw"), &dir, 77);
         let state = AppState::nuevo(vec![], vec![]);
-        let v = launch_lines(&state, &ctx, &o, Action::Scan);
+        let v = launch_lines(&state, &ctx, &o, Action::Scan, None);
         assert!(v.iter().any(|l| l.contains("Ajuste que SE APLICA")));
         // cada ajuste del motor aparece con su valor y su motivo
         for clave in [
@@ -2543,11 +2899,11 @@ mod tests {
         let state = AppState::nuevo(vec![], vec![]);
 
         // battery: el panel dice qué palabra hay que teclear
-        let v = launch_lines(&state, &ctx, &o, Action::Testwrite);
+        let v = launch_lines(&state, &ctx, &o, Action::Testwrite, None);
         let txt = v.join("\n");
         assert!(txt.contains("ESCRIBIR"), "la puerta † se anuncia: {txt}");
         // regenerar: advertencias del original, y NO una palabra que teclear
-        let v = launch_lines(&state, &ctx, &o, Action::Regenerate);
+        let v = launch_lines(&state, &ctx, &o, Action::Regenerate, None);
         let txt = v.join("\n");
         assert!(txt.contains("Regenerar todos los sectores"), "{txt}");
         assert!(!txt.contains('†'), "regen-rango no tiene palabra: {txt}");
@@ -2689,7 +3045,7 @@ mod tests {
             reintentos: 2,
             ventana: Some((8, 16)),
         };
-        let v = opts_efectivos(&o, &aj);
+        let v = opts_efectivos(&o, &aj, None);
         assert_eq!(v.bulk, Some(256));
         assert!(v.no_prefetch);
         assert_eq!(v.jobs, Some(2));
@@ -2700,7 +3056,7 @@ mod tests {
         assert_eq!(v.start, 8);
         assert_eq!(v.end, Some(16));
         // sin edición (ajuste sembrado con defaults): idéntico a la CLI muda
-        let d = opts_efectivos(&o, &super::super::app::Ajuste::default());
+        let d = opts_efectivos(&o, &super::super::app::Ajuste::default(), None);
         assert_eq!(d.bulk, Some(1024));
         assert!(!d.no_prefetch);
         assert_eq!(d.jobs, None);
@@ -2815,6 +3171,337 @@ mod tests {
         assert!(v[1].contains("939860792..939873456") && v[1].contains("12664 sectores"), "{}", v[1]);
         assert!(v[1].contains("MiB") && v[1].contains("pend"), "{}", v[1]);
         assert!(v[2].contains("machacada") && v[2].contains("reint 255"), "{}", v[2]);
+    }
+
+    // ---- pasada-ventana derivada de los islotes ------------------------------
+
+    /// AppState sobre el mapa de prueba (3 islotes: 0..100 agotado, 400..450
+    /// pendiente, 900..910 agotado) con sus islotes ya listados como en la
+    /// pantalla.
+    fn state_con_islotes(mapa: &crate::mapfile::MapFile) -> AppState {
+        let mut st = AppState::nuevo(vec![], vec![]);
+        st.islotes = mapa
+            .islands()
+            .iter()
+            .map(|i| super::super::app::Islote {
+                start: i.start,
+                end: i.start + i.len,
+            })
+            .collect();
+        st
+    }
+
+    #[test]
+    fn la_ventana_derivada_cubre_los_islotes_marcados_y_nombra_su_artefacto() {
+        let dir = temp_dir("ventanaderivada");
+        let mp = mapa_de_islotes(&dir, "fase3.map");
+        let mapa = crate::mapfile::MapFile::load(&mp).unwrap();
+        let mut st = state_con_islotes(&mapa);
+        // Nada marcado: no hay ventana que lanzar, y eso se dice con su palabra.
+        let e = ventana_derivada(&st, &mp, &mapa).unwrap_err();
+        assert!(e.contains("marca"), "{e}");
+
+        // Un islote marcado (el 2º de la lista: 400..450) ⇒ ventana exacta.
+        st.marcados = vec![1];
+        let v = ventana_derivada(&st, &mp, &mapa).unwrap();
+        assert_eq!((v.start, v.end, v.sectores, v.marcados), (400, 450, 50, 1), "{v:?}");
+        assert_eq!(v.tramos, 1, "{v:?}");
+        assert_eq!(
+            v.artefacto,
+            dir.join("fase3.map.ventana.map"),
+            "el artefacto se deriva del nombre del maestro"
+        );
+
+        // Dos islotes marcados ⇒ la ventana es su envolvente, con el terreno
+        // sano de en medio dentro: lo sano se declara, no se barre.
+        st.marcados = vec![1, 2];
+        let v = ventana_derivada(&st, &mp, &mapa).unwrap();
+        assert_eq!((v.start, v.end, v.sectores, v.marcados), (400, 910, 510, 2), "{v:?}");
+        assert_eq!(v.tramos, 2, "la pasada visita solo los tramos pendientes: {v:?}");
+
+        // Coordenadas por encima de lo que esta versión maneja: rechazo honesto.
+        let mut st_grande = AppState::nuevo(vec![], vec![]);
+        st_grande.islotes = vec![super::super::app::Islote {
+            start: 4_294_967_200,
+            end: 4_294_967_300,
+        }];
+        st_grande.marcados = vec![0];
+        let mapa_grande = crate::mapfile::MapFile::new(4_294_967_300);
+        let e = ventana_derivada(&st_grande, &mp, &mapa_grande).unwrap_err();
+        assert!(e.contains("2 TiB"), "{e}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn el_artefacto_derivado_es_texto_golden_recortado_y_deja_el_maestro_intacto() {
+        let dir = temp_dir("artefacto");
+        let mp = mapa_de_islotes(&dir, "fase3.map");
+        let antes = fs::read(&mp).unwrap();
+        let mapa = crate::mapfile::MapFile::load(&mp).unwrap();
+        let mut st = state_con_islotes(&mapa);
+        st.marcados = vec![1];
+        let v = ventana_derivada(&st, &mp, &mapa).unwrap();
+        escribir_artefacto_ventana(&mapa, &v).unwrap();
+
+        let texto = fs::read_to_string(&v.artefacto).unwrap();
+        // La gramática golden de export, sin una coma nueva.
+        assert!(
+            texto.starts_with("# Mapfile. Created by regrow\n#      pos        size  status\n"),
+            "{texto}"
+        );
+        let filas: Vec<&str> = texto.lines().filter(|l| !l.starts_with('#')).collect();
+        // La leyenda es la de ddrescue 1.23+ (export_text): pendiente → `?`.
+        assert_eq!(filas, vec!["0x00032000  0x00006400  ?"], "{filas:?}");
+        // El maestro, byte a byte el mismo archivo que era.
+        assert_eq!(fs::read(&mp).unwrap(), antes);
+        // El artefacto es un mapfile de texto legible por el verbo de siempre.
+        let re = crate::mapfile::MapFile::import_text(&v.artefacto, 1000).unwrap();
+        assert_eq!(re.sector_count, 1000);
+        let (g, f, s, _u) = re.stats();
+        assert_eq!((g, f, s), (0, 50, 0), "{filas:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn el_artefacto_declara_pendientes_los_huecos_del_maestro_en_la_ventana() {
+        // Un islote puede ser un hueco del maestro (nunca mapeado). El artefacto
+        // tiene que declararlo pendiente con la misma regla con la que ISLOTES lo
+        // contó; sin eso el motor rechazaría el artefacto «sin rangos
+        // utilizables» y la ventana no se podría lanzar (destapado en el smoke
+        // PTY sobre el fixture).
+        let dir = temp_dir("artefactohueco");
+        let mut m = crate::mapfile::MapFile::new(1000);
+        m.set(100, 300, crate::mapfile::MapStatus::Good, 0);
+        m.set(900, 100, crate::mapfile::MapStatus::Good, 0);
+        let mp = dir.join("hueco.map");
+        m.save(&mp).unwrap();
+        let mapa = crate::mapfile::MapFile::load(&mp).unwrap();
+        let mut st = state_con_islotes(&mapa);
+        // islands(): 400..900 y 0..100 son huecos ⇒ pendientes, por tamaño primero
+        st.marcados = vec![0, 1];
+        let v = ventana_derivada(&st, &mp, &mapa).unwrap();
+        assert_eq!((v.start, v.end, v.tramos), (0, 900, 2), "{v:?}");
+        escribir_artefacto_ventana(&mapa, &v).unwrap();
+
+        let texto = fs::read_to_string(&v.artefacto).unwrap();
+        let filas: Vec<&str> = texto.lines().filter(|l| !l.starts_with('#')).collect();
+        assert_eq!(
+            filas,
+            vec![
+                "0x00000000  0x0000c800  ?", // 0..100   hueco declarado pendiente
+                "0x0000c800  0x00025800  +", // 100..400 sano: declarado, no barrido
+                "0x00032000  0x0003e800  ?", // 400..900 hueco declarado pendiente
+            ],
+            "{filas:?}"
+        );
+        // El artefacto se relée con el verbo de siempre y deja los dos tramos.
+        let re = crate::mapfile::MapFile::import_text(&v.artefacto, 1000).unwrap();
+        let pendientes = [crate::mapfile::MapStatus::Failed, crate::mapfile::MapStatus::Scraped];
+        let tramos = re.pending_ranges(v.start as u64, v.end as u64, &pendientes);
+        assert_eq!(tramos, vec![(0, 100), (400, 500)], "{tramos:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn el_cierre_de_una_ventana_sabe_si_el_maestro_sigue_con_islotes() {
+        // La pasada-ventana anota en el artefacto: el maestro NO cambia. El
+        // cierre no puede decir «no queda nada pendiente» mientras el maestro
+        // sigue declarando islotes — y tampoco puede ofrecerlos si ya no hay.
+        let dir = temp_dir("cierremaestro");
+        let mp = mapa_de_islotes(&dir, "fase3.map");
+        let mapa = crate::mapfile::MapFile::load(&mp).unwrap();
+        let mut st = state_con_islotes(&mapa);
+        st.marcados = vec![1];
+        let v = ventana_derivada(&st, &mp, &mapa).unwrap();
+        // Sin ventana en trámite el cierre decide solo con el checkpoint.
+        assert!(!maestro_pendiente(None));
+        // Con ventana y un maestro que aún declara islotes: el cierre los ofrece.
+        assert!(maestro_pendiente(Some(&v)));
+        // Un maestro sin islotes no los ofrece.
+        let mut limpio = crate::mapfile::MapFile::new(1000);
+        limpio.set(0, 1000, crate::mapfile::MapStatus::Good, 0);
+        let mp_limpio = dir.join("limpio.map");
+        limpio.save(&mp_limpio).unwrap();
+        let v2 = VentanaIslotes {
+            maestro: mp_limpio.clone(),
+            artefacto: dir.join("limpio.map.ventana.map"),
+            ..v.clone()
+        };
+        assert!(!maestro_pendiente(Some(&v2)));
+        // Un maestro ilegible no se niega: ISLOTES dirá la palabra honesta.
+        let v3 = VentanaIslotes {
+            maestro: dir.join("no-existe.map"),
+            artefacto: dir.join("no-existe.map.ventana.map"),
+            ..v.clone()
+        };
+        assert!(maestro_pendiente(Some(&v3)));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn el_anuncio_de_la_ventana_dice_ventana_artefacto_y_puertas_intactas() {
+        let dir = temp_dir("anuncio");
+        let mp = mapa_de_islotes(&dir, "fase3.map");
+        let mapa = crate::mapfile::MapFile::load(&mp).unwrap();
+        let mut st = state_con_islotes(&mapa);
+        st.marcados = vec![1];
+        let v = ventana_derivada(&st, &mp, &mapa).unwrap();
+        let l = ventana_lines(&v, &mp);
+        assert!(
+            l[0].contains("1 islote marcado")
+                && l[0].contains("400..450")
+                && l[0].contains("50 sectores"),
+            "{l:#?}"
+        );
+        assert!(l.iter().any(|x| x.contains("fase3.map") && x.contains("fase3.map.ventana.map")), "{l:#?}");
+        assert!(l.iter().any(|x| x.contains("maestro NO se edita")), "{l:#?}");
+        assert!(
+            l.iter().any(|x| x.contains("sin prescan") && x.contains("jobs")),
+            "las puertas del motor se heredan, no se reescriben: {l:#?}"
+        );
+        assert!(l.iter().any(|x| x.contains("Enter lanzar") && x.contains("Esc descartar")), "{l:#?}");
+        assert!(
+            !l.iter().any(|x| x.chars().count() > 75),
+            "ninguna fila del anuncio desborda el frame: {l:#?}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn el_lanzamiento_de_la_ventana_muestra_el_bisturi_y_hereda_las_puertas() {
+        let dir = temp_dir("lanzaventana");
+        let (img, ctx) = ctx_imagen(&dir, "v.img", 1000);
+        let mp = mapa_de_islotes(&dir, "fase3.map");
+        let mapa = crate::mapfile::MapFile::load(&mp).unwrap();
+        let mut st = state_con_islotes(&mapa);
+        st.marcados = vec![1];
+        let v = ventana_derivada(&st, &mp, &mapa).unwrap();
+        let o = opts(img.clone(), &dir, 80);
+        // El panel de lanzamiento VE la pasada quirúrgica que va a correr.
+        let l = launch_lines(&st, &ctx, &o, Action::Regenerate, Some(&v));
+        assert!(
+            l.iter().any(|x| x.contains("bisturí") && x.contains("fase3.map.ventana.map")),
+            "{l:#?}"
+        );
+        let prescan = linea_de(&l, "prescan");
+        assert!(prescan.contains("OFF"), "{prescan}");
+        let jobs = linea_de(&l, "jobs");
+        assert!(jobs.contains("OFF"), "{jobs}");
+        assert!(
+            l.iter().any(|x| x.contains("400..450")),
+            "el panel dice el tramo: {l:#?}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn la_pasada_ventana_derivada_toca_su_tramo_y_jamas_el_maestro() {
+        let dir = temp_dir("pasadaventana");
+        let img = dir.join("v.img");
+        fs::write(&img, vec![0xA5u8; 1000 * 512]).unwrap();
+        let mp = mapa_de_islotes(&dir, "fase3.map");
+        let antes_maestro = fs::read(&mp).unwrap();
+        let antes_imagen = fs::read(&img).unwrap();
+        let mut o = opts(img.clone(), &dir, 81);
+        o.map_path = Some(mp.clone());
+        // 9 experto · 7 islotes · «2» marca el islote 400..450 · l ventana ·
+        // Enter lanzar · Enter ejecutar · y (la puerta de regenerate con medio
+        // sin confirmar) · la pasada cierra sin pendientes · 0 salir.
+        let code = run_cursor(std::io::Cursor::new(b"9\n7\n2\nl\n\n\ny\n0\n"), &o);
+        assert_eq!(code, ExitCode::SUCCESS);
+
+        // El maestro sigue siendo exactamente el archivo que era.
+        assert_eq!(fs::read(&mp).unwrap(), antes_maestro, "el mapa maestro NO se edita");
+        let artefacto = dir.join("fase3.map.ventana.map");
+        let resultados = dir.join("fase3.map.ventana.map.regrow.map");
+        assert!(artefacto.exists(), "el artefacto derivado debía escribirse");
+        // El plan de tramos viajó en su sidecar y la pasada lo limpió al cerrar.
+        assert!(
+            crate::state::RangePlan::load(&crate::state::ranges_path(&o.log_dir, 81)).is_err(),
+            "el plan de tramos quedó rezagado"
+        );
+        // El log del motor dice hasta dónde llegó la pasada: el borde del tramo.
+        let log = fs::read_to_string(o.log_dir.join("DISK81.LOG")).expect("el motor escribió su log");
+        assert!(log.contains("449=L1"), "{log}");
+        assert!(!log.contains("999=L1"), "la pasada barriera el disco entero: {log}");
+        // El mapa de resultados es el del artefacto (nunca el maestro) y conoce
+        // su dominio: los 50 sectores del tramo anotados, el resto sin mapear.
+        let res = crate::mapfile::MapFile::load(&resultados).expect("el mapa de resultados");
+        assert_eq!(res.sector_count, 1000);
+        let (g, f, s, u) = res.stats();
+        assert_eq!(g + f + s, 50, "{g} {f} {s} {u}");
+        assert_eq!(u, 950);
+        // El medio: la pasada reescribe lo que lee; una imagen sana sale igual.
+        assert_eq!(fs::read(&img).unwrap(), antes_imagen);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn la_ventana_reanuda_sus_tramos_desde_el_sidecar_sin_pedir_el_maestro() {
+        // Estado de campo: una pasada-ventana quedó interrumpida en el sector
+        // 424 y dejó su checkpoint, su plan de tramos y su mapa de resultados.
+        // Relanzar la misma ventana debe retomar EN 425 (el sidecar manda) sin
+        // volver a dar el mapfile y sin rehacer lo ya reparado.
+        let dir = temp_dir("ventanaresume");
+        let img = dir.join("v.img");
+        fs::write(&img, vec![0xA5u8; 1000 * 512]).unwrap();
+        let mp = mapa_de_islotes(&dir, "fase3.map");
+        let artefacto = dir.join("fase3.map.ventana.map");
+        let resultados = dir.join("fase3.map.ventana.map.regrow.map");
+        let mut o = opts(img.clone(), &dir, 82);
+        o.map_path = Some(mp.clone());
+        let cp = crate::state::Checkpoint {
+            mode: RunMode::Regenerate,
+            start: 400,
+            end: 450,
+            last_sector: 424,
+            stats: crate::engine::EngineStats::default(),
+            unit: 82,
+        };
+        cp.save(&crate::state::state_path(&o.log_dir, 82)).unwrap();
+        let mut previo = crate::mapfile::MapFile::new(1000);
+        previo.set(400, 25, crate::mapfile::MapStatus::Good, 0);
+        previo.save(&resultados).unwrap();
+        let rp = crate::state::RangePlan {
+            mode: RunMode::Regenerate,
+            unit: 82,
+            window_start: 400,
+            window_end: 450,
+            source: artefacto.to_string_lossy().into_owned(),
+            result_map: resultados.to_string_lossy().into_owned(),
+            ranges: vec![(400, 450)],
+        };
+        rp.save(&crate::state::ranges_path(&o.log_dir, 82)).unwrap();
+
+        // 9 experto · 7 islotes · «2» marca 400..450 · l ventana · Enter lanzar ·
+        // Enter ejecutar · y (regenerar con medio sin confirmar) · 0 salir.
+        let code = run_cursor(std::io::Cursor::new(b"9\n7\n2\nl\n\n\ny\n0\n"), &o);
+        assert_eq!(code, ExitCode::SUCCESS);
+
+        // El log del motor dice dónde empezó de verdad la pasada: en el sector
+        // que dejó el checkpoint, no en el arranque del tramo.
+        let log = fs::read_to_string(o.log_dir.join("DISK82.LOG")).expect("el motor escribió su log");
+        assert!(log.contains("425=S1"), "la pasada no reanudó: {log}");
+        assert!(!log.contains("400=S1"), "la pasada rehízo el tramo ya recorrido: {log}");
+        assert!(log.contains("449=L1"), "{log}");
+        // El mapa de resultados es el MISMO del sidecar: conserva lo ya reparado
+        // y anota lo que la reanudación completó.
+        let res = crate::mapfile::MapFile::load(&resultados).expect("el mapa de resultados");
+        let (g, f, s, u) = res.stats();
+        assert_eq!((g, f, s), (50, 0, 0), "{g} {f} {s} {u}");
+        assert_eq!(u, 950);
+        // La reanudación no dependió del maestro: este sigue byte a byte intacto
+        // y el plan de tramos se cerró con la pasada.
+        assert_eq!(artefacto.exists(), true);
+        assert!(
+            crate::state::RangePlan::load(&crate::state::ranges_path(&o.log_dir, 82)).is_err(),
+            "el plan de tramos quedó rezagado"
+        );
+        assert!(
+            crate::state::load_pending(&o.log_dir, 82).unwrap().is_none(),
+            "el checkpoint debió cerrarse con la pasada completa"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -3097,13 +3784,13 @@ mod tests {
         let o = opts(dir.join("img.raw"), &dir, 77);
         let mut state = AppState::nuevo(vec![], vec![]);
         state.screen = Screen::Launch(Action::Recover);
-        let v = launch_lines(&state, &ctx, &o, Action::Recover);
+        let v = launch_lines(&state, &ctx, &o, Action::Recover, None);
         assert!(
             v.iter().any(|l| l.contains("METADATOS")),
             "default anunciado: {v:#?}"
         );
         state.next(Key::Char('c'));
-        let v = launch_lines(&state, &ctx, &o, Action::Recover);
+        let v = launch_lines(&state, &ctx, &o, Action::Recover, None);
         assert!(v.iter().any(|l| l.contains("CARVING")), "modo elegido: {v:#?}");
         assert!(
             v.iter().any(|l| l.contains("jamás renombra/mueve/borra")),

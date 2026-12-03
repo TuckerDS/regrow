@@ -15,6 +15,8 @@
 // hasta entonces solo la ejercitan los tests.
 #![allow(dead_code)]
 
+use std::path::PathBuf;
+
 use super::model::{confirmacion_requerida, Confirmacion, ConfirmCtx, MediaInfo};
 
 use crate::engine::RunMode;
@@ -211,6 +213,29 @@ pub struct Islote {
     pub end: u64,
 }
 
+/// Ventana derivada de los islotes marcados (RF-9 · M17): coordenadas
+/// absolutas de su envolvente sobre el mapa maestro (`--start/--end`) y el
+/// ARTIFACTO de texto (`<maestro>.ventana.map`) con el que la pasada entra como
+/// bisturí (semántica `--import-map`). La deriva el renderer, que es quien lee
+/// el mapfile; la máquina solo la transporta del anuncio al lanzamiento. El
+/// maestro interviene únicamente como lectura.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct VentanaIslotes {
+    /// Primer sector de la envolvente (inclusivo).
+    pub start: u32,
+    /// Último sector exclusivo.
+    pub end: u32,
+    /// Sectores de la envolvente: incluye el terreno sano que quede en medio.
+    pub sectores: u64,
+    /// Islotes que intervienen en la ventana.
+    pub marcados: usize,
+    /// Tramos pendientes que la pasada visitará DENTRO de la ventana: lo que el
+    /// bisturí realmente recorre (la ventana es la envolvente, no la lista).
+    pub tramos: usize,
+    pub maestro: PathBuf,
+    pub artefacto: PathBuf,
+}
+
 /// Ajuste global de la pasada (lo que el panel muestra ES lo que se aplica).
 /// Se siembra desde la CLI (`desde_opts`) y el panel lo edita; ningún setter
 /// acepta lo que la CLI rechazaría ni salta sus topes. Las puertas REALES
@@ -274,6 +299,9 @@ pub struct AppState {
     pub pendientes: Vec<Pendiente>,
     pub islotes: Vec<Islote>,
     pub marcados: Vec<usize>,
+    /// Ventana derivada de los islotes marcados, en trámite del anuncio al
+    /// lanzamiento (la deriva el renderer; `None` = no hay ventana pendiente).
+    pub ventana: Option<VentanaIslotes>,
     /// inyectado: la imagen destino de rescue YA existe ⇒ gate de pregunta
     pub destino_rescue_existe: bool,
     /// † pendiente tras PedirPalabra
@@ -300,6 +328,7 @@ impl AppState {
             pendientes,
             islotes: Vec::new(),
             marcados: Vec::new(),
+            ventana: None,
             destino_rescue_existe: false,
             confirmacion: None,
             reanudar_unit: None,
@@ -659,8 +688,10 @@ impl AppState {
                 match key {
                     Key::Esc => self.volver(),
                     _ if self.screen == IslotesVentana && key == Key::Enter => {
-                        // artefacto DERIVADO de la ventana marcada (flujo §2)
-                        self.lanzar(Action::Regenerate)
+                        // El anuncio de la ventana derivada se CONFIRMA en el
+                        // panel de LANZAMIENTO (flujo §1: ningún atajo salta ese
+                        // panel, que es donde se ven las puertas reales).
+                        self.ir(Screen::Launch(Action::Regenerate))
                     }
                     _ if self.screen == ViewerMaps(MapasItem::Surfmap) && key == Key::Enter => {
                         Transition::EjecutarLigero(Action::Surfmap)
@@ -1237,8 +1268,18 @@ mod tests {
         assert!(!a.marcar_islote(7), "fuera de la lista no se marca");
         assert_eq!(a.marcados, vec![0], "el 2 quedó desmarcado al segundo toque");
         assert_eq!(a.next(Key::Char('l')), Transition::Ir(Screen::IslotesVentana));
-        // la ventana derivada regenera el tramo marcado (confirmada en pantalla)
-        assert_eq!(a.next(Key::Enter), Transition::Ejecutar(Action::Regenerate));
+        // El anuncio de la ventana derivada se confirma en el panel de
+        // LANZAMIENTO (ningún atajo salta ese panel): ahí se ven el bisturí y
+        // las puertas que la pasada heredó.
+        assert_eq!(
+            a.next(Key::Enter),
+            Transition::Ir(Screen::Launch(Action::Regenerate))
+        );
+        assert_eq!(
+            a.next(Key::Enter),
+            Transition::Ejecutar(Action::Regenerate),
+            "el lanzamiento confirmado sí ejecuta"
+        );
     }
 
     #[test]
