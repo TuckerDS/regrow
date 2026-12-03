@@ -1,0 +1,32 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-FileCopyrightText: 2026 TuckerDS
+# Las dos variantes que publicamos (interfaz viva por defecto y build de
+# campo sin dependencias) sobre los tres sistemas objetivo.
+
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    name: ${{ matrix.os }} · ${{ matrix.label }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        include:
+          - label: interfaz viva (default)
+            extra: ''
+          - label: build de campo (sin interfaz)
+            extra: '--no-default-features'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Compilar (debug, con tests)
+        run: cargo check --tests ${{ matrix.extra }}
+      - name: Suite completa
+        run: cargo test ${{ matrix.extra }}
