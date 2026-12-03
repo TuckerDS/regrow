@@ -1509,6 +1509,20 @@ pub fn ajuste_edit(
     solido: bool,
     dominio: u64,
 ) -> Result<(), String> {
+    // Acepta el número del panel o su nombre tal cual se muestra (campo A3:
+    // la intuición del operador es escribir `bulk 256`, no `1 256`). Misma
+    // validación y mismos rechazos con motivo.
+    let nombre = campo.trim().to_ascii_lowercase();
+    let campo = match nombre.as_str() {
+        "bulk" => "1",
+        "prefetch" => "2",
+        "jobs" => "3",
+        "durability" | "durabilidad" => "4",
+        "verify" | "verification" => "5",
+        "block" | "retries" => "6",
+        "window" | "ventana" => "7",
+        other => other,
+    };
     match campo {
         "1" => {
             let Some(v) = args.first() else {
@@ -3039,6 +3053,31 @@ mod tests {
         assert_eq!(st.ajuste.ventana, None);
         // campo que no existe en el panel
         assert!(ajuste_edit(&mut st, "9", &["1"], false, 100).is_err());
+    }
+
+    #[test]
+    fn los_nombres_del_panel_editan_igual_que_sus_numeros() {
+        // campo A3 (2026-12-03): la intuición del operador es escribir el
+        // nombre, no el número (la pista del panel ya muestra ambos). Los
+        // nombres aceptan los MISMOS valores y validaciones que los números.
+        let mut st = AppState::nuevo(vec![], vec![]);
+        assert!(ajuste_edit(&mut st, "bulk", &["256"], false, 100).is_ok());
+        assert_eq!(st.ajuste.bulk, 256);
+        assert!(ajuste_edit(&mut st, "PREFETCH", &["off"], false, 100).is_ok());
+        assert!(!st.ajuste.prefetch);
+        // el nombre conserva el rechazo con motivo visible
+        let e = ajuste_edit(&mut st, "jobs", &["4"], false, 100).unwrap_err();
+        assert!(e.contains("solid"), "{e}");
+        assert!(ajuste_edit(&mut st, "durability", &["checkpoint"], false, 100).is_ok());
+        assert_eq!(st.ajuste.sync, Some(crate::engine::SyncLevel::Checkpoint));
+        assert!(ajuste_edit(&mut st, "verify", &["on"], false, 100).is_ok());
+        assert_eq!(st.ajuste.compare, Some(true));
+        assert!(ajuste_edit(&mut st, "block", &["512", "2"], false, 100).is_ok());
+        assert_eq!((st.ajuste.bloque, st.ajuste.reintentos), (512, 2));
+        assert!(ajuste_edit(&mut st, "window", &["10", "100"], false, 100).is_ok());
+        assert_eq!(st.ajuste.ventana, Some((10, 100)));
+        // un nombre que no existe en el panel avisa igual que un número falso
+        assert!(ajuste_edit(&mut st, "cache", &["1"], false, 100).is_err());
     }
 
     #[test]
