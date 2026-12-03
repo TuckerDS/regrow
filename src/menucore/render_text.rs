@@ -26,7 +26,8 @@ use crate::state::{
 use crate::{process_run, CommonOpts};
 
 use super::app::{
-    Action, AppState, Group, Key, PasadaVista, PostPasada, Screen, SelftestKind, Transition,
+    Action, AppState, Group, Key, PasadaVista, PostPasada, RecoverMode, Screen, SelftestKind,
+    Transition,
 };
 use super::model::{self, Objective};
 
@@ -442,6 +443,19 @@ pub fn launch_lines(state: &AppState, ctx: &Ctx, o: &CommonOpts, a: Action) -> V
             ));
             v.push("No escribe datos: sin registro y sin checkpoint.".into());
         }
+        Action::Recover => {
+            v.push(String::new());
+            v.push(format!(
+                "Modo elegido: {}  ·  teclas m: metadatos guiados · c: carving por firmas · a: ambos",
+                match state.recover_mode {
+                    RecoverMode::Metadatos => "METADATOS",
+                    RecoverMode::Carving => "CARVING",
+                    RecoverMode::Ambos => "AMBOS",
+                }
+            ));
+            v.push("El manifiesto DFXML propio sale con la recuperación: MANIFIESTO.jsonl + MANIFIESTO.xml (el mismo que por CLI).".into());
+            v.push("⚠ jamás renombra/mueve/borra sobre el medio: escribe solo dentro del directorio de salida.".into());
+        }
         Action::Reanudar => {
             if let Some(cp) = &ctx.pending {
                 v.push(String::new());
@@ -659,9 +673,16 @@ pub fn cierre_lines(ultima: Option<&ResumenCierre>, pendientes: bool) -> Vec<Str
     v
 }
 
-// ---------- forense de solo lectura (paridad de las opciones f/r) ----------
-pub fn run_fs_view(o: &CommonOpts) {
-    let mut args: Vec<String> = vec!["status".into()];
+// ---------- forense de solo lectura (visor fs vivo) -------------------------
+
+/// Forense · fs: visor interactivo de la capa lógica. Cada vuelta pinta el
+/// directorio actual con las filas de `regrow fs ls` numeradas; nº selecciona,
+/// d entra, u sube, v vuelca hex (tope 4 sectores por entrada) y Esc sale.
+/// Toda la navegación es local: la máquina solo ve el Esc final ( ViewerFs →
+/// Volver ). El medio jamás se escribe: la manija es la misma apertura
+/// de solo lectura del CLI.
+pub fn run_fs_viewer(io: &mut dyn KeyIO, o: &CommonOpts) {
+    let mut args: Vec<String> = Vec::new();
     if let Some(p) = &o.image {
         args.push(p.display().to_string());
     }
@@ -674,7 +695,75 @@ pub fn run_fs_view(o: &CommonOpts) {
     if let Some(m) = &o.map_path {
         args.extend_from_slice(&["--map".into(), m.display().to_string()]);
     }
-    let _ = crate::fsops::cli_fs(&args);
+    let mut vis = match crate::fsops::FsViewer::open(&args) {
+        Ok(v) => v,
+        Err((msg, _)) => {
+            println!("{msg}");
+            println!("(el visor es solo lectura: prueba `regrow fs status … --partition N` si el volumen está dentro de una partición)");
+            return;
+        }
+    };
+    println!(
+        "fuente: {} · visor fs de SOLO LECTURA (jamás escribe sobre el medio)",
+        vis.label
+    );
+    let mut cur = vis.root;
+    let mut pila: Vec<usize> = Vec::new();
+    let mut sel: Option<usize> = None;
+    loop {
+        for l in vis.listing(cur) {
+            println!("{l}");
+        }
+        if let Some(s) = sel {
+            println!("(seleccionado: {})", vis.walk.entries[s].name);
+        }
+        println!("nº: seleccionar · d: entrar · u: subir · v: hex · Esc: volver");
+        let key = match io.read_key("tecla: ") {
+            Some(k) => k,
+            None => return,
+        };
+        match key {
+            Key::Esc => return,
+            Key::Num(0) => sel = None,
+            Key::Num(n) => {
+                let kids = vis.kids(cur);
+                match kids.get((n - 1) as usize) {
+                    Some(&k) => sel = Some(k),
+                    None => println!("(no hay una entrada nº {n} aquí)"),
+                }
+            }
+            Key::Char('d') => match sel {
+                Some(s) if vis.walk.entries[s].is_directory => {
+                    pila.push(cur);
+                    cur = s;
+                    sel = None;
+                }
+                Some(s) => println!("({} no es un directorio; v da la vista hex)", vis.walk.entries[s].name),
+                None => println!("(primero selecciona un nº)"),
+            },
+            Key::Char('u') => match pila.pop() {
+                Some(p) => {
+                    cur = p;
+                    sel = None;
+                }
+                None => println!("(ya estás en la raíz)"),
+            },
+            Key::Char('v') => {
+                let target = sel.unwrap_or(cur);
+                let nombre = vis.walk.entries[target].name.clone();
+                let sectores = vis.walk.entries[target].sectors;
+                let bytes = vis.read_entry(target, 4);
+                println!(
+                    "hex de {nombre} ({} de {sectores} sectores):",
+                    bytes.len() / 512
+                );
+                for l in crate::fsops::hex_dump_lines(&bytes) {
+                    println!("{l}");
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 // ---------- MEDIO: smart / selftest / speedtest (los tres de solo lectura) --
@@ -724,7 +813,7 @@ pub fn run_speedtest_view(o: &mut CommonOpts, seek: bool) -> ExitCode {
     crate::cli_speedtest(o)
 }
 
-fn run_recover_view(io: &mut dyn KeyIO, o: &CommonOpts) {
+fn run_recover_view(io: &mut dyn KeyIO, o: &CommonOpts, modo: RecoverMode) {
     let Some(p) = &o.image else {
         println!("recover trabaja sobre una imagen .raw; el menú apunta a un medio crudo");
         return;
@@ -740,12 +829,22 @@ fn run_recover_view(io: &mut dyn KeyIO, o: &CommonOpts) {
     if out.is_empty() {
         return;
     }
+    // El modo del panel se traduce al MISMO --carve de la CLI; el manifiesto
+    // DFXML (MANIFIESTO.jsonl + MANIFIESTO.xml) lo escribe cli_recover por
+    // defecto, como siempre.
+    let carve = match modo {
+        RecoverMode::Metadatos => "off",
+        RecoverMode::Carving => "full",
+        RecoverMode::Ambos => "auto",
+    };
     let _ = crate::recover::cli_recover(&[
         p.display().to_string(),
         "--map".into(),
         m.display().to_string(),
         "--out".into(),
         out.to_string(),
+        "--carve".into(),
+        carve.into(),
     ]);
 }
 
@@ -1037,8 +1136,8 @@ pub fn group_lines(g: Group) -> Vec<String> {
         ],
         Group::Forense => vec![
             "GRUPO · FORENSE (solo lectura)".into(),
-            " 1. Ver capa lógica sin montar (fs status: firmas, layout y estado según el mapa)".into(),
-            " 2. Recuperar desde la imagen (recover guiado: escribe solo en un directorio de salida; la imagen queda intacta)".into(),
+            " 1. Ver capa lógica sin montar (visor fs: nº elegir · [D] bajar · [U] subir · [V] hex; jamás escribe)".into(),
+            " 2. Recuperar desde la imagen (recover [M]etadatos · [C]arving por firmas · [A]ambos: escribe solo en el directorio de salida; la imagen queda intacta)".into(),
             "Esc: volver".into(),
         ],
         Group::Mapas => vec![
@@ -1351,7 +1450,7 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                 }
             }
             Screen::ViewerFs => {
-                view.with_plain(&mut |_v| run_fs_view(&o));
+                view.with_plain(&mut |_v| run_fs_viewer(io, &o));
                 state.next(Key::Esc);
             }
             Screen::ViewerMaps(item) => {
@@ -1479,7 +1578,7 @@ fn launch_action(
 ) {
     match a {
         Action::Recover => {
-            run_recover_view(io, o);
+            run_recover_view(io, o, state.recover_mode);
             state.next(Key::Esc);
         }
         Action::Speedtest => {
@@ -2098,5 +2197,174 @@ mod tests {
             ExitCode::from(2)
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Teclas y líneas preguionadas (para flujos cuya ruta de salida se conoce
+    /// en tiempo de test, donde `from_cursor` con `&'static [u8]` no alcanza).
+    struct ScriptIO {
+        guion: std::collections::VecDeque<String>,
+    }
+    impl ScriptIO {
+        fn new<I, S>(lines: I) -> Self
+        where
+            I: IntoIterator<Item = S>,
+            S: Into<String>,
+        {
+            ScriptIO {
+                guion: lines.into_iter().map(Into::into).collect(),
+            }
+        }
+    }
+    impl KeyIO for ScriptIO {
+        fn read_key(&mut self, _prompt: &str) -> Option<Key> {
+            self.guion.pop_front().map(|l| key_from_line(&l))
+        }
+        fn ask_line(&mut self, _prompt: &str) -> Option<String> {
+            self.guion.pop_front()
+        }
+    }
+
+    #[test]
+    fn el_visor_fs_navega_y_muestra_hex_sin_escribir_nada() {
+        // Forense · fs: el visor recorre la mini NTFS (seleccionar · bajar ·
+        // hex · subir) y es de solo lectura: la imagen no cambia ni un byte
+        // y no deja registros.
+        let dir = temp_dir("fsview");
+        let (mut mem, _) = crate::fsops::tests::mini_imagen();
+        let img = dir.join("v.img");
+        fs::write(&img, &mem.data).unwrap();
+        let mapa = crate::fsops::tests::mini_mapa();
+        let mp = dir.join("v.map");
+        mapa.save(&mp).unwrap();
+        let antes = fs::read(&img).unwrap();
+        let mut o = opts(img.clone(), &dir, 9);
+        o.map_path = Some(mp);
+        let guion = vec!["1", "d", "v", "u", "esc"];
+        let mut io = ScriptIO::new(guion);
+        run_fs_viewer(&mut io, &o);
+        let despues = fs::read(&img).unwrap();
+        assert_eq!(antes, despues, "el visor es de solo lectura");
+        assert!(!dir.join("diskstats").exists(), "el visor no escribe registros");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recover_del_menu_elige_modo_y_deja_manifiesto_sin_tocar_la_imagen() {
+        // El modo elegido en el panel (aquí CARVING) se traduce al --carve de
+        // la CLI; la salida lleva el manifiesto DFXML propio y lo recuperado,
+        // y la imagen fuente queda byte a byte intacta.
+        let dir = temp_dir("recmenu");
+        let (mut mem, _) = crate::fsops::tests::mini_imagen();
+        for s in 80..112 {
+            mem.data[s * 512..s * 512 + 512].fill(0xA5);
+        }
+        let img = dir.join("r.img");
+        fs::write(&img, &mem.data).unwrap();
+        let mut mapa = crate::fsops::tests::mini_mapa();
+        mapa.set(80, 32, crate::mapfile::MapStatus::Good, 0); // hola.txt completo
+        let mp = dir.join("r.map");
+        mapa.save(&mp).unwrap();
+        let antes = fs::read(&img).unwrap();
+        let out = dir.join("out");
+        let mut o = opts(img.clone(), &dir, 10);
+        o.map_path = Some(mp.clone());
+
+        let mut a = AppState::nuevo(vec![], vec![]);
+        a.screen = Screen::Launch(Action::Recover);
+        assert_eq!(a.recover_mode, RecoverMode::Metadatos);
+        a.next(Key::Char('c'));
+        assert_eq!(a.recover_mode, RecoverMode::Carving);
+
+        let mut io = ScriptIO::new(vec![out.to_str().unwrap()]);
+        run_recover_view(&mut io, &o, a.recover_mode);
+        assert!(out.join("MANIFIESTO.jsonl").exists(), "manifiesto jsonl");
+        assert!(out.join("MANIFIESTO.xml").exists(), "manifiesto DFXML");
+        let hola = out.join("hola.txt");
+        let bytes = fs::read(&hola).expect("hola.txt recuperado bajo out");
+        assert_eq!(bytes.len(), 2048);
+        assert!(bytes.iter().all(|b| *b == 0xA5));
+        let despues = fs::read(&img).unwrap();
+        assert_eq!(antes, despues, "recover jamás toca la imagen");
+        assert_eq!(antes, mem.data, "el mapfile tampoco se reescribe");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn el_menu_lanza_recover_forensico_de_punta_a_punta() {
+        // Menú simple → experto → FORENSE · recover → Enter (sin puerta: no
+        // hay palabra que teclear) → directorio de salida → recuperación con
+        // manifiesto → Esc a grupo → 0 salir. La imagen y el mapa intactos.
+        let dir = temp_dir("menurec");
+        let (mut mem, _) = crate::fsops::tests::mini_imagen();
+        for s in 80..112 {
+            mem.data[s * 512..s * 512 + 512].fill(0xA5);
+        }
+        let img = dir.join("m.img");
+        fs::write(&img, &mem.data).unwrap();
+        let mut mapa = crate::fsops::tests::mini_mapa();
+        mapa.set(80, 32, crate::mapfile::MapStatus::Good, 0);
+        let mp = dir.join("m.map");
+        mapa.save(&mp).unwrap();
+        let antes = fs::read(&img).unwrap();
+        let out = dir.join("out");
+        let mut o = opts(img.clone(), &dir, 42);
+        o.map_path = Some(mp);
+        let guion = vec![
+            "9".to_string(),
+            "3".to_string(),
+            "2".to_string(),
+            String::new(),
+            out.to_string_lossy().into_owned(),
+            "esc".to_string(),
+            "0".to_string(),
+        ];
+        let mut io = ScriptIO::new(guion);
+        let code = run_with(&mut io, &mut TextRenderer, &o);
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(out.join("MANIFIESTO.jsonl").exists());
+        assert!(out.join("MANIFIESTO.xml").exists());
+        assert_eq!(fs::read(out.join("hola.txt")).unwrap().len(), 2048);
+        assert_eq!(fs::read(&img).unwrap(), antes, "la imagen queda intacta");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn el_panel_de_recover_anuncia_modo_teclas_y_la_promesa() {
+        let dir = temp_dir("panel_recover");
+        let (_, ctx) = ctx_imagen(&dir, "img.raw", 8);
+        let o = opts(dir.join("img.raw"), &dir, 77);
+        let mut state = AppState::nuevo(vec![], vec![]);
+        state.screen = Screen::Launch(Action::Recover);
+        let v = launch_lines(&state, &ctx, &o, Action::Recover);
+        assert!(
+            v.iter().any(|l| l.contains("METADATOS")),
+            "default anunciado: {v:#?}"
+        );
+        state.next(Key::Char('c'));
+        let v = launch_lines(&state, &ctx, &o, Action::Recover);
+        assert!(v.iter().any(|l| l.contains("CARVING")), "modo elegido: {v:#?}");
+        assert!(
+            v.iter().any(|l| l.contains("jamás renombra/mueve/borra")),
+            "la promesa de la spec está en el panel: {v:#?}"
+        );
+        assert!(
+            v.iter().any(|l| l.contains("MANIFIESTO")),
+            "el manifiesto DFXML se anuncia: {v:#?}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn forense_anuncia_el_visor_con_teclas_y_recover_con_modos() {
+        let v = group_lines(Group::Forense);
+        assert!(v[1].contains("[D]") && v[1].contains("hex"), "{v:#?}");
+        // el anuncio usa el estilo de teclas del mockup ([M]etadatos): se
+        // comparan los modos sin los corchetes.
+        let rec: String = v[2]
+            .chars()
+            .filter(|c| *c != '[' && *c != ']')
+            .collect::<String>()
+            .to_lowercase();
+        assert!(rec.contains("metadatos") && rec.contains("carving"), "{v:#?}");
     }
 }

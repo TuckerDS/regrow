@@ -102,6 +102,16 @@ pub enum SelftestKind {
     Abortar,
 }
 
+/// Modo de recuperación elegido en el panel FORENSE · recover. Decide hasta
+/// dónde llega el carving (el mismo `--carve` de la CLI); en ningún modo se
+/// renombra, mueve o borra nada sobre el medio (RESCUE.md).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RecoverMode {
+    Metadatos, // metadatos guiados (default)
+    Carving,   // tallado por firmas
+    Ambos,     // metadatos + carving de relleno
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Screen {
     Objetivo,
@@ -255,6 +265,8 @@ pub struct AppState {
     pub ejecutando: Option<Action>,
     /// modo elegido en el lanzamiento de speedtest (false = lineal, true = seek)
     pub speed_seek: bool,
+    /// modo elegido en el lanzamiento de recover (default: metadatos guiados)
+    pub recover_mode: RecoverMode,
 }
 
 impl AppState {
@@ -275,6 +287,7 @@ impl AppState {
             reanudar_unit: None,
             ejecutando: None,
             speed_seek: false,
+            recover_mode: RecoverMode::Metadatos,
         }
     }
 
@@ -525,6 +538,20 @@ impl AppState {
                 }
                 Key::Char('l') if a == Action::Speedtest => {
                     self.speed_seek = false;
+                    Transition::Nada
+                }
+                // recover: m/c/a eligen hasta dónde llega el carving (el mismo
+                // --carve de la CLI); ninguna de ellas ejecuta por sí sola
+                Key::Char('m') if a == Action::Recover => {
+                    self.recover_mode = RecoverMode::Metadatos;
+                    Transition::Nada
+                }
+                Key::Char('c') if a == Action::Recover => {
+                    self.recover_mode = RecoverMode::Carving;
+                    Transition::Nada
+                }
+                Key::Char('a') if a == Action::Recover => {
+                    self.recover_mode = RecoverMode::Ambos;
                     Transition::Nada
                 }
                 _ => Transition::Nada,
@@ -959,6 +986,32 @@ mod tests {
         c.ir(Screen::Launch(Action::Scan));
         assert_eq!(c.next(Key::Char('s')), Transition::Nada);
         assert!(!c.speed_seek);
+    }
+
+    #[test]
+    fn el_panel_de_recover_conmuta_el_modo_sin_ejecutar() {
+        // FORENSE · recover: m/c/a eligen el modo de recuperación (qué tanto
+        // llega el carving); ninguna tecla ejecuta nada por sí sola.
+        let mut a = AppState::nuevo(vec![], vec![]);
+        a.ir(Screen::Launch(Action::Recover));
+        assert_eq!(a.recover_mode, RecoverMode::Metadatos, "default metadatos");
+        assert_eq!(a.next(Key::Char('c')), Transition::Nada);
+        assert_eq!(a.recover_mode, RecoverMode::Carving);
+        assert_eq!(a.next(Key::Char('a')), Transition::Nada);
+        assert_eq!(a.recover_mode, RecoverMode::Ambos);
+        assert_eq!(a.next(Key::Char('m')), Transition::Nada);
+        assert_eq!(a.recover_mode, RecoverMode::Metadatos);
+        // el selector de modo recover NO existe en ningún otro lanzamiento
+        let mut b = AppState::nuevo(vec![], vec![]);
+        b.ir(Screen::Launch(Action::Scan));
+        assert_eq!(b.next(Key::Char('c')), Transition::Nada);
+        assert_eq!(b.next(Key::Char('a')), Transition::Nada);
+        assert_eq!(b.next(Key::Char('m')), Transition::Nada);
+        assert_eq!(
+            b.recover_mode,
+            RecoverMode::Metadatos,
+            "ninguna tecla ajena toca el modo"
+        );
     }
 
     #[test]

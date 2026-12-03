@@ -2425,6 +2425,144 @@ fn cmd_ls(a: &FsArgs) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+// ---------- visor fs vivo (pantalla = resultado; solo lectura) --------------
+
+/// Filas de un directorio tal como las pinta `regrow fs ls`, numeradas: el
+/// visor vivo selecciona por nº (la fila n corresponde a `kids()[n-1]`).
+pub fn dir_listing_lines(w: &MftWalk, ch: &HashMap<u64, Vec<usize>>, idx: usize) -> Vec<String> {
+    let mut v = Vec::new();
+    let e = &w.entries[idx];
+    let kids = ch.get(&e.number).cloned().unwrap_or_default();
+    v.push(format!(
+        "ruta: {} · {} entradas",
+        path_of(w, idx),
+        kids.len()
+    ));
+    for (i, &k) in kids.iter().enumerate() {
+        let c = &w.entries[k];
+        v.push(format!(
+            "{}. {}{:<44} {:<10}{}{}{}",
+            i + 1,
+            if c.is_directory { "[d] " } else { "    " },
+            c.name,
+            c.map_status,
+            if c.deleted { " [borrado]" } else { "" },
+            if c.fixups_ok { "" } else { " [fixups dudosos]" },
+            if c.is_directory {
+                String::new()
+            } else {
+                format!("  {} B", c.real_size)
+            }
+        ));
+    }
+    v
+}
+
+/// Volcado hex canónico (estilo `hexdump -C`): offset, dos grupos de hasta
+/// 8 bytes y ascii; lo no imprimible se pinta con puntos.
+pub fn hex_dump_lines(bytes: &[u8]) -> Vec<String> {
+    let mut out = Vec::new();
+    for (i, chunk) in bytes.chunks(16).enumerate() {
+        let off = (i * 16) as u64;
+        let hexa: Vec<String> = chunk.iter().map(|b| format!("{b:02x}")).collect();
+        let left = hexa[..hexa.len().min(8)].join(" ");
+        let right = if hexa.len() > 8 { hexa[8..].join(" ") } else { String::new() };
+        let ascii: String = chunk
+            .iter()
+            .map(|&b| if (0x20..0x7f).contains(&b) { b as char } else { '.' })
+            .collect();
+        out.push(format!("{off:08x}  {left:<23}  {right:<23}  |{ascii}|"));
+    }
+    out
+}
+
+/// Manija del visor fs vivo: abre la fuente (imagen, crudo o dev; mapa y
+/// partición opcionales), recorre la $MFT una vez y deja leer bytes por
+/// entrada. Es de SOLO LECTURA: ninguna ruta escribe el medio, igual que
+/// el CLI `regrow fs`.
+pub struct FsViewer {
+    pub label: String,
+    pub walk: MftWalk,
+    pub root: usize,
+    base: u64,
+    src: Box<dyn SectorSource>,
+    ch: HashMap<u64, Vec<usize>>,
+}
+
+impl FsViewer {
+    /// Los mismos argumentos que acepta `regrow fs` tras el subcomando. Sin
+    /// firma NTFS el error es la palabra honesta de siempre.
+    pub fn open(args: &[String]) -> Result<FsViewer, (String, ExitCode)> {
+        let a = parse_fs_args(args).map_err(|e| (e, ExitCode::from(2)))?;
+        let (label, mut src) = open_ro(&a)?;
+        let map = match &a.map {
+            Some(p) => match MapFile::load(p) {
+                Ok(m) => Some(m),
+                Err(e) => return Err((e.to_string(), ExitCode::from(1))),
+            },
+            None => None,
+        };
+        let base = match a.partition {
+            Some(n) => match partition_base(&mut *src, n) {
+                Ok(b) => b,
+                Err(e) => return Err((e, ExitCode::from(1))),
+            },
+            None => 0,
+        };
+        let mut view = PartitionView {
+            src: &mut *src,
+            base,
+        };
+        let layout = match ntfs_layout_for(&mut view) {
+            Ok(l) => l,
+            Err(e) => return Err((e, ExitCode::from(1))),
+        };
+        let walk = match walk_mft_merged(&mut view, map.as_ref(), &layout, a.max_entries) {
+            Ok(w) => w,
+            Err(e) => return Err((e, ExitCode::from(1))),
+        };
+        let ch = children_map(&walk);
+        let Some(root) = root_index(&walk) else {
+            return Err((
+                "no se encontró el directorio raíz en la $MFT".into(),
+                ExitCode::from(1),
+            ));
+        };
+        Ok(FsViewer {
+            label,
+            walk,
+            root,
+            base,
+            src,
+            ch,
+        })
+    }
+
+    pub fn listing(&self, idx: usize) -> Vec<String> {
+        dir_listing_lines(&self.walk, &self.ch, idx)
+    }
+
+    /// Hijos en el mismo orden que las filas numeradas de `listing`.
+    pub fn kids(&self, idx: usize) -> Vec<usize> {
+        self.ch
+            .get(&self.walk.entries[idx].number)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Bytes donde vive una entrada (hasta `max_sectores`, para la vista hex);
+    /// la lectura pasa por la misma vista de partición que usó el walk.
+    pub fn read_entry(&mut self, idx: usize, max_sectores: usize) -> Vec<u8> {
+        let e = &self.walk.entries[idx];
+        let n = (e.sectors as usize).max(1).min(max_sectores);
+        let mut view = PartitionView {
+            src: &mut *self.src,
+            base: self.base,
+        };
+        read_sectors(&mut view, e.sector_start, n).unwrap_or_default()
+    }
+}
+
 pub(crate) fn partition_base(src: &mut dyn SectorSource, n: usize) -> Result<u64, String> {
     let s0 = read_sectors(src, 0, 1).ok_or("no se pudo leer el sector 0")?;
     if src.sector_count() > 1 {
@@ -3203,6 +3341,108 @@ pub(crate) mod tests {
         m.set(20, 2, MapStatus::Failed, 0);
         m.set(22, 2, MapStatus::Scraped, 3);
         m
+    }
+
+    fn dir_tag(tag: &str) -> PathBuf {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static SEQ: AtomicUsize = AtomicUsize::new(0);
+        let p = std::env::temp_dir().join(format!(
+            "regrow-fsview-{}-{}-{}",
+            std::process::id(),
+            tag,
+            SEQ.fetch_add(1, Ordering::SeqCst)
+        ));
+        std::fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    #[test]
+    fn el_listing_del_visor_reproduce_la_gramatica_de_ls() {
+        // El visor fs pinta cada directorio con las mismas filas que
+        // `regrow fs ls`, numeradas para poder seleccionarlas.
+        let (mut mem, layout) = mini_imagen();
+        let mapa = mini_mapa();
+        let w = walk_mft_merged(&mut mem, Some(&mapa), &layout, 1_000).unwrap();
+        let ch = children_map(&w);
+        let raiz = root_index(&w).unwrap();
+        let lineas = dir_listing_lines(&w, &ch, raiz);
+        assert!(lineas[0].contains("entradas"), "cabecera con conteo: {lineas:#?}");
+        assert!(lineas.iter().any(|l| l.contains("hola.txt")));
+        assert!(lineas.iter().any(|l| l.contains("[d]")), "los directorios se marcan");
+        let filas: Vec<&String> = lineas[1..].iter().filter(|l| !l.trim().is_empty()).collect();
+        assert!(!filas.is_empty());
+        assert!(
+            filas.iter().all(|l| l.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false)),
+            "toda fila de entrada empieza con su nº: {filas:#?}"
+        );
+        let hola = filas.iter().find(|l| l.contains("hola.txt")).unwrap();
+        assert!(hola.contains("2048 B"), "los ficheros llevan su tamaño: {hola}");
+    }
+
+    #[test]
+    fn el_hex_del_visor_es_hexdump_de_manual() {
+        // Formato de `hexdump -C`: offset, dos grupos de bytes y ascii.
+        let v = hex_dump_lines(&[0x41, 0x42, 0x43]);
+        assert_eq!(v.len(), 1);
+        assert!(v[0].starts_with("00000000  41 42 43"), "{v:#?}");
+        assert!(v[0].ends_with("|ABC|"));
+        let mut b = vec![0x61u8; 20];
+        b[19] = 0xff;
+        let v = hex_dump_lines(&b);
+        assert_eq!(v.len(), 2);
+        assert!(v[1].starts_with("00000010  "), "{v:#?}");
+        assert!(v[1].contains("ff"));
+        assert!(v[1].ends_with("|aaa.|"), "lo no imprimible se pinta con puntos");
+        let v = hex_dump_lines(&[0x00, 0x25]);
+        assert!(v[0].ends_with("|.%|"));
+    }
+
+    #[test]
+    fn el_visor_abre_una_mini_ntfs_y_lee_los_bytes_de_una_entrada_sin_escribir() {        let dir = dir_tag("abre");
+        let (mut mem, _) = mini_imagen();
+        let img = dir.join("v.img");
+        std::fs::write(&img, &mem.data).unwrap();
+        let mapa = mini_mapa();
+        let mp = dir.join("v.map");
+        mapa.save(&mp).unwrap();
+        let mut vis = FsViewer::open(&[
+            img.to_string_lossy().into_owned(),
+            "--map".into(),
+            mp.to_string_lossy().into_owned(),
+        ])
+        .expect("la mini NTFS abre");
+        assert!(!vis.label.is_empty());
+        let lineas = vis.listing(vis.root);
+        assert!(lineas.iter().any(|l| l.contains("hola.txt")));
+        let idx = vis
+            .walk
+            .entries
+            .iter()
+            .position(|e| e.name == "hola.txt")
+            .unwrap();
+        assert!(vis.walk.entries[idx].sectors > 0);
+        let bytes = vis.read_entry(idx, 2);
+        assert!(!bytes.is_empty() && bytes.len() % 512 == 0, "lectura por sectores");
+        // la apertura y la lectura no escriben: los bytes son idénticos
+        assert_eq!(std::fs::read(&img).unwrap(), mem.data);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[ignore = "regenera tests/fixtures/t16_mini.img y su mapa para el smoke PTY del visor/recover"]
+    fn regenera_la_mini_ntfs_de_smoke_en_fixtures() {
+        // La misma monta de los tests de recover: hola.txt completo (run
+        // pintado 0xA5) sobre la mini NTFS de 4096 sectores.
+        let (mut mem, _) = mini_imagen();
+        for s in 80..112 {
+            mem.data[s * 512..s * 512 + 512].fill(0xA5);
+        }
+        let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::write(&base.join("t16_mini.img"), &mem.data).unwrap();
+        let mut mapa = mini_mapa();
+        mapa.set(80, 32, MapStatus::Good, 0);
+        mapa.save(&base.join("t16_mini.map")).unwrap();
     }
 
     #[test]
