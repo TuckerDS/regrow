@@ -363,22 +363,23 @@ fn ficha(ctx: &Ctx) -> model::MediaInfo {
     }
 }
 
-/// El ajuste declarado en el panel se superpone a lo que fijó la CLI (la CLI
-/// manda, como siempre): así `effective_options` ve los MISMO valores que
-/// verá el motor al ejecutar.
+/// El panel se siembra con lo que fijó la CLI (`Ajuste::desde_opts`) y el
+/// operador lo edita: estos valores son exactamente los que se materializan
+/// en las opciones del pipeline (así `effective_options` y el motor ven lo
+/// mismo que ve el panel — «lo que ves es lo que se aplica»).
 fn opts_efectivos(o: &CommonOpts, a: &super::app::Ajuste) -> CommonOpts {
     let mut v = o.clone();
-    v.bulk = o.bulk.or(Some(a.bulk));
-    if !a.prefetch {
-        v.no_prefetch = true;
+    v.bulk = Some(a.bulk);
+    v.no_prefetch = !a.prefetch;
+    v.jobs = a.jobs;
+    v.compare = a.compare;
+    v.sync = a.sync;
+    v.block = a.bloque;
+    v.retries = a.reintentos as u8;
+    if let Some((s, e)) = a.ventana {
+        v.start = s as u32;
+        v.end = Some(e as u32);
     }
-    v.jobs = o.jobs.or(a.jobs);
-    v.verify = o.verify || a.verify;
-    v.sync = o.sync.or(match a.sync_on {
-        Some(true) => Some(crate::engine::SyncLevel::Every),
-        Some(false) => Some(crate::engine::SyncLevel::Off),
-        None => None,
-    });
     v
 }
 
@@ -1319,44 +1320,169 @@ pub fn reanudar_lines(state: &AppState) -> Vec<String> {
     v
 }
 
-pub fn ajuste_lines(state: &AppState) -> Vec<String> {
-    let mut v = vec![
+pub fn ajuste_lines(state: &AppState, solido: bool) -> Vec<String> {
+    let a = &state.ajuste;
+    let durabilidad = match a.sync {
+        None => "auto (decide el modo)".to_string(),
+        Some(crate::engine::SyncLevel::Off) => "sin descargas explícitas".to_string(),
+        Some(crate::engine::SyncLevel::Checkpoint) => "fsync al cerrar (y en cada checkpoint)".to_string(),
+        Some(crate::engine::SyncLevel::Every) => "fsync tras cada escritura".to_string(),
+        Some(crate::engine::SyncLevel::Sector) => "fsync tras cada sector".to_string(),
+    };
+    let jobs = a.jobs.map(|j| j.to_string()).unwrap_or_else(|| "OFF".into());
+    let jobs_puerta = if solido {
+        format!("sólido DETECTADO: paralelismo disponible (techo del motor {})", crate::engine::MAX_JOBS)
+    } else {
+        "inhabilitado: sólido no detectado (la CLI rechazaría --jobs aquí)".to_string()
+    };
+    vec![
         "AJUSTE DE LA PASADA (lo que ves es lo que se aplica)".into(),
+        format!(" 1. barrido bulk [{}] — números válidos 128/256/512/1024", a.bulk),
         format!(
-            " 1. barrido bulk [{}] — números válidos 128/256/512/1024",
-            state.ajuste.bulk
+            " 2. prefetch [{}] (inofensivo; en secuencial sano no gana)",
+            if a.prefetch { "ON" } else { "OFF" }
+        ),
+        format!(" 3. jobs [{jobs}] — {jobs_puerta}"),
+        format!(" 4. durabilidad [{durabilidad}] · fsync→mapfile SIEMPRE antes de informar"),
+        format!(
+            " 5. verificación [{}] (compara tras reescribir; degrada si el medio no expone lectura fiable)",
+            match a.compare {
+                Some(true) => "ON",
+                Some(false) => "OFF",
+                None => "AUTO",
+            }
         ),
         format!(
-            " 2. prefetch [{}] (edición completa llega con el panel de ajuste)",
-            if state.ajuste.prefetch { "ON" } else { "OFF" }
-        ),
-        format!(
-            " 3. jobs [{}] · la puerta la decide el motor según el medio",
-            state.ajuste.jobs.map(|j| j.to_string()).unwrap_or_else(|| "OFF".into())
-        ),
-        " 4. durabilidad [auto] · fsync→mapfile SIEMPRE antes de informar".into(),
-        format!(
-            " 5. verificación [{}] (se activa con --verify; degrada si el medio no la expone)",
-            if state.ajuste.verify { "ON" } else { "OFF" }
-        ),
-        format!(
-            " 6. bloque [{}] · reintentos [{}] — solo rescue/clone",
-            state.ajuste.bloque, state.ajuste.reintentos
+            " 6. bloque [{}] reintentos [{}] — solo rescue/clone",
+            a.bloque, a.reintentos
         ),
         format!(
             " 7. ventana [{}] (vacío = mapa completo)",
-            match state.ajuste.ventana {
+            match a.ventana {
                 Some((s, e)) => format!("{s}..{e}"),
                 None => "—".into(),
             }
         ),
-        "(por ahora editable en texto: «1 256» para el bulk; el resto desde la CLI)".into(),
+        "números editar (1 bulk · 2 on/off · 3 nº · 4 auto/off/checkpoint/every/sector · 5 auto/on/off · 6 bloque reintentos · 7 inicio fin)".into(),
+        "Este ajuste NO puede ofrecer lo que la CLI rechazaría.".into(),
         "Esc aplica y vuelve".into(),
-    ];
-    if v.is_empty() {
-        v.push(String::new());
+    ]
+}
+
+/// Edición del panel de ajuste: una fila «campo valor…» del operador, con las
+/// MISMAS validaciones y topes que aplicaría la CLI (reject igual, clamp
+/// igual). Err = el motivo honesto que ve el operador; el estado no cambia.
+pub fn ajuste_edit(
+    state: &mut AppState,
+    campo: &str,
+    args: &[&str],
+    solido: bool,
+    dominio: u64,
+) -> Result<(), String> {
+    match campo {
+        "1" => {
+            let Some(v) = args.first() else {
+                return Err("bulk necesita su valor (128/256/512/1024)".into());
+            };
+            match v.parse::<usize>() {
+                Ok(n) if state.set_bulk(n) => Ok(()),
+                Ok(n) => Err(format!("bulk no válido: {n} (usa 128/256/512/1024)")),
+                Err(_) => Err("número esperado".into()),
+            }
+        }
+        "2" => match args.first().map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+            Some("on") => {
+                state.set_prefetch(true);
+                Ok(())
+            }
+            Some("off") => {
+                state.set_prefetch(false);
+                Ok(())
+            }
+            _ => Err("prefetch: on|off".into()),
+        },
+        "3" => {
+            let Some(v) = args.first() else {
+                return Err("jobs necesita un número".into());
+            };
+            match v.parse::<usize>() {
+                Ok(n) if state.set_jobs(n, solido) => Ok(()),
+                Ok(n) => Err(format!(
+                    "jobs inhabilitado: sólido no detectado (la CLI rechazaría --jobs {n} aquí)"
+                )),
+                Err(_) => Err("número esperado".into()),
+            }
+        }
+        "4" => {
+            let raw = args.first().map(|s| s.trim().to_ascii_lowercase()).unwrap_or_default();
+            match raw.as_str() {
+                "auto" => {
+                    state.set_sync(None);
+                    Ok(())
+                }
+                "off" => {
+                    state.set_sync(Some(crate::engine::SyncLevel::Off));
+                    Ok(())
+                }
+                "checkpoint" => {
+                    state.set_sync(Some(crate::engine::SyncLevel::Checkpoint));
+                    Ok(())
+                }
+                "every" => {
+                    state.set_sync(Some(crate::engine::SyncLevel::Every));
+                    Ok(())
+                }
+                "sector" => {
+                    state.set_sync(Some(crate::engine::SyncLevel::Sector));
+                    Ok(())
+                }
+                _ => Err("durabilidad: auto|off|checkpoint|every|sector (los niveles de --sync)".into()),
+            }
+        }
+        "5" => match args.first().map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+            Some("on") => {
+                state.set_compare(Some(true));
+                Ok(())
+            }
+            Some("off") => {
+                state.set_compare(Some(false));
+                Ok(())
+            }
+            Some("auto") => {
+                state.set_compare(None);
+                Ok(())
+            }
+            _ => Err("verificación: auto|on|off (como --compare)".into()),
+        },
+        "6" => {
+            let (Some(b), Some(r)) = (args.first(), args.get(1)) else {
+                return Err("faltan valores: «6 bloque reintentos»".into());
+            };
+            match (b.parse::<usize>(), r.parse::<u32>()) {
+                (Ok(b), Ok(r)) => {
+                    state.set_bloque(b);
+                    state.set_reintentos(r);
+                    Ok(())
+                }
+                _ => Err("números esperados para bloque y reintentos".into()),
+            }
+        }
+        "7" => match (args.first(), args.get(1)) {
+            (None, None) => {
+                state.set_ventana(None, None, dominio);
+                Ok(())
+            }
+            (Some(s), Some(e)) => match (s.parse::<u64>(), e.parse::<u64>()) {
+                (Ok(s), Ok(e)) if state.set_ventana(Some(s), Some(e), dominio) => Ok(()),
+                (Ok(s), Ok(e)) => Err(format!(
+                    "ventana inválida: {s}..{e} (inicio < fin y el fin no puede pasar del mapa, {dominio} sectores)"
+                )),
+                _ => Err("números esperados para el rango".into()),
+            },
+            _ => Err("la ventana necesita inicio y fin (o nada, para el mapa completo)".into()),
+        },
+        _ => Err(format!("campo no reconocido: {campo}")),
     }
-    v
 }
 
 // ---------- bucle principal de sesión (compartido por los dos renderers) ----------
@@ -1410,6 +1536,9 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
     };
 
     let mut state = AppState::nuevo(vec![], pendientes_from(&o));
+    // El panel de ajuste arranca mostrando exactamente lo que la CLI fijó
+    // para esta sesión («lo que ves es lo que se aplica»).
+    state.ajuste = super::app::Ajuste::desde_opts(&o);
     if model::from_opts(o0).is_some() {
         // objetivo pre-fijado por argumentos: entrada directa al menú (igual que hoy)
         state.ir_a_casa();
@@ -1417,6 +1546,9 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
     state.objetivos = objetivos_for(&o, &ctx);
     // Lo que dejó la última pasada, para que el cierre pueda decirlo.
     let mut ultimo: Option<ResumenCierre> = None;
+    // Motivo visible del último rechazo en el panel de ajuste: se pinta
+    // dentro del frame (un redraw jamás debe borrar un rechazo sin decirlo).
+    let mut nota_ajuste: Option<String> = None;
 
     loop {
         match state.screen {
@@ -1556,8 +1688,15 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                 }
             }
             Screen::Ajuste => {
+                // Panel global del motor: cada edición pasa por las mismas
+                // validaciones y topes que aplicaría la CLI (ajuste_edit).
+                let solido = crate::engine::media_is_solid(ctx.media);
+                let dominio = ctx.total as u64;
                 let mut lines = vec![objective_bar(&ctx)];
-                lines.extend(ajuste_lines(&state));
+                if let Some(n) = &nota_ajuste {
+                    lines.push(format!("⚠ {n}"));
+                }
+                lines.extend(ajuste_lines(&state, solido));
                 view.show_screen("AJUSTE", &lines);
                 let line = match ask(io, "ajuste (vacío = aplicar y volver): ") {
                     Some(l) => l,
@@ -1565,19 +1704,15 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                 };
                 if line.trim().is_empty() || line.trim().eq_ignore_ascii_case("esc") {
                     state.next(Key::Esc);
+                    nota_ajuste = None;
                     continue;
                 }
-                let mut parts = line.trim().split_whitespace();
-                let field = parts.next().unwrap_or("");
-                let value = parts.next().unwrap_or("");
-                if field == "1" {
-                    match value.parse::<usize>() {
-                        Ok(n) if state.set_bulk(n) => {}
-                        Ok(n) => println!("bulk no válido: {n} (usa 128/256/512/1024)"),
-                        Err(_) => println!("número esperado"),
-                    }
-                } else {
-                    println!("ese campo se edita desde la CLI por ahora");
+                let mut parts = line.split_whitespace();
+                let campo = parts.next().unwrap_or("");
+                let args: Vec<&str> = parts.collect();
+                match ajuste_edit(&mut state, campo, &args, solido, dominio) {
+                    Ok(()) => nota_ajuste = None,
+                    Err(e) => nota_ajuste = Some(e),
                 }
             }
             Screen::ViewerFs => {
@@ -2300,7 +2435,127 @@ mod tests {
         let state = AppState::nuevo(vec![], vec![]);
         assert!(objetivo_lines(&state)[0].starts_with("SELECCIÓN DE OBJETIVO"));
         assert!(reanudar_lines(&state)[0].starts_with("REANUDAR"));
-        assert!(ajuste_lines(&state)[0].starts_with("AJUSTE DE LA PASADA"));
+        assert!(ajuste_lines(&state, false)[0].starts_with("AJUSTE DE LA PASADA"));
+    }
+
+    #[test]
+    fn el_panel_de_ajuste_muestra_cada_campo_con_su_puerta_real() {
+        let mut state = AppState::nuevo(vec![], vec![]);
+        let sin_solido = ajuste_lines(&state, false);
+        // jobs: inhabilitado CON MOTIVO cuando no hay sólido detectado (RF-5)
+        let jobs = sin_solido.iter().find(|l| l.contains("jobs")).expect("fila jobs");
+        assert!(jobs.contains("sólido no detectado"), "{jobs}");
+        assert!(sin_solido
+            .iter()
+            .any(|l| l.contains("bulk") && l.contains("128/256/512/1024")));
+        assert!(sin_solido
+            .iter()
+            .any(|l| l.contains("fsync→mapfile SIEMPRE") && l.contains("durabilidad")));
+        assert!(sin_solido
+            .iter()
+            .any(|l| l.contains("verificación") && l.contains("compara tras reescribir")));
+        assert!(sin_solido.iter().any(|l| l.contains("solo rescue/clone")));
+        assert!(sin_solido.iter().any(|l| l.contains("vacío = mapa completo")));
+        assert!(sin_solido
+            .iter()
+            .any(|l| l.contains("NO puede ofrecer lo que la CLI rechazaría")));
+        // con sólido detectado, la fila jobs deja de hablar de rechazo
+        let con_solido = ajuste_lines(&state, true);
+        let jobs = con_solido.iter().find(|l| l.contains("jobs")).expect("fila jobs");
+        assert!(!jobs.contains("no detectado"), "{jobs}");
+        // lo declarado se ve en su fila
+        state.ajuste.bulk = 256;
+        state.ajuste.bloque = 512;
+        state.ajuste.reintentos = 2;
+        state.ajuste.ventana = Some((10, 100));
+        let v = ajuste_lines(&state, true);
+        assert!(v.iter().any(|l| l.contains("[256]")), "{v:#?}");
+        assert!(v.iter().any(|l| l.contains("bloque [512]") && l.contains("reintentos [2]")), "{v:#?}");
+        assert!(v.iter().any(|l| l.contains("10..100")), "{v:#?}");
+    }
+
+    #[test]
+    fn la_edicion_del_panel_aplica_lo_que_la_cli_acepta_y_rechaza_lo_demás() {
+        let mut st = AppState::nuevo(vec![], vec![]);
+        // 1 bulk: solo la lista del motor
+        assert!(ajuste_edit(&mut st, "1", &["384"], false, 100).is_err());
+        assert_eq!(st.ajuste.bulk, 1024, "un rechazo no cambia nada");
+        assert!(ajuste_edit(&mut st, "1", &["256"], false, 100).is_ok());
+        assert_eq!(st.ajuste.bulk, 256);
+        assert!(ajuste_edit(&mut st, "1", &["veintiséis"], false, 100).is_err());
+        // 2 prefetch on/off
+        assert!(ajuste_edit(&mut st, "2", &["off"], false, 100).is_ok());
+        assert!(!st.ajuste.prefetch);
+        // 3 jobs: sin sólido, err CON motivo visible (como el error CLI)
+        let e = ajuste_edit(&mut st, "3", &["4"], false, 100).unwrap_err();
+        assert!(e.contains("sólido"), "{e}");
+        assert_eq!(st.ajuste.jobs, None);
+        assert!(ajuste_edit(&mut st, "3", &["9"], true, 100).is_ok());
+        assert_eq!(st.ajuste.jobs, Some(crate::engine::MAX_JOBS));
+        // 4 sync: los niveles de --sync; auto = None
+        assert!(ajuste_edit(&mut st, "4", &["checkpoint"], false, 100).is_ok());
+        assert_eq!(st.ajuste.sync, Some(crate::engine::SyncLevel::Checkpoint));
+        assert!(ajuste_edit(&mut st, "4", &["auto"], false, 100).is_ok());
+        assert_eq!(st.ajuste.sync, None);
+        assert!(ajuste_edit(&mut st, "4", &["cuando-quieran-los-ángeles"], false, 100).is_err());
+        // 5 compare auto/on/off
+        assert!(ajuste_edit(&mut st, "5", &["on"], false, 100).is_ok());
+        assert_eq!(st.ajuste.compare, Some(true));
+        assert!(ajuste_edit(&mut st, "5", &["auto"], false, 100).is_ok());
+        assert_eq!(st.ajuste.compare, None);
+        // 6 bloque + reintentos (topes CLI aplicados, no inventados)
+        assert!(ajuste_edit(&mut st, "6", &["256", "2"], false, 100).is_ok());
+        assert_eq!((st.ajuste.bloque, st.ajuste.reintentos), (256, 2));
+        assert!(ajuste_edit(&mut st, "6", &["256"], false, 100).is_err(), "faltan valores");
+        // 7 ventana validada contra el mapa
+        assert!(ajuste_edit(&mut st, "7", &["10", "150"], false, 100).is_err(), "no puede ser mayor que el mapa");
+        assert_eq!(st.ajuste.ventana, None);
+        assert!(ajuste_edit(&mut st, "7", &["10", "100"], false, 100).is_ok());
+        assert_eq!(st.ajuste.ventana, Some((10, 100)));
+        assert!(ajuste_edit(&mut st, "7", &[], false, 100).is_ok(), "vacío = mapa completo");
+        assert_eq!(st.ajuste.ventana, None);
+        // campo que no existe en el panel
+        assert!(ajuste_edit(&mut st, "9", &["1"], false, 100).is_err());
+    }
+
+    #[test]
+    fn el_ajuste_editado_se_materializa_en_las_opciones_que_ve_el_motor() {
+        // launch construye CommonOpts vía opts_efectivos: todo lo declarado
+        // en el panel debe aparecer tal cual en las opciones del pipeline.
+        let dir = temp_dir("ajuste_mat");
+        let o = opts(dir.join("img.raw"), &dir, 77);
+        let aj = super::super::app::Ajuste {
+            bulk: 256,
+            prefetch: false,
+            jobs: Some(2),
+            sync: Some(crate::engine::SyncLevel::Off),
+            compare: Some(true),
+            bloque: 512,
+            reintentos: 2,
+            ventana: Some((8, 16)),
+        };
+        let v = opts_efectivos(&o, &aj);
+        assert_eq!(v.bulk, Some(256));
+        assert!(v.no_prefetch);
+        assert_eq!(v.jobs, Some(2));
+        assert_eq!(v.sync, Some(crate::engine::SyncLevel::Off));
+        assert_eq!(v.compare, Some(true));
+        assert_eq!(v.block, 512);
+        assert_eq!(v.retries, 2);
+        assert_eq!(v.start, 8);
+        assert_eq!(v.end, Some(16));
+        // sin edición (ajuste sembrado con defaults): idéntico a la CLI muda
+        let d = opts_efectivos(&o, &super::super::app::Ajuste::default());
+        assert_eq!(d.bulk, Some(1024));
+        assert!(!d.no_prefetch);
+        assert_eq!(d.jobs, None);
+        assert_eq!(d.sync, None);
+        assert_eq!(d.compare, None);
+        assert_eq!(d.block, 128);
+        assert_eq!(d.retries, 3);
+        assert_eq!(d.start, 0);
+        assert_eq!(d.end, None);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

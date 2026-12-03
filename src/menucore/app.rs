@@ -212,16 +212,17 @@ pub struct Islote {
 }
 
 /// Ajuste global de la pasada (lo que el panel muestra ES lo que se aplica).
-/// Las puertas REALES (qué puede activarse para este medio) las calcula
-/// `effective_options` (T10); aquí solo los valores declarados.
+/// Se siembra desde la CLI (`desde_opts`) y el panel lo edita; ningún setter
+/// acepta lo que la CLI rechazaría ni salta sus topes. Las puertas REALES
+/// (qué puede activarse para este medio) las calcula `effective_options`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Ajuste {
     pub bulk: usize, // 128 | 256 | 512 | 1024
     pub prefetch: bool,
     pub jobs: Option<usize>,
-    pub sync_on: Option<bool>, // None = auto (fsync→mapfile SIEMPRE antes)
-    pub verify: bool,
-    pub bloque: usize,     // rescue/clone
+    pub sync: Option<crate::engine::SyncLevel>, // None = auto (decide el modo)
+    pub compare: Option<bool>, // None = auto (la puerta la decide el motor)
+    pub bloque: usize,     // rescue/clone (topes de --block/--retry)
     pub reintentos: u32,   // rescue/clone
     pub ventana: Option<(u64, u64)>,
 }
@@ -232,11 +233,28 @@ impl Default for Ajuste {
             bulk: 1024,
             prefetch: true,
             jobs: None,
-            sync_on: None,
-            verify: false,
+            sync: None,
+            compare: None,
             bloque: 128,
             reintentos: 3,
             ventana: None,
+        }
+    }
+}
+
+impl Ajuste {
+    /// Semilla del panel: exactamente los valores que la CLI fijó para esta
+    /// sesión («lo que ves es lo que se aplica», RF-5).
+    pub fn desde_opts(o: &crate::CommonOpts) -> Ajuste {
+        Ajuste {
+            bulk: o.bulk.unwrap_or(1024),
+            prefetch: !o.no_prefetch,
+            jobs: o.jobs,
+            sync: o.sync,
+            compare: o.compare,
+            bloque: o.block,
+            reintentos: o.retries as u32,
+            ventana: o.end.map(|e| (o.start as u64, e as u64)),
         }
     }
 }
@@ -402,6 +420,58 @@ impl AppState {
             true
         } else {
             false
+        }
+    }
+
+    /// prefetch: libre (el aviso de que en secuencial sano no gana es del
+    /// motor; aquí solo se declara la intención).
+    pub fn set_prefetch(&mut self, on: bool) {
+        self.ajuste.prefetch = on;
+    }
+
+    /// jobs: la puerta es la DETECCIÓN de sólido (el mismo rechazo que el
+    /// `--jobs` de la CLI); con sólido, el techo es MAX_JOBS (jobs_decision).
+    pub fn set_jobs(&mut self, n: usize, solido: bool) -> bool {
+        if !solido {
+            return false;
+        }
+        self.ajuste.jobs = Some(n.min(crate::engine::MAX_JOBS));
+        true
+    }
+
+    /// durabilidad: los niveles que acepta `--sync`; None = auto del modo.
+    pub fn set_sync(&mut self, nivel: Option<crate::engine::SyncLevel>) {
+        self.ajuste.sync = nivel;
+    }
+
+    /// verificación (compara tras reescribir): auto|on|off, como `--compare`.
+    pub fn set_compare(&mut self, on: Option<bool>) {
+        self.ajuste.compare = on;
+    }
+
+    /// bloque de la fase directa: los topes de `--block` (1..=65536).
+    pub fn set_bloque(&mut self, n: usize) {
+        self.ajuste.bloque = n.clamp(1, 65536);
+    }
+
+    /// reintentos por sector: los topes de `--retry` (1..=255).
+    pub fn set_reintentos(&mut self, n: u32) {
+        self.ajuste.reintentos = n.clamp(1, 255);
+    }
+
+    /// ventana de la pasada, validada contra el mapa: fin dentro de él y
+    /// tras el inicio; (None, None) = mapa completo.
+    pub fn set_ventana(&mut self, start: Option<u64>, end: Option<u64>, dominio: u64) -> bool {
+        match (start, end) {
+            (None, None) => {
+                self.ajuste.ventana = None;
+                true
+            }
+            (Some(s), Some(e)) if s < e && e <= dominio => {
+                self.ajuste.ventana = Some((s, e));
+                true
+            }
+            _ => false,
         }
     }
 
@@ -1038,6 +1108,110 @@ mod tests {
         assert!(a.set_bulk(256));
         assert_eq!(a.next(Key::Esc), Transition::Volver);
         assert_eq!(a.screen, Screen::HomeExpert);
+    }
+
+    #[test]
+    fn el_ajuste_edita_lo_que_la_cli_acepta_y_rechaza_lo_que_rechazaría() {
+        // RF-5: el panel no puede ofrecer ninguna combinación que la CLI
+        // rechazaría, ni saltarse ninguno de sus topes.
+        let mut a = app();
+        a.screen = Screen::HomeExpert;
+        a.next(Key::Num(6));
+
+        // prefetch: libre (inofensivo; en secuencial sano no gana, dice el
+        // mockup — la decisión final es del motor)
+        a.set_prefetch(false);
+        assert!(!a.ajuste.prefetch);
+
+        // jobs: la puerta es la DETECCIÓN de sólido (exactamente el error de
+        // --jobs en la CLI) y el techo es MAX_JOBS (como jobs_decision)
+        assert!(!a.set_jobs(4, false), "jobs sin sólido detectado es justo lo que la CLI rechaza");
+        assert_eq!(a.ajuste.jobs, None, "el rechazo no cambia nada");
+        assert!(a.set_jobs(9, true));
+        assert_eq!(a.ajuste.jobs, Some(crate::engine::MAX_JOBS), "techo del motor, no del capricho");
+
+        // sync: los niveles que acepta --sync; None = auto (decide el modo)
+        a.set_sync(Some(crate::engine::SyncLevel::Checkpoint));
+        assert_eq!(a.ajuste.sync, Some(crate::engine::SyncLevel::Checkpoint));
+        a.set_sync(None);
+        assert_eq!(a.ajuste.sync, None);
+
+        // compare: auto/on/off (la comparación tras reescribir)
+        a.set_compare(Some(true));
+        assert_eq!(a.ajuste.compare, Some(true));
+        a.set_compare(None);
+        assert_eq!(a.ajuste.compare, None);
+
+        // bloque/reintentos: los topes de la CLI (--block 1..=65536, --retry 1..=255)
+        a.set_bloque(256);
+        assert_eq!(a.ajuste.bloque, 256);
+        a.set_bloque(70000);
+        assert_eq!(a.ajuste.bloque, 65536, "la CLI clampa; el panel ofrece lo mismo, jamás más");
+        a.set_bloque(0);
+        assert_eq!(a.ajuste.bloque, 1);
+        a.set_reintentos(300);
+        assert_eq!(a.ajuste.reintentos, 255);
+        a.set_reintentos(0);
+        assert_eq!(a.ajuste.reintentos, 1);
+
+        // ventana: validada contra el mapa — no mayor que él, y start < end
+        assert!(!a.set_ventana(Some(10), Some(150), 100), "el fin no puede pasar del mapa");
+        assert!(!a.set_ventana(Some(50), Some(50), 100), "rango vacío");
+        assert!(!a.set_ventana(Some(60), Some(50), 100), "start >= end es lo que el motor llamaría rango vacío");
+        assert_eq!(a.ajuste.ventana, None, "ningún rechazo toca la ventana");
+        assert!(a.set_ventana(Some(10), Some(100), 100), "el fin puede llegar justo al borde del mapa");
+        assert_eq!(a.ajuste.ventana, Some((10, 100)));
+        assert!(a.set_ventana(None, None, 100), "vacío = mapa completo");
+        assert_eq!(a.ajuste.ventana, None);
+    }
+
+    #[test]
+    fn el_ajuste_se_inicializa_desde_lo_que_fijo_la_cli() {
+        // «Lo que ves es lo que se aplica»: el panel arranca mostrando los
+        // MISMO valores que la CLI fijó para esta sesión (semilla desde la
+        // gramática real de parse_common, no un default inventado).
+        let o = crate::parse_common(&[
+            "img.raw".into(),
+            "--id".into(),
+            "7".into(),
+            "--bulk".into(),
+            "256".into(),
+            "--no-prefetch".into(),
+            "--jobs".into(),
+            "2".into(),
+            "--compare".into(),
+            "on".into(),
+            "--sync".into(),
+            "checkpoint".into(),
+            "--block".into(),
+            "512".into(),
+            "--retry".into(),
+            "2".into(),
+            "--start".into(),
+            "100".into(),
+            "--end".into(),
+            "200".into(),
+        ]);
+        let aj = Ajuste::desde_opts(&o);
+        assert_eq!(aj.bulk, 256);
+        assert!(!aj.prefetch);
+        assert_eq!(aj.jobs, Some(2));
+        assert_eq!(aj.compare, Some(true));
+        assert_eq!(aj.sync, Some(crate::engine::SyncLevel::Checkpoint));
+        assert_eq!(aj.bloque, 512);
+        assert_eq!(aj.reintentos, 2);
+        assert_eq!(aj.ventana, Some((100, 200)));
+        // sin flags, el panel muestra exactamente los defaults del motor
+        let d = crate::parse_common(&["img.raw".into(), "--id".into(), "7".into()]);
+        let ad = Ajuste::desde_opts(&d);
+        assert_eq!(ad.bulk, 1024);
+        assert!(ad.prefetch);
+        assert_eq!(ad.jobs, None);
+        assert_eq!(ad.compare, None);
+        assert_eq!(ad.sync, None);
+        assert_eq!(ad.bloque, 128);
+        assert_eq!(ad.reintentos, 3);
+        assert_eq!(ad.ventana, None);
     }
 
     #[test]
