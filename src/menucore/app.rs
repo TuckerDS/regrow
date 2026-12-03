@@ -144,6 +144,8 @@ pub struct PasadaVista {
     pub code: std::process::ExitCode,
     /// TODO el texto que la pasada produjo, en su orden.
     pub notas: Vec<String>,
+    /// Filas del resumen con que cerró la pasada (desde sus contadores finales).
+    pub resumen: Vec<String>,
     pub post: PostPasada,
 }
 

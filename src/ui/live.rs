@@ -242,6 +242,27 @@ impl View for ScreenPainter {
         }
         vista
     }
+
+    /// Cierre de pasada en pantalla alternativa: el panel con el resumen y una
+    /// tecla. La tecla la interpreta la máquina (Enter/Esc cerrar, q salir).
+    fn show_cierre(&mut self, lines: &[String]) -> Option<Key> {
+        if PLANO.load(Ordering::SeqCst) {
+            // sección plana: el flujo de siempre, sin panel
+            return None;
+        }
+        self.show_screen("CIERRE DE PASADA", lines);
+        loop {
+            match crossterm::event::read() {
+                Ok(ev) => {
+                    if let Some(k) = key_from_event(&ev) {
+                        return Some(k);
+                    }
+                }
+                // terminal cerrada: como EOF en texto
+                Err(_) => return None,
+            }
+        }
+    }
 }
 
 impl ScreenPainter {

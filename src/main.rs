@@ -2979,6 +2979,18 @@ pub(crate) enum PanelMsg {
     Tick(PanelTick),
     #[allow(dead_code)]
     Line(String),
+    /// Cierre de la pasada: los MISMOS contadores con los que se imprimió el
+    /// resumen (el panel de cierre no los reinventa).
+    #[allow(dead_code)]
+    Fin(PanelFin),
+}
+
+/// Reporte de cierre de la pasada: contadores finales y si terminó o se abortó.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct PanelFin {
+    pub totals: engine::EngineStats,
+    pub aborted: bool,
 }
 
 /// Manija que la interfaz viva instala ANTES de lanzar una pasada. El motor no
@@ -3673,6 +3685,15 @@ pub(crate) fn process_run(
         // RF-5: aborto limpio por fallo de escritura de
         // infraestructura (descarga del destino).
         eprintln!("error: {e}");
+    }
+    // El panel de cierre necesita los mismos números que acaban de imprimirse:
+    // viajan como mensaje aparte, con los contadores del resumen (el panel no
+    // los reinventa ni los recalcula).
+    if let Some(b) = &bridge {
+        let _ = b.tx.send(PanelMsg::Fin(PanelFin {
+            totals,
+            aborted: report.aborted || report.error.is_some(),
+        }));
     }
     if report.aborted || report.error.is_some() {
         // Los registros de una pasada interrumpida NO se pierden: se escribe
@@ -4984,6 +5005,7 @@ mod tests {
                     }
                 }
                 Ok(PanelMsg::Line(l)) => lineas.push(l),
+                Ok(PanelMsg::Fin(_)) => {}
                 Err(_) => {
                     if h.is_finished() {
                         break;

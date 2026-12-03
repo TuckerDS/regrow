@@ -71,8 +71,17 @@ pub trait View {
         PasadaVista {
             code: job(),
             notas: Vec::new(),
+            resumen: Vec::new(),
             post: PostPasada::Ninguna,
         }
+    }
+    /// Cierre de pasada. El vivo pinta su panel con el resumen y devuelve la
+    /// tecla con que el usuario lo cerró (la máquina decide qué significa).
+    /// El renderer de texto no añade pantalla: su resumen ya se imprimió y su
+    /// flujo de teclas es el de siempre.
+    fn show_cierre(&mut self, lines: &[String]) -> Option<Key> {
+        let _ = lines;
+        None
     }
 }
 
@@ -603,6 +612,43 @@ fn run_pipeline(
     Some(vista)
 }
 
+/// Lo que la última pasada dejó dicho, para que su cierre pueda mostrarse.
+#[derive(Debug)]
+pub struct ResumenCierre {
+    /// Filas del resumen, tomadas de los contadores con que el motor cerró.
+    pub lineas: Vec<String>,
+    /// La pasada no llegó al final (lo abortó el operador o falló sola).
+    pub abortada: bool,
+}
+
+/// Filas del panel de cierre (mockup CIERRE): el veredicto, el resumen desde el
+/// reporte de la pasada y lo que queda pendiente. Sin pasada previa no inventa
+/// números: dice solo lo que sabe.
+pub fn cierre_lines(ultima: Option<&ResumenCierre>, pendientes: bool) -> Vec<String> {
+    let mut v = Vec::new();
+    match ultima {
+        Some(r) => {
+            v.push(if r.abortada {
+                "PASADA INTERRUMPIDA · el checkpoint guarda el progreso".to_string()
+            } else {
+                "PASADA COMPLETA".to_string()
+            });
+            v.push(String::new());
+            v.extend(r.lineas.iter().cloned());
+            v.push(String::new());
+        }
+        None => v.push(
+            "Pasada cerrada (su resumen se imprimió al terminar)".to_string(),
+        ),
+    }
+    v.push(if pendientes {
+        "queda trabajo pendiente: hay checkpoint de reanudación".to_string()
+    } else {
+        "no queda nada pendiente en esta unidad".to_string()
+    });
+    v
+}
+
 // ---------- forense de solo lectura (paridad de las opciones f/r) ----------
 pub fn run_fs_view(o: &CommonOpts) {
     let mut args: Vec<String> = vec!["status".into()];
@@ -1082,6 +1128,8 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
         state.ir_a_casa();
     }
     state.objetivos = objetivos_for(&o, &ctx);
+    // Lo que dejó la última pasada, para que el cierre pueda decirlo.
+    let mut ultimo: Option<ResumenCierre> = None;
 
     loop {
         match state.screen {
@@ -1165,7 +1213,7 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                 let tr = state.next(key);
                 match tr {
                     Transition::Ejecutar(a2) => {
-                        view.with_plain(&mut |v| launch_action(io, v, &mut o, &mut ctx, &mut state, a2));
+                        view.with_plain(&mut |v| launch_action(io, v, &mut o, &mut ctx, &mut state, a2, &mut ultimo));
                     }
                     Transition::PedirPalabra { accion: _, es, en } => {
                         let prompt = format!("para ejecutar, teclee {es} (o {en}): ");
@@ -1174,7 +1222,7 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                         };
                         match state.confirmar(&word) {
                             Transition::Ejecutar(a2) => view.with_plain(&mut |v| {
-                                launch_action(io, v, &mut o, &mut ctx, &mut state, a2)
+                                launch_action(io, v, &mut o, &mut ctx, &mut state, a2, &mut ultimo)
                             }),
                             _ => println!("confirmación no recibida; la acción NO se ejecutó"),
                         }
@@ -1185,7 +1233,7 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                         };
                         let yes = ans.trim().eq_ignore_ascii_case("y");
                         if let Transition::Ejecutar(a2) = state.confirmar_sobreescritura(yes) {
-                            view.with_plain(&mut |v| launch_action(io, v, &mut o, &mut ctx, &mut state, a2));
+                            view.with_plain(&mut |v| launch_action(io, v, &mut o, &mut ctx, &mut state, a2, &mut ultimo));
                         }
                     }
                     Transition::Salir => return ExitCode::SUCCESS,
@@ -1298,15 +1346,32 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                 state.next(Key::Esc);
             }
             Screen::Cierre { pendientes } => {
-                if pendientes {
-                    // el mapa de islotes (M17) todavía no existe: aviso
-                    // honesto y vuelta a casa
-                    view.with_plain(&mut |_v| {
-                        println!("(quedan sectores pendientes; el mapa de islotes para atacarlas llega con la interfaz viva)");
-                    });
-                    state.ir_a_casa();
-                } else {
-                    state.next(Key::Enter); // → menú
+                // El vivo pinta el cierre con el resumen de la pasada y espera la
+                // tecla; el renderer de texto no pinta nada (su resumen ya se
+                // imprimió) y conserva el flujo de teclas de siempre.
+                match view.show_cierre(&cierre_lines(ultimo.as_ref(), pendientes)) {
+                    Some(k) => {
+                        let tr = state.next(k);
+                        if matches!(tr, Transition::Salir) {
+                            return ExitCode::SUCCESS;
+                        }
+                        // La ruta Cierre→ISLOTES llega con el mapa derivado (M17).
+                        // Mientras ese mapa no exista, Islotes es un aviso que
+                        // rebota aquí: cerrar el panel va directo al menú.
+                        state.ir_a_casa();
+                    }
+                    None => {
+                        if pendientes {
+                            // el mapa de islotes (M17) todavía no existe: aviso
+                            // honesto y vuelta a casa
+                            view.with_plain(&mut |_v| {
+                                println!("(quedan sectores pendientes; el mapa de islotes para atacarlas llega con la interfaz viva)");
+                            });
+                            state.ir_a_casa();
+                        } else {
+                            state.next(Key::Enter); // → menú
+                        }
+                    }
                 }
             }
             Screen::Run | Screen::Pause => {
@@ -1327,6 +1392,7 @@ fn launch_action(
     ctx: &mut Ctx,
     state: &mut AppState,
     a: Action,
+    ultimo: &mut Option<ResumenCierre>,
 ) {
     match a {
         Action::Recover => {
@@ -1343,6 +1409,10 @@ fn launch_action(
                     return;
                 }
             };
+            *ultimo = Some(ResumenCierre {
+                lineas: vista.resumen,
+                abortada: vista.code != ExitCode::SUCCESS,
+            });
             // Si la pausa pidió cambiar rango o modo, el checkpoint YA lo escribió
             // el motor al abortar: lo único que cambia es adónde vuelve el menú.
             if state.pausa_salida(vista.post).is_some() {
@@ -1454,6 +1524,57 @@ mod tests {
             out_path: None,
             lang: None,
         }
+    }
+
+    #[test]
+    fn el_cierre_del_panel_dice_veredicto_resumen_y_checkpoint() {
+        let r = ResumenCierre {
+            lineas: vec![
+                "inspeccionados 1024 · dañados detectados 2 · recuperados 2".to_string(),
+                "durabilidad: 39 descargas (813 ms de coste medido)".to_string(),
+            ],
+            abortada: true,
+        };
+        let txt = cierre_lines(Some(&r), true).join("\n");
+        assert!(txt.contains("PASADA INTERRUMPIDA"), "{txt}");
+        assert!(
+            !txt.contains("PASADA COMPLETA"),
+            "no se declara un final que no ocurrió: {txt}"
+        );
+        // el resumen es el del motor: los números viajaron sin reinventarse
+        assert!(txt.contains("inspeccionados 1024"), "{txt}");
+        assert!(txt.contains("durabilidad: 39 descargas"), "{txt}");
+        assert!(txt.contains("checkpoint de reanudación"), "{txt}");
+
+        // sin reporte (camino degradado): no se inventan contadores
+        let txt2 = cierre_lines(None, true).join("\n");
+        assert!(txt2.contains("checkpoint de reanudación"), "{txt2}");
+        assert!(!txt2.contains("inspeccionados"), "sin reporte no hay números: {txt2}");
+
+        // pasada completa: no se promete una reanudación que no existe
+        let completo = ResumenCierre {
+            lineas: vec!["inspeccionados 64".to_string()],
+            abortada: false,
+        };
+        let txt3 = cierre_lines(Some(&completo), false).join("\n");
+        assert!(txt3.contains("PASADA COMPLETA"), "{txt3}");
+        assert!(txt3.contains("no queda nada pendiente"), "{txt3}");
+        assert!(!txt3.contains("checkpoint de reanudación"), "{txt3}");
+    }
+
+    #[test]
+    fn la_vista_de_texto_no_aade_pantalla_al_cierre() {
+        // El renderer de texto responde None: su resumen ya se imprimió y su
+        // flujo de teclas (los tests scripted heredados de 0.7.0) no cambia.
+        struct SoloTexto;
+        impl View for SoloTexto {
+            fn show_screen(&mut self, _t: &str, _l: &[String]) {}
+            fn with_plain(&mut self, f: &mut dyn FnMut(&mut dyn View)) {
+                f(self)
+            }
+        }
+        let mut v = SoloTexto;
+        assert_eq!(v.show_cierre(&cierre_lines(None, false)), None);
     }
 
     #[test]

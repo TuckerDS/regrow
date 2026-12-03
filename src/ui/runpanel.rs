@@ -22,7 +22,7 @@ use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use crate::engine::{Cell, EngineStats, GRID_CELLS};
 use crate::menucore::app::{PasadaVista, PostPasada};
 use crate::{
-    panel_install, panel_remove, PanelBridge, PanelMsg, PanelTick, PANEL_REFRESCO_MS,
+    panel_install, panel_remove, PanelBridge, PanelFin, PanelMsg, PanelTick, PANEL_REFRESCO_MS,
 };
 
 use super::layout;
@@ -338,6 +338,44 @@ pub fn stats_lines(est: &EstadoPanel, cuerpo: usize, usable: usize, rango: (u32,
     v
 }
 
+/// Filas de resumen para el cierre: los contadores con los que el motor cerró
+/// la pasada (los MISMOS que usó su resumen impreso), sin reinterpretarlos.
+pub fn resumen_lines(fin: &PanelFin) -> Vec<String> {
+    let s = &fin.totals;
+    let mut v = vec![format!(
+        "inspeccionados {} · dañados detectados {} · recuperados {}",
+        s.scanned,
+        s.bad + s.recovered,
+        s.recovered
+    )];
+    if s.regenerated_ok > 0 {
+        v.push(format!("sectores reescritos: {}", s.regenerated_ok));
+    }
+    if s.backed_up > 0 {
+        v.push(format!("respaldados antes de reescribir: {}", s.backed_up));
+    }
+    if s.data_lost > 0 {
+        v.push(format!("ilegibles reescritos con ceros: {}", s.data_lost));
+    }
+    if s.delays > 0 || s.slow1 + s.slow2 + s.slow3 > 0 {
+        v.push(format!(
+            "lentos T1 {} T2 {} T3 {} · retardos {}",
+            s.slow1, s.slow2, s.slow3, s.delays
+        ));
+    }
+    if s.marginal > 0 || s.write_fail > 0 {
+        v.push(format!(
+            "battery: marginales {} · escritura mala {}",
+            s.marginal, s.write_fail
+        ));
+    }
+    v.push(format!(
+        "durabilidad: {} descargas ({} ms de coste medido)",
+        s.sync_writes, s.sync_ms
+    ));
+    v
+}
+
 /// Qué se está mostrando mientras la pasada vive.
 enum Vista {
     Ejecucion,
@@ -389,6 +427,7 @@ pub fn run_pass(
     });
 
     let mut est = EstadoPanel::default();
+    let mut fin: Option<PanelFin> = None;
     let mut post = PostPasada::Ninguna;
     let mut vista = Vista::Ejecucion;
     let cadencia = Duration::from_millis(PANEL_REFRESCO_MS);
@@ -401,6 +440,7 @@ pub fn run_pass(
             match msg {
                 PanelMsg::Tick(t) => est.tick = Some(t),
                 PanelMsg::Line(l) => est.notes.push(l),
+                PanelMsg::Fin(f) => fin = Some(f),
             }
         }
         // 2) pintar la pantalla que corresponda, con las medidas REALES del
@@ -522,6 +562,7 @@ pub fn run_pass(
                 match msg {
                     PanelMsg::Tick(t) => est.tick = Some(t),
                     PanelMsg::Line(l) => est.notes.push(l),
+                    PanelMsg::Fin(f) => fin = Some(f),
                 }
             }
             if nuevos == 0 {
@@ -530,9 +571,11 @@ pub fn run_pass(
         }
     }
     let code = handle.join().unwrap_or_else(|_| ExitCode::from(1));
+    let resumen = fin.as_ref().map(resumen_lines).unwrap_or_default();
     PasadaVista {
         code,
         notas: est.notes,
+        resumen,
         post,
     }
 }
