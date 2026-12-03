@@ -130,200 +130,20 @@ pub struct CommonOpts {
 }
 
 fn usage() -> ! {
-    eprintln!(
-        "uso: regrow                    abre el menú interactivo (arranque pelado)\n\
-         \x20 regrow <scan|repair|refresh|regenerate|testwrite|prescan|speedtest> <imagen> [opciones]\n\
-         \x20 regrow <…> --raw N [opciones]\n\
-         \x20 regrow <…> --dev PATH [opciones]\n\
-         \x20 regrow smart --raw N | --dev PATH\n\
-         \x20 regrow selftest <status|short|long|conveyance|abort> --raw N | --dev PATH\n\
-         \x20 regrow sanitize <block-erase|block-erase-enhanced|crypto-erase|overwrite> --raw N | --dev PATH\n\
-         \x20                    saneado completo del medio físico, DELEGADO a las herramientas\n\
-         \x20                    del sistema (puede tardar horas; irreversible). Exige\n\
-         \x20                    --allow-data-loss y segunda confirmación: escribir SANEAR\n\
-         \x20                    cuando se pida, o --yes en uso no interactivo. Jamás sobre\n\
-         \x20                    un disco montado. En macOS/Windows documenta la delegación.\n\
-         \x20 regrow clone --from PATH --raw N | --dev PATH [opciones]\n\
-         \x20                    clonar sector a sector (forma ddrescue): el origen (--from, imagen\n\
-         \x20                    .raw o nodo crudo) se copia al DESTINO crudo con las fases y el\n\
-         \x20                    mapfile reanudable del rescate. irreversible sobre el destino:\n\
-         \x20                    exige --allow-data-loss + --no-backup (sin sidecar en un disco)\n\
-         \x20                    + segunda confirmación (escribir CLONAR, o --yes). Nunca sobre el\n\
-         \x20                    mismo disco ni sobre uno montado. --verify aquí relee y\n\
-         \x20                    contrastea lo escrito; --resume reanuda por el mapa.\n\
-         \x20 regrow rescue <imagen-destino> --raw N | --dev PATH [opciones]\n\
-         \x20 regrow surfmap --id N [--log-dir D] [--sectors N] [--cells N] [--out F]\n\
-         \x20 regrow maps <status|done|diff|merge|invert|complete|retype|shift|annotate|dfxml|list|from-list|import|export>\n\
-         \x20                    operaciones entre mapfiles que nunca tocan discos ni imágenes:\n\
-         \x20                    fusionar lo terminado de dos pasadas (--mode or|and|xor),\n\
-         \x20                    contrastar mapas (diff; sale 1 si difieren), resumen (status),\n\
-         \x20                    test de rescate completo (done; sale 0 si está todo),\n\
-         \x20                    anotar un mapa como texto comentado (annotate), y\n\
-         \x20                    importar/exportar listas estilo badblocks y bitmaps.\n\
-         \x20                    `regrow maps` a secas describe cada orden.\n\
-         \x20 regrow fs <status|ls|report> <imagen|--raw N|--dev PATH> [--map M] [--partition N]\n\
-         \x20                    capa lógica de SOLO LECTURA: firmas y layout (MBR/GPT,\n\
-         \x20                    NTFS/FAT32) con estado según el mapa, listado de la $MFT sin\n\
-         \x20                    montar, e informe JSONL de los metadatos que mueren en cada\n\
-         \x20                    tramo pendiente. Nunca escribe en medios ni imágenes.\n\
-         \x20                    `regrow fs` a secas describe cada orden.\n\
-         \x20 regrow recover <imagen> --map M --out DIR [--partition N] [--carve off|auto|full]\n\
-         \x20                    [--where A-B[,C-D]] [--sigs F] [--jobs N] [--manifest F] [--dfxml F]\n\
-         \x20                    reconstrucción forense guiada por metadatos (NTFS y FAT32) con\n\
-         \x20                    tallado por firmas como último recurso: lee imagen y\n\
-         \x20                    mapa; escribe SOLO bajo --out, con tamaño preservado, huecos\n\
-         \x20                    declarados, manifiesto JSONL y DFXML con IDs estables por\n\
-         \x20                    objeto. Jamás escribe en la imagen ni en el mapa; abortable\n\
-         \x20                    limpio y reanudable. `regrow recover` a secas describe la orden.\n\
-         \x20 regrow menu [imagen|--raw N|--dev PATH] [opciones]\n\
-         \x20 --start N          primer sector (def 0)\n\
-         \x20 --end N            último sector exclusivo (def: total)\n\
-         \x20 --id N             identificador de registros DISK n (def: N de --raw, si no 1)\n\
-         \x20 --log-dir D        directorio de registros (def diskstats)\n\
-         \x20 --merge            fusionar con el DISKn.LOG existente\n\
-         \x20 --no-log           no escribir registros\n\
-         \x20 --delay-ms N       umbral de retardo (banda T4) en ms (def 200)\n\
-         \x20 --latency a,b,c,d  bandas de latencia en ms, estrictamente crecientes\n\
-         \x20                    (def 5,20,50,200); 'off' desactiva la clasificación\n\
-         \x20                    (los retardos solo cuentan, sin flag en el log)\n\
-         \x20 --backup DIR       respaldar en DIR/DISKn.bak.raw el contenido de los\n\
-         \x20                    sectores problemáticos antes de reescribirlos\n\
-         \x20 --allow-data-loss  escribir ceros sobre ilegibles para forzar su\n\
-         \x20                    reasignación por el firmware (destructivo; por defecto NO)\n\
-         \x20 --prescan          habilitar explícitamente el barrido bulk previo\n\
-         \x20                    en repair/refresh (en scan viene activado por defecto)\n\
-         \x20 --bulk N           sectores por bloque de barrido bulk: 128, 256, 512\n\
-         \x20                    o 1024 (def 1024 = 512 KiB); un bloque damnificado\n\
-         \x20                    se degrada a sub-bloques de 128, que son los únicos\n\
-         \x20                    aislados sector a sector\n\
-         \x20 --no-prescan       desactiva en scan el barrido bulk previo (por\n\
-         \x20                    defecto viene activado)\n\
-         \x20 --no-prefetch      barrido bulk sin hebra lectora anticipada. La hebra\n\
-         \x20                    lee el bloque siguiente por su cuenta y cronometra\n\
-         \x20                    cada lectura en el medio; con --verify queda\n\
-         \x20                    desactivada siempre\n\
-         \x20 --jobs N           escaneo continuo en paralelo sobre medio SÓLIDO\n\
-         \x20                    detectado (SSD/NVMe): N hebras sobre tramos contiguos\n\
-         \x20                    alineados al bloque bulk (techo 4; sin flag el motor usa 2).\n\
-         \x20                    El checkpoint avanza solo por el prefijo común a todas las\n\
-         \x20                    hebras. En mecánico o medio sin confirmar se rechaza:\n\
-         \x20                    varias hebras solo disputan el cabezal. Fuera del escaneo\n\
-         \x20                    continuo (bisturí u otros modos) la pasada es mono-hilo\n\
-         \x20                    y se avisa\n\
-         \x20 --verify           (prescan/speedtest) comprobar sectores sin transferir\n\
-         \x20                    su contenido (lectura de verificación del firmware).\n\
-         \x20                    Requiere nodo de disco ENTERO y soporte de la punta;\n\
-         \x20                    si el medio no lo expone degrada a lecturas normales\n\
-         \x20                    (nunca marca eso como sector dañado)\n\
-         \x20 --timeout S        plazo en segundos de cada comando directo (def 30)\n\
-         \x20 --seek             (speedtest) modo sondeo de posicionamiento: 256 lecturas de un\n\
-         \x20                    sector en posiciones aleatorias del rango, cronometradas una a\n\
-         \x20                    una (media/mediana/p95 en ms; posiciones reproducibles). Solo\n\
-         \x20                    lectura; muestra la rotación del medio desde SMART cuando está\n\
-         \x20                    disponible.\n\
-         \x20 --resume           retomar la pasada interrumpida desde DISKn.state\n\
-         \x20                    (en el menú se ofrece solo si la unidad tiene una)\n\
-         \x20 --max-temp C       pausar la pasada (scan/repair/refresh/rescue) si el disco\n\
-         \x20                    supera C °C (usa smartctl)\n\
-         \x20 --ssd-wear-ok      permitir regenerate sobre medio sólido (SSD/NVMe):\n\
-         \x20                    reescribir páginas sanas desgasta la NAND sin beneficio\n\
-         \x20 --sync L           durabilidad de las escrituras: off | checkpoint |\n\
-         \x20                    every | sector. `every` descarga tras cada escritura\n\
-         \x20                    en la unidad natural de la fase: sector en los modos\n\
-         \x20                    quirúrgicos, bloque de 256 sectores en regenerate.\n\
-         \x20                    `sector` descarga tras cada sector físico, incluso\n\
-         \x20                    dentro de un bloque: máxima presión remapeante, y\n\
-         \x20                    apaga la escritura bulk. Default: every en\n\
-         \x20                    repair/refresh/regenerate/testwrite sobre medio;\n\
-         \x20                    checkpoint en rescue (descarga SIEMPRE antes de\n\
-         \x20                    comitar el mapfile)\n\
-         \x20 --compare L        comparar antes de escribir: off | on | auto.\n\
-         \x20                    Auto (default): ON solo en refresh/regenerate\n\
-         \x20                    sobre medio sólido detectado; OFF en repair\n\
-         \x20                    (escribir es el objetivo) y en la battery\n\
-         \x20 testwrite          battery multi-patrón (00/AA/55/FF + restauración verificada):\n\
-         \x20                    quirúrgica con --import-map (exige --backup o --allow-data-loss);\n\
-         \x20                    en rango completo exige --backup o --allow-data-loss; nunca sobre\n\
-         \x20                    un dispositivo montado. Flags nuevos: W escritura mala, M marginal\n\
-         \x20 --block N          (rescue) sectores por bloque de la fase directa (def 128 = 64 KiB)\n\
-         \x20 --retry N          (rescue) tentativas por sector fallido en el rascado (def 3)\n\
-         \x20 --retry-wait S     (rescue) segundos de descanso tras un fallo LABORIOSO\n\
-         \x20                    (el medio tardó 1 s o más en fallar): el cabezal agradece\n\
-         \x20                    pausar (def 2; 0 = sin pausas). Un error inmediato del\n\
-         \x20                    firmware no provoca pausa: dormir tras cada bloque muerto\n\
-         \x20                    solo añade horas sin proteger nada\n\
-         \x20 --backup-file R    (rescue) sidecar donde respaldar cada sector antes de\n\
-         \x20                    sobrescribirlo (def: <imagen>.respaldo)\n\
-         \x20 --no-backup        (rescue) desactivar el respaldo — no recomendado\n\
-         \x20 --rate-limit B     (rescue) techo de bytes/s copiados a la imagen (sufijos\n\
-         \x20                    K/M; 'off'); al superarlo duerme hasta cerrar la ventana —\n\
-         \x20                    para convivir con una máquina en producción\n\
-         \x20 --min-read-rate N  (rescue) en la fase directa, un bloque que se lea más\n\
-         \x20                    despacio de N bytes/s (o 'auto' = décima parte del ritmo\n\
-         \x20                    medio) NO se copia en ese momento: queda pendiente y lo\n\
-         \x20                    retrabajan las fases lentas, que aceptan lecturas lentas\n\
-         \x20 --max-error-rate B (rescue) detener con el mapfile guardado si los intentos\n\
-         \x20                    fallidos superan B bytes/s sostenidos\n\
-         \x20 --requeue          (rescue) al reanudar, los tramos que el mapa daba por\n\
-         \x20                    agotados vuelven a pendientes para otra pasada entera\n\
-         \x20 --preview [N]      (rescue) avanzar en pantalla (1..32 líneas, def 3) el\n\
-         \x20                    hex+ASCII del último sector leído bien\n\
-         \x20 --log-rates RUTA   (rescue) registrar el ritmo en un archivo: una línea\n\
-         \x20                    por estado, columnas numéricas aptas para gráficas\n\
-         \x20 --generate-map     (rescue) herencias de dd (estilo -G): deducir el mapa de la\n\
-         \x20                    imagen destino existente — todo-cero = pendiente (se relee del\n\
-         \x20                    origen), no-cero = bueno (no se releerá). Exige imagen existente;\n\
-         \x20                    no combina con --resume ni --import-map\n\
-         \x20 --skip-adaptive    (rescue/clone) salto adaptativo (estilo -K): tras 4 bloques\n\
-         \x20                    fallidos seguidos la fase directa salta distancias crecientes\n\
-         \x20                    en vez de martillar el clúster; lo saltado lo retrabajan las\n\
-         \x20                    fases lentas\n\
-         \x20 --no-reverse       (rescue) desactivar la pasada inversa final\n\
-         \x20 --map F            mapfile propio: en rescue el de la imagen\n\
-          \x20                    destino (def: <imagen-destino>.map); en las pasadas\n\
-          \x20                    con --import-map, el mapa de resultados\n\
-          \x20                    (def: <mapfile-ajeno>.regrow.map)\n\
-         \x20 --export-map F     (rescue) exportar además el mapa en texto compatible\n\
-         \x20 --import-map F     (rescue) continuar desde un mapfile de texto ajeno\n\
-         \x20                    (rescue: la ruta posicional es la IMAGEN DESTINO sparse;\n\
-         \x20                    el origen es SIEMPRE --raw/--dev; --resume retoma no linealmente)\n\
-          \x20                    (scan/repair/refresh/regenerate/testwrite) PASADA QUIRÚRGICA: la\n\
-          \x20                    pasada recorre SOLO los tramos que ese mapa deja\n\
-          \x20                    pendientes (lo bueno no se lee ni se escribe) y anota lo\n\
-          \x20                    reparado en --map; los tramos quedan en DISKn.ranges y\n\
-          \x20                    --resume los retoma sin volver a dar el mapfile\n\
-         \x20 --from PATH        (clone) origen del clonado: imagen .raw o nodo de dispositivo\n\
-         \x20 --fill-from F      (rescue) modo relleno: completar los huecos pendientes de la\n\
-         \x20                    imagen desde una SEGUNDA COPIA del origen (donante, archivo).\n\
-         \x20                    No necesita --raw/--dev; los `+` de la imagen jamás se tocan;\n\
-         \x20                    sin --donor-map no se escriben sectores todo-cero del donante\n\
-         \x20 --donor-map F      (rescue/fill) mapfile del donante (propio o texto estilo\n\
-         \x20                    ddrescue): solo se copia lo que su mapa marca como bueno\n\
-         \x20 --allow-zeros      (rescue/fill) copiar también los sectores todo-cero del donante\n\
-         \x20 --sectors N        (surfmap) dominio del mapa; si falta, se toma del DISKn.state\n\
-         \x20 --cells N          (surfmap) resolución 16..8192 (def 1024)\n\
-         \x20 --raw N            unidad crudo nativa (root/admin requerido)\n\
-         \x20 --dev PATH         ruta explícita de dispositivo crudo\n\
-         \x20 --lang es|en        idioma de los textos de interfaz (por defecto: en;\n\
-         \x20                    locale es-* del sistema también lo activa)\n\
-         \x20 --version          versión y licencia\n\
-         \x20 En menú, --start/--end fijan el rango sin preguntar; si no, se pregunta en cada pasada.\n\
-         \x20 ReGrow © 2026 TuckerDS — software libre bajo licencia GPL-3.0-or-later,\n\
-         \x20 sin garantía de uso (ver LICENSE)."
-    );
+    eprintln!("{}", textos::t("usage"));
     std::process::exit(2)
 }
 
 fn take_num(args: &[String], i: &mut usize, name: &str) -> u64 {
     *i += 1;
     if *i >= args.len() {
-        eprintln!("error: {name} necesita valor");
+        eprintln!("{}", textos::tf("opt_needs_value", &[&(name)]));
         std::process::exit(2);
     }
     match args[*i].parse::<u64>() {
         Ok(v) => v,
         Err(_) => {
-            eprintln!("error: valor inválido para {name}: {}", args[*i]);
+            eprintln!("{}", textos::tf("opt_invalid_value", &[&(name), &(args[*i])]));
             std::process::exit(2);
         }
     }
@@ -332,7 +152,7 @@ fn take_num(args: &[String], i: &mut usize, name: &str) -> u64 {
 fn take_path(args: &[String], i: &mut usize, name: &str) -> PathBuf {
     *i += 1;
     if *i >= args.len() {
-        eprintln!("error: {name} necesita valor");
+        eprintln!("{}", textos::tf("opt_needs_value", &[&(name)]));
         std::process::exit(2);
     }
     PathBuf::from(&args[*i])
@@ -342,7 +162,7 @@ fn take_path(args: &[String], i: &mut usize, name: &str) -> PathBuf {
 fn take_word(args: &[String], i: &mut usize, name: &str) -> String {
     *i += 1;
     if *i >= args.len() {
-        eprintln!("error: {name} necesita valor");
+        eprintln!("{}", textos::tf("opt_needs_value", &[&(name)]));
         std::process::exit(2);
     }
     args[*i].clone()
@@ -362,7 +182,7 @@ fn parse_rate_str(name: &str, v: &str) -> Option<u64> {
     match num.parse::<u64>() {
         Ok(x) if x > 0 => Some(x.saturating_mul(mul)),
         _ => {
-            eprintln!("error: valor inválido para {name}: {v} (bytes/s, sufijos K o M, u 'off')");
+            eprintln!("{}", textos::tf("opt_invalid_value_rate", &[&(name), &(v)]));
             std::process::exit(2);
         }
     }
@@ -371,7 +191,7 @@ fn parse_rate_str(name: &str, v: &str) -> Option<u64> {
 fn take_rate(args: &[String], i: &mut usize, name: &str) -> Option<u64> {
     *i += 1;
     if *i >= args.len() {
-        eprintln!("error: {name} necesita valor");
+        eprintln!("{}", textos::tf("opt_needs_value", &[&(name)]));
         std::process::exit(2);
     }
     parse_rate_str(name, &args[*i])
@@ -381,7 +201,7 @@ fn take_rate(args: &[String], i: &mut usize, name: &str) -> Option<u64> {
 fn take_min_rate(args: &[String], i: &mut usize) -> rescue::MinRate {
     *i += 1;
     if *i >= args.len() {
-        eprintln!("error: --min-read-rate necesita valor ('auto', bytes/s con sufijos K/M, u 'off')");
+        eprintln!("{}", textos::t("min_read_needs_value"));
         std::process::exit(2);
     }
     let v = args[*i].trim().to_lowercase();
@@ -398,7 +218,7 @@ fn take_min_rate(args: &[String], i: &mut usize) -> rescue::MinRate {
 /// (`--preview`), con el estilo del `-P` de ddrescue.
 fn hex_preview(lba: u64, data: &[u8], lines: usize) -> String {
     let lines = lines.clamp(1, 32);
-    let mut s = format!("  visto en el sector {lba}:\n");
+    let mut s = textos::tf("hex_seen_at", &[&(lba)]);
     for (k, chunk) in data.chunks(16).take(lines).enumerate() {
         let hex: Vec<String> = chunk.iter().map(|b| format!("{b:02x}")).collect();
         let ascii: String = chunk
@@ -413,9 +233,7 @@ fn hex_preview(lba: u64, data: &[u8], lines: usize) -> String {
 /// `--latency a,b,c,d`: umbrales de las bandas T1..T4 en ms, estrictamente
 /// crecientes; `off` desactiva la clasificación (los retardos solo cuentan).
 fn latency_error(v: &str) -> ! {
-    eprintln!(
-        "error: --latency necesita cuatro umbrales en ms estrictamente crecientes (p. ej. 5,20,50,200) o 'off': {v}"
-    );
+    eprintln!("{}", textos::tf("latency_needs_four", &[&(v)]));
     std::process::exit(2)
 }
 
@@ -433,7 +251,7 @@ fn bulk_value(n: u64) -> Option<usize> {
 fn take_sync(args: &[String], i: &mut usize) -> SyncLevel {
     *i += 1;
     if *i >= args.len() {
-        eprintln!("error: --sync necesita valor (off|checkpoint|every|sector)");
+        eprintln!("{}", textos::t("sync_needs_value"));
         std::process::exit(2);
     }
     sync_value(&args[*i])
@@ -443,7 +261,7 @@ fn sync_value(raw: &str) -> SyncLevel {
     match SyncLevel::parse(raw) {
         Some(v) => v,
         None => {
-            eprintln!("error: valor inválido para --sync: {raw} (off|checkpoint|every|sector)");
+            eprintln!("{}", textos::tf("sync_invalid", &[&(raw)]));
             std::process::exit(2);
         }
     }
@@ -454,7 +272,7 @@ fn sync_value(raw: &str) -> SyncLevel {
 fn take_compare(args: &[String], i: &mut usize) -> Option<bool> {
     *i += 1;
     if *i >= args.len() {
-        eprintln!("error: --compare necesita valor (off|on|auto)");
+        eprintln!("{}", textos::t("compare_needs_value"));
         std::process::exit(2);
     }
     compare_value(&args[*i])
@@ -466,7 +284,7 @@ fn compare_value(raw: &str) -> Option<bool> {
         "off" => Some(false),
         "auto" => None,
         _ => {
-            eprintln!("error: valor inválido para --compare: {raw} (off|on|auto)");
+            eprintln!("{}", textos::tf("compare_invalid", &[&(raw)]));
             std::process::exit(2);
         }
     }
@@ -475,7 +293,7 @@ fn compare_value(raw: &str) -> Option<bool> {
 fn take_latency(args: &[String], i: &mut usize) -> Option<[u64; 4]> {
     *i += 1;
     if *i >= args.len() {
-        latency_error("(falta el valor)");
+        latency_error(&textos::t("lat_missing_value"));
     }
     let v = args[*i].trim();
     if v.eq_ignore_ascii_case("off") {
@@ -587,9 +405,7 @@ pub(crate) fn parse_common(args: &[String]) -> CommonOpts {
                 match bulk_value(n) {
                     Some(v) => o.bulk = Some(v),
                     None => {
-                        eprintln!(
-                            "error: --bulk admite 128, 256, 512 o 1024 sectores (no {n}); el aislamiento junto al problema usa siempre 128"
-                        );
+                        eprintln!("{}", textos::tf("bulk_invalid", &[&(n)]));
                         std::process::exit(2);
                     }
                 }
@@ -598,7 +414,7 @@ pub(crate) fn parse_common(args: &[String]) -> CommonOpts {
             "--jobs" => {
                 let n = take_num(args, &mut i, "--jobs");
                 if n == 0 {
-                    eprintln!("error: --jobs requiere N ≥ 1 (usa 1 para forzar mono-hilo)");
+                    eprintln!("{}", textos::t("jobs_needs_n"));
                     std::process::exit(2);
                 }
                 o.jobs = Some(n.min(u32::MAX as u64) as usize);
@@ -651,17 +467,20 @@ pub(crate) fn parse_common(args: &[String]) -> CommonOpts {
                 let v = take_word(args, &mut i, "--lang");
                 match textos::parse_lang(&v) {
                     Some(l) => {
+                        // El override global solo se aplica en la CLI real;
+                        // en tests queda solo en CommonOpts (sin efecto global).
+                        #[cfg(not(test))]
                         textos::set_override(l);
                         o.lang = Some(l);
                     }
                     None => {
-                        eprintln!("{}", textos::tf("lang_err", &[("{x}", v.as_str())]));
+                        eprintln!("{}", textos::tf("lang_err", &[&v.as_str()]));
                         usage();
                     }
                 }
             }
             other => {
-                eprintln!("error: opción desconocida {other}");
+                eprintln!("{}", textos::tf("opt_unknown", &[&(other)]));
                 usage();
             }
         }
@@ -673,10 +492,7 @@ pub(crate) fn parse_common(args: &[String]) -> CommonOpts {
     if let Some(b) = o.bands {
         if delay_given {
             if o.delay_ms <= b[2] {
-                eprintln!(
-                    "error: --delay-ms {} debe superar la banda T3 ({} ms); sube el retardo, ajusta las bandas con --latency o desactiva la clasificación con --latency off",
-                    o.delay_ms, b[2]
-                );
+                eprintln!("{}", textos::tf("delay_below_t3", &[&(o.delay_ms), &(b[2])]));
                 std::process::exit(2);
             }
             o.bands = Some([b[0], b[1], b[2], o.delay_ms]);
@@ -696,11 +512,11 @@ pub(crate) fn parse_common(args: &[String]) -> CommonOpts {
 
 /// Nota de permisos solo cuando el error es de permiso (no para fallos de
 /// ioctl/medio, que ya traen su propia causa).
-fn perm_note(e: &std::io::Error) -> &'static str {
+fn perm_note(e: &std::io::Error) -> String {
     if e.kind() == std::io::ErrorKind::PermissionDenied {
-        " (se requiere root/administrador)"
+        textos::t("perm_root")
     } else {
-        ""
+        String::new()
     }
 }
 
@@ -716,7 +532,7 @@ pub(crate) fn open_target(
         return match RawDisk::open(Path::new(&name), write) {
             Ok(s) => Ok((name.clone(), Some(PathBuf::from(&name)), Box::new(s))),
             Err(e) => Err((
-                format!("error abriendo {name}: {e}{}", perm_note(&e)),
+                textos::tf("open_err_named", &[&(name), &(e), &(perm_note(&e))]),
                 ExitCode::from(1),
             )),
         };
@@ -725,11 +541,7 @@ pub(crate) fn open_target(
         return match RawDisk::open(p, write) {
             Ok(s) => Ok((p.display().to_string(), Some(p.clone()), Box::new(s))),
             Err(e) => Err((
-                format!(
-                    "error abriendo {}: {e}{}",
-                    p.display(),
-                    perm_note(&e)
-                ),
+                textos::tf("open_err_path_note", &[&(p.display()), &(e), &(perm_note(&e))]),
                 ExitCode::from(1),
             )),
         };
@@ -742,10 +554,10 @@ pub(crate) fn open_target(
         };
         return match opened {
             Ok(s) => Ok((p.display().to_string(), None, Box::new(s))),
-            Err(e) => Err((format!("error abriendo {}: {e}", p.display()), ExitCode::from(2))),
+            Err(e) => Err((textos::tf("open_err_path", &[&(p.display()), &(e)]), ExitCode::from(2))),
         };
     }
-    Err(("error: falta la imagen o --raw/--dev".into(), ExitCode::from(2)))
+    Err((textos::t("needs_image_or_raw"), ExitCode::from(2)))
 }
 
 /// Fábrica de lectores independientes para el escaneo paralelo: reabre el
@@ -770,7 +582,7 @@ fn parallel_opener(
         if let Some(p) = &image {
             return FileImage::open_ro(p).map(|s| Box::new(s) as Box<dyn SectorSource>);
         }
-        Err(std::io::Error::other("sin objetivo que escanear"))
+        Err(std::io::Error::other(textos::t("no_scan_target")))
     }
 }
 
@@ -779,7 +591,7 @@ fn resolve_range(src: &dyn SectorSource, o: &CommonOpts) -> Result<(u32, u32), E
     let total32 = total.min(u32::MAX as u64) as u32;
     let end = o.end.unwrap_or(total32).min(total32);
     if o.start >= end {
-        eprintln!("error: rango vacío (start={} end={end}, total={total})", o.start);
+        eprintln!("{}", textos::tf("range_empty", &[&(o.start), &(end), &(total)]));
         return Err(ExitCode::from(1));
     }
     Ok((o.start, end))
@@ -832,19 +644,17 @@ pub(crate) fn ata_forensics_lines(src: &dyn SectorSource, compacto: bool) -> Vec
         return Vec::new();
     };
     let id = &f.identity;
-    let model = if id.model.is_empty() { "desconocido" } else { &id.model };
+    let unk = textos::t("ata_unknown");
+    let model = if id.model.is_empty() { unk.clone() } else { id.model.clone() };
     let user = crate::ata::user_sectors(id);
     let nat_total = f.native_max.map(|m| m + 1);
     let hpa_txt = match (nat_total, user, f.hpa_active) {
-        (Some(n), Some(u), Some(true)) => format!(
-            "¡HPA ACTIVO! el medio atiende hasta {n} pero expone {u} ({} sectores ocultos)",
-            f.hpa_hidden.unwrap_or(0)
-        ),
-        (Some(n), Some(u), _) => format!("user {u} sectores / nativo {n} sectores"),
-        (Some(n), None, Some(true)) => format!("nativo {n} sectores (área user no declarada)"),
-        (Some(n), None, _) => format!("nativo {n} sectores"),
-        (None, Some(u), _) => format!("user {u} sectores / máximo nativo no reportado"),
-        (None, None, _) => String::from("capacidades no reportadas"),
+        (Some(n), Some(u), Some(true)) => textos::tf("hpa_active", &[&(n), &(u), &(f.hpa_hidden.unwrap_or(0))]),
+        (Some(n), Some(u), _) => textos::tf("hpa_user_native", &[&(u), &(n)]),
+        (Some(n), None, Some(true)) => textos::tf("hpa_native_undeclared", &[&(n)]),
+        (Some(n), None, _) => textos::tf("hpa_native", &[&(n)]),
+        (None, Some(u), _) => textos::tf("hpa_user_max_undeclared", &[&(u)]),
+        (None, None, _) => textos::t("hpa_none"),
     };
     let mut feats: Vec<&str> = Vec::new();
     if id.hpa_supported {
@@ -860,32 +670,21 @@ pub(crate) fn ata_forensics_lines(src: &dyn SectorSource, compacto: bool) -> Vec
         feats.push("APM");
     }
     if compacto {
-        return vec![format!(
-            "forense ATA (solo lectura): {model} · {hpa_txt}{}",
-            if feats.is_empty() {
+        return vec![textos::tf("ata_forensic", &[&(model), &(hpa_txt), &(if feats.is_empty() {
                 String::new()
             } else {
-                format!(" · conjuntos {}", feats.join("/"))
-            }
-        )];
+                textos::tf("ata_sets", &[&(feats.join("/"))])
+            })])];
     }
-    let mut out = vec![format!(
-        "identificación ATA directa: modelo={} firmware={}",
-        model,
-        if id.firmware.is_empty() { "desconocido" } else { &id.firmware }
-    )];
-    out.push(format!("  capacidad: {hpa_txt}"));
+    let mut out = vec![textos::tf("ata_ident", &[&(model), &(if id.firmware.is_empty() { unk.clone() } else { id.firmware.clone() })])];
+    out.push(textos::tf("ata_capacity", &[&(hpa_txt)]));
     if !feats.is_empty() {
-        out.push(format!("  conjuntos de características declarados: {}", feats.join(", ")));
+        out.push(textos::tf("ata_sets_list", &[&(feats.join(", "))]));
     }
     if let Some(a) = id.aam_recommended {
-        out.push(format!(
-            "  nivel acústico recomendado por el fabricante: {a} (regrow NO ajusta AAM/APM: eso lo delega a smartctl)"
-        ));
+        out.push(textos::tf("ata_acoustic", &[&(a)]));
     }
-    out.push(String::from(
-        "  regrow no modifica HPA/DCO ni el configuration overlay: forense puro de lectura",
-    ));
+    out.push(textos::t("ata_note_readonly"));
     out
 }
 
@@ -910,7 +709,7 @@ pub(crate) fn cli_smart(args: &[String]) -> ExitCode {
         }
     };
     let Some(dev) = dev else {
-        eprintln!("error: smart requiere un dispositivo (--raw/--dev), no una imagen");
+        eprintln!("{}", textos::t("smart_needs_device"));
         return ExitCode::from(2);
     };
     let smart_ok = match smart_query(&dev) {
@@ -919,7 +718,7 @@ pub(crate) fn cli_smart(args: &[String]) -> ExitCode {
             true
         }
         Err(e) => {
-            eprintln!("error consultando SMART de {}: {e}", dev.display());
+            eprintln!("{}", textos::tf("smart_query_err", &[&(dev.display()), &(e)]));
             false
         }
     };
@@ -929,10 +728,7 @@ pub(crate) fn cli_smart(args: &[String]) -> ExitCode {
             println!("{line}");
         }
     } else if !smart_ok {
-        eprintln!(
-            "y sin SMART tampoco hay paso ATA directo disponible para identificar {}: instale smartctl o use el nodo completo del disco (no una partición).",
-            dev.display()
-        );
+        eprintln!("{}", textos::tf("smart_no_ata", &[&(dev.display())]));
         return ExitCode::from(1);
     }
     ExitCode::SUCCESS
@@ -949,50 +745,50 @@ pub(crate) fn cli_selftest(args: &[String]) -> ExitCode {
         .map(|n| PathBuf::from(RawDisk::native_name(n)))
         .or_else(|| o.dev.clone())
     else {
-        eprintln!("error: selftest requiere un dispositivo (--raw N | --dev PATH), no una imagen");
+        eprintln!("{}", textos::t("selftest_needs_device"));
         return ExitCode::from(2);
     };
     if !smart::smart_available() {
-        eprintln!("error: selftest requiere `smartctl` (paquete smartmontools)");
+        eprintln!("{}", textos::t("selftest_needs_smartctl"));
         return ExitCode::from(1);
     }
     match action.as_str() {
         "status" => match smart::selftest_log(&dev) {
             Ok(entries) => smart::print_selftests(&entries, &dev.display().to_string()),
             Err(e) => {
-                eprintln!("error consultando el registro de self-tests: {e}{}", perm_note(&e));
+                eprintln!("{}", textos::tf("selftest_log_err", &[&(e), &(perm_note(&e))]));
                 return ExitCode::from(1);
             }
         },
         "abort" => match smart::selftest_abort(&dev) {
-            Ok(true) => println!("self-test abortado en {}", dev.display()),
+            Ok(true) => println!("{}", textos::tf("selftest_aborted", &[&(dev.display())])),
             Ok(false) => {
-                println!("smartctl rechazó el abort (¿no hay ninguna prueba en curso?)");
+                println!("{}", textos::t("selftest_abort_rejected"));
                 return ExitCode::from(1);
             }
             Err(e) => {
-                eprintln!("error abortando el self-test: {e}{}", perm_note(&e));
+                eprintln!("{}", textos::tf("selftest_abort_err", &[&(e), &(perm_note(&e))]));
                 return ExitCode::from(1);
             }
         },
         kind => match smart::selftest_start(&dev, kind) {
             Ok((true, text)) => {
-                println!("self-test {kind} iniciado en {}", dev.display());
+                println!("{}", textos::tf("selftest_started", &[&(kind), &(dev.display())]));
                 for l in text.lines().filter(|l| l.contains("Estimated") || l.contains("Duration")).take(2) {
                     println!("  {l}");
                 }
-                println!("  la unidad lo ejecuta sola: no la muevas ni la duermas.");
-                println!("  progreso: regrow selftest status --dev {}", dev.display());
+                println!("{}", textos::t("selftest_solo_note"));
+                println!("{}", textos::tf("selftest_progress_cmd", &[&(dev.display())]));
             }
             Ok((false, text)) => {
-                eprintln!("no se pudo iniciar el self-test {kind}:");
+                eprintln!("{}", textos::tf("selftest_start_failed", &[&(kind)]));
                 for l in text.lines().take(4) {
                     eprintln!("  {l}");
                 }
                 return ExitCode::from(1);
             }
             Err(e) => {
-                eprintln!("error iniciando el self-test: {e}{}", perm_note(&e));
+                eprintln!("{}", textos::tf("selftest_start_err", &[&(e), &(perm_note(&e))]));
                 return ExitCode::from(1);
             }
         },
@@ -1012,9 +808,7 @@ fn cli_sanitize(args: &[String]) -> ExitCode {
             (m.to_string(), args[1..].to_vec())
         }
         _ => {
-            eprintln!(
-                "error: sanitize pide un modo: block-erase | block-erase-enhanced | crypto-erase | overwrite"
-            );
+            eprintln!("{}", textos::t("sanitize_needs_mode"));
             return ExitCode::from(2);
         }
     };
@@ -1023,47 +817,33 @@ fn cli_sanitize(args: &[String]) -> ExitCode {
         (Some(p), _) => p,
         (None, Some(n)) => PathBuf::from(n),
         (None, None) => {
-            eprintln!(
-                "error: sanitize requiere --dev PATH o --raw N (una imagen no se sanea: se borra el archivo)"
-            );
+            eprintln!("{}", textos::t("sanitize_needs_device"));
             return ExitCode::from(2);
         }
     };
     if let Some(mp) = mounted_overlap(&dev) {
-        eprintln!(
-            "Bloqueado: {} participa en el montaje {}: no se sanea un disco en uso. Desmóntalo primero.",
-            dev.display(),
-            mp
-        );
+        eprintln!("{}", textos::tf("sanitize_mounted", &[&(dev.display()), &(mp)]));
         return ExitCode::from(3);
     }
     if !o.allow_data_loss {
-        eprintln!(
-            "Bloqueado: sanitize destruye TODO el contenido del medio físico (tablas de particiones incluidas). Si de verdad quieres hacerlo, añade --allow-data-loss y prepara la segunda confirmación."
-        );
+        eprintln!("{}", textos::t("sanitize_destructive"));
         return ExitCode::from(3);
     }
     if o.yes {
         // Uso no interactivo: la doble autorización son las dos banderas.
-        eprintln!(
-            "sanitize {mode} sobre {}: irreversible, puede tardar horas. --yes + --allow-data-loss aceptados.",
-            dev.display()
-        );
+        eprintln!("{}", textos::tf("sanitize_accepted", &[&(mode), &(dev.display())]));
     } else {
-        println!(
-            "Vas a sanear {} (modo {mode}): irreversible, borra todo el medio físico y puede tardar horas.",
-            dev.display()
-        );
-        println!("Escribe SANEAR y pulsa intro (cualquier otra cosa aborta):");
+        println!("{}", textos::tf("sanitize_warn", &[&(dev.display()), &(mode)]));
+        println!("{}", textos::t("sanitize_word_prompt"));
         let mut line = String::new();
         match std::io::stdin().read_line(&mut line) {
             Ok(0) | Err(_) => {
-                eprintln!("sin terminal no se puede pedir la confirmación tecleada: usa --yes junto con --allow-data-loss.");
+                eprintln!("{}", textos::t("no_terminal_confirm"));
                 return ExitCode::from(3);
             }
-            Ok(_) if line.trim() == "SANEAR" => {}
+            Ok(_) if matches!(line.trim().to_uppercase().as_str(), "SANEAR" | "SANITIZE") => {}
             Ok(_) => {
-                eprintln!("confirmación no recibida: nada se saneó, abortado.");
+                eprintln!("{}", textos::t("sanitize_no_confirm"));
                 return ExitCode::from(3);
             }
         }
@@ -1084,7 +864,7 @@ fn cli_sanitize(args: &[String]) -> ExitCode {
                 "block-erase-enhanced" => "--sanitize-block-erase-enhanced",
                 "crypto-erase" => "--sanitize-crypto-sector",
                 "overwrite" => {
-                    eprintln!("error: el modo overwrite requiere smartctl (hdparm no lo ofrece).");
+                    eprintln!("{}", textos::t("overwrite_needs_smartctl"));
                     return ExitCode::from(2);
                 }
                 _ => unreachable!(),
@@ -1094,29 +874,21 @@ fn cli_sanitize(args: &[String]) -> ExitCode {
                 vec![flag.to_string(), "--yes".to_string(), dev.display().to_string()],
             )
         } else {
-            eprintln!(
-                "error: ni smartctl ni hdparm disponibles: no hay a quién delegar el saneado ATA."
-            );
+            eprintln!("{}", textos::t("no_ata_tool"));
             return ExitCode::from(1);
         };
-        eprintln!(
-            "delegando en {tool} (modo {mode}) sobre {}… no interrumpas el proceso ni duermas la unidad.",
-            dev.display()
-        );
+        eprintln!("{}", textos::tf("sanitize_delegating", &[&(tool), &(mode), &(dev.display())]));
         match std::process::Command::new(&tool).args(&tool_args).status() {
             Ok(st) if st.success() => {
-                println!("saneado delegado a {tool}: completado. Comprueba el resultado con regrow smart --dev {}", dev.display());
+                println!("{}", textos::tf("sanitize_delegated_done", &[&(tool), &(dev.display())]));
                 ExitCode::SUCCESS
             }
             Ok(st) => {
-                eprintln!(
-                    "{tool} terminó con código {}: el saneado NO se completó (¿medio congelado? hay que desbloquearlo antes — eso también queda fuera de regrow).",
-                    st.code().unwrap_or(-1)
-                );
+                eprintln!("{}", textos::tf("sanitize_exit_code", &[&(tool), &(st.code().unwrap_or(-1))]));
                 ExitCode::from(1)
             }
             Err(e) => {
-                eprintln!("no se pudo ejecutar {tool}: {e}{}", perm_note(&e));
+                eprintln!("{}", textos::tf("sanitize_exec_err", &[&(tool), &(e), &(perm_note(&e))]));
                 ExitCode::from(1)
             }
         }
@@ -1124,23 +896,19 @@ fn cli_sanitize(args: &[String]) -> ExitCode {
     #[cfg(target_os = "macos")]
     {
         let _ = (mode, dev);
-        eprintln!(
-            "en macOS el saneado queda delegado a la herramienta del fabricante del medio, o a diskutil secureErase 0 <disco> (una pasada de reescritura aleatoria; no es el mecanismo nativo ATA). regrow no la invoca."
-        );
+        eprintln!("{}", textos::t("sanitize_macos"));
         ExitCode::from(3)
     }
     #[cfg(windows)]
     {
         let _ = (mode, dev);
-        eprintln!(
-            "en Windows el saneado ATA queda delegado a la herramienta del fabricante del medio; regrow no la invoca."
-        );
+        eprintln!("{}", textos::t("sanitize_windows"));
         ExitCode::from(3)
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
         let _ = (mode, dev);
-        eprintln!("este SO no tiene una herramienta delegable de saneado ATA documentada.");
+        eprintln!("{}", textos::t("sanitize_no_os"));
         ExitCode::from(3)
     }
 }
@@ -1150,24 +918,24 @@ fn cli_rescue(o: &CommonOpts) -> ExitCode {
         return cli_fill(o);
     }
     if o.raw.is_none() && o.dev.is_none() {
-        eprintln!("error: rescue necesita un origen crudo (--raw N | --dev PATH); la ruta posicional es la imagen DESTINO");
+        eprintln!("{}", textos::t("rescue_needs_source"));
         return ExitCode::from(2);
     }
     let Some(dest) = o.image.clone() else {
-        eprintln!("error: rescue necesita la imagen destino (ruta posicional antes de las opciones)");
+        eprintln!("{}", textos::t("rescue_needs_image"));
         return ExitCode::from(2);
     };
     if o.generate_map {
         if o.resume {
-            eprintln!("error: --generate-map construye el mapa desde cero: no combina con --resume (elige uno).");
+            eprintln!("{}", textos::t("genmap_vs_resume"));
             return ExitCode::from(2);
         }
         if o.import_map.is_some() {
-            eprintln!("error: --generate-map construye el mapa desde la imagen destino; para un mapa ajeno usa --import-map (elige uno).");
+            eprintln!("{}", textos::t("genmap_vs_import"));
             return ExitCode::from(2);
         }
         if !dest.exists() {
-            eprintln!("error: --generate-map necesita una imagen destino EXISTENTE de la que deducir el mapa (herencias de dd). Para crear la imagen desde cero, omite el flag.");
+            eprintln!("{}", textos::t("genmap_needs_existing"));
             return ExitCode::from(2);
         }
     }
@@ -1182,7 +950,7 @@ fn cli_rescue(o: &CommonOpts) -> ExitCode {
     let total32 = total.min(u32::MAX as u64) as u32;
     let end = o.end.unwrap_or(total32).min(total32);
     if o.start >= end {
-        eprintln!("error: rango vacío (start={} end={end}, total={total})", o.start);
+        eprintln!("{}", textos::tf("range_empty", &[&(o.start), &(end), &(total)]));
         return ExitCode::from(1);
     }
 
@@ -1203,22 +971,15 @@ fn cli_rescue(o: &CommonOpts) -> ExitCode {
         match rescue::generate_map_from_image(&mut img) {
             Ok(m) => {
                 let (g, f, s, u) = m.stats();
-                println!(
-                    "mapa generado desde la imagen destino (estilo -G): {} sectores no-cero declarados buenos (NO se releerán del origen), {} todo-cero quedan pendientes",
-                    g,
-                    f + s + u
-                );
-                println!("aviso: si un cero era dato legítimo se releerá del origen (nada se pierde); si un no-cero era basura de otra herramienta queda preservado como bueno — usa esto solo con imágenes de rescate propias o copias fiables");
+                println!("{}", textos::tf("genmap_result", &[&(g), &(f + s + u)]));
+                println!("{}", textos::t("genmap_warning"));
                 if map_path.exists() {
-                    println!(
-                        "aviso: existe un mapfile en {}; --generate-map lo reconstruye desde la imagen y lo sobrescribirá",
-                        map_path.display()
-                    );
+                    println!("{}", textos::tf("genmap_overwrite", &[&(map_path.display())]));
                 }
                 m
             }
             Err(e) => {
-                eprintln!("error generando el mapa desde la imagen: {e}");
+                eprintln!("{}", textos::tf("genmap_err", &[&(e)]));
                 return ExitCode::from(1);
             }
         }
@@ -1226,11 +987,11 @@ fn cli_rescue(o: &CommonOpts) -> ExitCode {
         match mapfile::MapFile::import_text(imp, total) {
             Ok(m) => {
                 let (g, _, _, _) = m.stats();
-                println!("mapa ajeno importado desde {}: {} sectores ya buenos NO se releerán", imp.display(), g);
+                println!("{}", textos::tf("import_map_good", &[&(imp.display()), &(g)]));
                 m
             }
             Err(e) => {
-                eprintln!("error importando el mapfile: {e}");
+                eprintln!("{}", textos::tf("import_map_err", &[&(e)]));
                 return ExitCode::from(2);
             }
         }
@@ -1239,26 +1000,20 @@ fn cli_rescue(o: &CommonOpts) -> ExitCode {
             match mapfile::MapFile::load(&map_path) {
                 Ok(m) => {
                     if m.sector_count != total {
-                        eprintln!(
-                            "error: el mapfile es de un dominio de {} sectores y el origen tiene {total}",
-                            m.sector_count
-                        );
+                        eprintln!("{}", textos::tf("map_domain_source", &[&(m.sector_count), &(total)]));
                         return ExitCode::from(1);
                     }
                     let (g, _, _, _) = m.stats();
-                    println!("reanudando desde {}: {} sectores buenos preservados", map_path.display(), g);
+                    println!("{}", textos::tf("resume_from_map", &[&(map_path.display()), &(g)]));
                     m
                 }
                 Err(e) => {
-                    eprintln!("error leyendo el mapfile: {e}");
+                    eprintln!("{}", textos::tf("read_map_err", &[&(e)]));
                     return ExitCode::from(1);
                 }
             }
         } else {
-            eprintln!(
-                "aviso: existe un mapfile en {}; IGNORADO (añade --resume para continuarlo). Al terminar será sobrescrito.",
-                map_path.display()
-            );
+            eprintln!("{}", textos::tf("map_ignored", &[&(map_path.display())]));
             mapfile::MapFile::new(total)
         }
     } else {
@@ -1267,17 +1022,9 @@ fn cli_rescue(o: &CommonOpts) -> ExitCode {
 
     if o.requeue {
         let n = map.requeue_scraped();
-        println!(
-            "requeue: {} sectores que el mapa daba por agotados vuelven a pendientes",
-            n
-        );
+        println!("{}", textos::tf("requeue_note", &[&(n)]));
     }
-    println!(
-        "{display}: {total} sectores; rescate [{}..{end}) → {} (mapfile {})",
-        o.start,
-        dest.display(),
-        map_path.display()
-    );
+    println!("{}", textos::tf("rescue_start", &[&(display), &(total), &(o.start), &(end), &(dest.display()), &(map_path.display())]));
     let ropts = rescue::RescueOptions {
         start: o.start as u64,
         end: end as u64,
@@ -1305,14 +1052,11 @@ fn cli_rescue(o: &CommonOpts) -> ExitCode {
         skip_adaptive: o.skip_adaptive,
     };
     match &ropts.backup {
-        Some(p) => println!(
-            "respaldo sector a sector: cada sector de la imagen se guarda en {} ANTES de sobrescribirlo",
-            p.display()
-        ),
-        None => println!("aviso: rescate SIN respaldo sector a sector (--no-backup) — lo pedido por el autor es respaldar siempre"),
+        Some(p) => println!("{}", textos::tf("backup_sector_note", &[&(p.display())])),
+        None => println!("{}", textos::t("no_backup_warn")),
     }
     if o.skip_adaptive {
-        println!("salto adaptativo activado: tras 4 bloques fallidos seguidos la fase directa salta distancias crecientes; lo saltado lo retrabajan las fases lentas (el cabezal deja de martillar el clúster)");
+        println!("{}", textos::t("skip_adaptive_full"));
     }
     let mut rates_log: Option<fs::File> = o.log_rates.as_ref().and_then(|p| {
         match fs::OpenOptions::new().create(true).append(true).open(p) {
@@ -1323,7 +1067,7 @@ fn cli_rescue(o: &CommonOpts) -> ExitCode {
                 Some(f)
             }
             Err(e) => {
-                eprintln!("aviso: no podré escribir el registro de tasas {}: {e}", p.display());
+                eprintln!("{}", textos::tf("rates_log_err", &[&(p.display()), &(e)]));
                 None
             }
         }
@@ -1335,18 +1079,7 @@ fn cli_rescue(o: &CommonOpts) -> ExitCode {
             last_line = Instant::now();
             let rate_kibs =
                 p.copied_bytes as f64 / (t0.elapsed().as_secs().max(1) as f64) / 1024.0;
-            println!(
-                "── [{}] sector {} · buenos {} pendientes {} · bloques {}/{} ok-err · {:.0} KiB/s{} · {}",
-                p.phase.label(),
-                p.cur,
-                p.good,
-                p.pending,
-                p.blocks_ok,
-                p.block_errors,
-                rate_kibs,
-                if p.slow_deferred > 0 { format!(" · lentos {}", p.slow_deferred) } else { String::new() },
-                format_hms(t0.elapsed().as_secs())
-            );
+            println!("{}", textos::tf("rescue_progress", &[&(p.phase.label()), &(p.cur), &(p.good), &(p.pending), &(p.blocks_ok), &(p.block_errors), &format!("{:.0}", rate_kibs), &(if p.slow_deferred > 0 { textos::tf("slow_frag", &[&(p.slow_deferred)]) } else { String::new() }), &(format_hms(t0.elapsed().as_secs()))]));
             if let Some((lba, data)) = &p.preview {
                 print!("{}", hex_preview(*lba, data, o.preview.unwrap_or(3)));
             }
@@ -1368,44 +1101,29 @@ fn cli_rescue(o: &CommonOpts) -> ExitCode {
     }) {
         Ok(r) => r,
         Err(e) => {
-            eprintln!("error durante el rescate: {e}");
+            eprintln!("{}", textos::tf("rescue_err", &[&(e)]));
             if e.kind() == std::io::ErrorKind::Interrupted {
-                eprintln!(
-                    "  el mapa quedó guardado en {}; repite con --resume para continuar",
-                    map_path.display()
-                );
+                eprintln!("{}", textos::tf("map_saved_resume", &[&(map_path.display())]));
             }
             return ExitCode::from(1);
         }
     };
     if let Some(x) = &o.export_map {
         match map.export_text(x) {
-            Ok(()) => println!("mapa de texto exportado a {}", x.display()),
-            Err(e) => eprintln!("aviso: no se pudo exportar el mapa de texto: {e}"),
+            Ok(()) => println!("{}", textos::tf("map_exported", &[&(x.display())])),
+            Err(e) => eprintln!("{}", textos::tf("map_export_err", &[&(e)])),
         }
     }
-    println!("rescate terminado en {}", format_hms(rep.seconds));
-    println!(
-        "  buenos: {}  fallidos (se reintentan con --resume): {}  rascados: {}  sin mapear: {}",
-        rep.good, rep.failed, rep.scraped, rep.untried
-    );
+    println!("{}", textos::tf("rescue_done", &[&(format_hms(rep.seconds))]));
+    println!("{}", textos::tf("rescue_counts", &[&(rep.good), &(rep.failed), &(rep.scraped), &(rep.untried)]));
     if rep.slow_deferred > 0 {
-        println!(
-            "  bloques lentos diferidos por --min-read-rate en la fase directa: {}",
-            rep.slow_deferred
-        );
+        println!("{}", textos::tf("slow_deferred_line", &[&(rep.slow_deferred)]));
     }
     if rep.adaptive_leaps > 0 {
-        println!(
-            "  saltos adaptativos en la fase directa (--skip-adaptive): {}",
-            rep.adaptive_leaps
-        );
+        println!("{}", textos::tf("adaptive_leaps_line", &[&(rep.adaptive_leaps)]));
     }
     if rep.failed + rep.scraped + rep.untried > 0 {
-        println!(
-            "  quedan pendientes: repite con --resume (origen y destino idénticos; mapa {})",
-            map_path.display()
-        );
+        println!("{}", textos::tf("rescue_pending", &[&(map_path.display())]));
     }
     ExitCode::SUCCESS
 }
@@ -1424,16 +1142,12 @@ fn open_clone_source(path: &Path) -> Result<(Box<dyn SectorSource>, Option<PathB
     if is_device {
         return match RawDisk::open(path, false) {
             Ok(s) => Ok((Box::new(s), Some(path.to_path_buf()))),
-            Err(e) => Err(format!(
-                "error abriendo {}: {e}{}",
-                path.display(),
-                perm_note(&e)
-            )),
+            Err(e) => Err(textos::tf("open_err_path_note", &[&(path.display()), &(e), &(perm_note(&e))])),
         };
     }
     match FileImage::open_ro(path) {
         Ok(s) => Ok((Box::new(s), None)),
-        Err(e) => Err(format!("error abriendo {}: {e}", path.display())),
+        Err(e) => Err(textos::tf("open_err_path", &[&(path.display()), &(e)])),
     }
 }
 
@@ -1460,22 +1174,19 @@ fn same_device(a: &Path, b: &Path) -> bool {
 /// trabajo de `rescue`. Doble confirmación destructiva obligatoria.
 fn cli_clone(o: &CommonOpts) -> ExitCode {
     let Some(from) = o.from.clone() else {
-        eprintln!("error: clone necesita el origen: --from PATH (imagen .raw o nodo de dispositivo)");
+        eprintln!("{}", textos::t("clone_needs_from"));
         return ExitCode::from(2);
     };
     if o.raw.is_none() && o.dev.is_none() {
-        eprintln!("error: clone necesita el destino crudo (--raw N | --dev PATH). Para clonar a un ARCHIVO usa rescue.");
+        eprintln!("{}", textos::t("clone_needs_dest"));
         return ExitCode::from(2);
     }
     if o.image.is_some() {
-        eprintln!("error: en clone la ruta posicional no es el destino; el destino se da con --raw/--dev (¿querías rescue?).");
+        eprintln!("{}", textos::t("clone_pos_path"));
         return ExitCode::from(2);
     }
     if o.backup_file.is_some() || !o.no_backup {
-        eprintln!(
-            "error: clone no respalda el contenido previo del destino (no hay sidecar en un disco): para eso existe rescue.\n\
-             \x20 Si quieres el respaldo, rescata primero el destino a una imagen; si lo aceptas vacío, añade --no-backup."
-        );
+        eprintln!("{}", textos::t("clone_no_backup"));
         return ExitCode::from(2);
     }
     let (mut src, src_dev) = match open_clone_source(&from) {
@@ -1489,7 +1200,7 @@ fn cli_clone(o: &CommonOpts) -> ExitCode {
     let total32 = total.min(u32::MAX as u64) as u32;
     let end = o.end.unwrap_or(total32).min(total32);
     if o.start >= end {
-        eprintln!("error: rango vacío (start={} end={end}, origen={total})", o.start);
+        eprintln!("{}", textos::tf("range_empty_source", &[&(o.start), &(end), &(total)]));
         return ExitCode::from(1);
     }
 
@@ -1499,17 +1210,11 @@ fn cli_clone(o: &CommonOpts) -> ExitCode {
         .clone()
         .unwrap_or_else(|| PathBuf::from(RawDisk::native_name(o.raw.unwrap_or_default())));
     if same_device(&from, &dst_name) {
-        eprintln!(
-            "Bloqueado: el origen ({}) y el destino ({}) son el mismo disco físico (o el destino es una partición del origen). Clonar así destruiría los datos que aún no se copiaron.",
-            from.display(),
-            dst_name.display()
-        );
+        eprintln!("{}", textos::tf("clone_same_disk", &[&(from.display()), &(dst_name.display())]));
         return ExitCode::from(2);
     }
     if disk_key(&dst_name.to_string_lossy()).starts_with("loop") {
-        eprintln!(
-            "aviso: el destino es un dispositivo de bucle; clone no puede saber si está respaldado por un archivo. Asegúrate de que su archivo backing no es el propio origen."
-        );
+        eprintln!("{}", textos::t("clone_loop_device"));
     }
 
     // Destino: disco crudo en escritura (la capa aplica la puerta de montaje,
@@ -1525,43 +1230,28 @@ fn cli_clone(o: &CommonOpts) -> ExitCode {
     // destino debe cubrir el rango (un destino más pequeño que el origen solo
     // vale recortando con --end).
     if dst.sector_count() < end as u64 {
-        eprintln!(
-            "error: el destino {} tiene {} sectores y el rango llega a {end}; usa --end {} o menos, o un destino mayor.",
-            dst_label,
-            dst.sector_count(),
-            dst.sector_count()
-        );
+        eprintln!("{}", textos::tf("clone_dst_small", &[&(dst_label), &(dst.sector_count()), &(end), &(dst.sector_count())]));
         return ExitCode::from(2);
     }
 
     // Confirmación destructiva doble (misma filosofía que sanitize).
     if !o.allow_data_loss {
-        eprintln!(
-            "Bloqueado: clone sobrescribe TODO el contenido del destino {} hasta el sector {end}. Si de verdad quieres hacerlo, añade --allow-data-loss y prepara la segunda confirmación."
-        ,
-            dst_label
-        );
+        eprintln!("{}", textos::tf("clone_overwrite", &[&(dst_label), &(end)]));
         return ExitCode::from(3);
     }
     if o.yes {
-        eprintln!(
-            "clone sobre {dst_label}: irreversible. --yes + --allow-data-loss aceptados.",
-        );
+        eprintln!("{}", textos::tf("clone_accepted", &[&(dst_label)]));
     } else {
-        println!(
-            "Vas a clonar {} → {dst_label} (rango [{}..{end})): irreversible, sobrescribe el destino. Escribe CLONAR y pulsa intro (cualquier otra cosa aborta):",
-            from.display(),
-            o.start
-        );
+        println!("{}", textos::tf("clone_warn", &[&(from.display()), &(dst_label), &(o.start), &(end)]));
         let mut line = String::new();
         match std::io::stdin().read_line(&mut line) {
             Ok(0) | Err(_) => {
-                eprintln!("sin terminal no se puede pedir la confirmación tecleada: usa --yes junto con --allow-data-loss.");
+                eprintln!("{}", textos::t("no_terminal_confirm"));
                 return ExitCode::from(3);
             }
-            Ok(_) if line.trim() == "CLONAR" => {}
+            Ok(_) if matches!(line.trim().to_uppercase().as_str(), "CLONAR" | "CLONE") => {}
             Ok(_) => {
-                eprintln!("confirmación no recibida: nada se clonó, abortado.");
+                eprintln!("{}", textos::t("clone_no_confirm"));
                 return ExitCode::from(3);
             }
         }
@@ -1579,11 +1269,11 @@ fn cli_clone(o: &CommonOpts) -> ExitCode {
         match mapfile::MapFile::import_text(imp, total) {
             Ok(m) => {
                 let (g, _, _, _) = m.stats();
-                println!("mapa ajeno importado desde {}: {} sectores ya buenos NO se releerán", imp.display(), g);
+                println!("{}", textos::tf("import_map_good", &[&(imp.display()), &(g)]));
                 m
             }
             Err(e) => {
-                eprintln!("error importando el mapfile: {e}");
+                eprintln!("{}", textos::tf("import_map_err", &[&(e)]));
                 return ExitCode::from(2);
             }
         }
@@ -1592,26 +1282,20 @@ fn cli_clone(o: &CommonOpts) -> ExitCode {
             match mapfile::MapFile::load(&map_path) {
                 Ok(m) => {
                     if m.sector_count != total {
-                        eprintln!(
-                            "error: el mapfile es de un dominio de {} sectores y el origen tiene {total}",
-                            m.sector_count
-                        );
+                        eprintln!("{}", textos::tf("map_domain_source", &[&(m.sector_count), &(total)]));
                         return ExitCode::from(1);
                     }
                     let (g, _, _, _) = m.stats();
-                    println!("reanudando desde {}: {} sectores ya clonados preservados", map_path.display(), g);
+                    println!("{}", textos::tf("clone_resume", &[&(map_path.display()), &(g)]));
                     m
                 }
                 Err(e) => {
-                    eprintln!("error leyendo el mapfile: {e}");
+                    eprintln!("{}", textos::tf("read_map_err", &[&(e)]));
                     return ExitCode::from(1);
                 }
             }
         } else {
-            eprintln!(
-                "aviso: existe un mapfile en {}; IGNORADO (añade --resume para continuarlo). Al terminar será sobrescrito.",
-                map_path.display()
-            );
+            eprintln!("{}", textos::tf("map_ignored", &[&(map_path.display())]));
             mapfile::MapFile::new(total)
         }
     } else {
@@ -1619,34 +1303,23 @@ fn cli_clone(o: &CommonOpts) -> ExitCode {
     };
     if o.requeue {
         let n = map.requeue_scraped();
-        println!(
-            "requeue: {} sectores que el mapa daba por agotados vuelven a pendientes",
-            n
-        );
+        println!("{}", textos::tf("requeue_note", &[&(n)]));
     }
 
-    println!(
-        "{} → {dst_label}: clonado [{}..{end}) sobre {} sectores de origen (destino: {} sectores, medio: {}){}",
-        from.display(),
-        o.start,
-        total,
-        dst.sector_count(),
-        src.media().label(),
-        if dst.sector_count() < total {
-            format!(" — el destino es más pequeño: {} sectores del final del origen quedan fuera", total - dst.sector_count())
+    println!("{}", textos::tf("clone_start", &[&(from.display()), &(dst_label), &(o.start), &(end), &(total), &(dst.sector_count()), &(src.media().label()), &(if dst.sector_count() < total {
+            textos::tf("clone_tail_note", &[&(total - dst.sector_count())])
         } else {
             String::new()
-        }
-    );
+        })]));
     if o.verify {
-        println!("--verify en clone: cada bloque se relee del destino y se compara con lo escrito (contraste); un destino que miente aborta con el mapa guardado");
+        println!("{}", textos::t("clone_verify_note"));
     }
     for line in ata_forensics_lines(&*dst, true) {
         println!("{line}");
     }
-    println!("sin respaldo del destino (documentado): lo que había en {dst_label} se pierde; para conservarlo, rescátalo antes a una imagen");
+    println!("{}", textos::tf("clone_no_dst_backup", &[&(dst_label)]));
     if o.skip_adaptive {
-        println!("salto adaptativo activado: tras 4 bloques fallidos seguidos la fase directa salta distancias crecientes; lo saltado lo retrabajan las fases lentas");
+        println!("{}", textos::t("skip_adaptive_short"));
     }
 
     let ropts = rescue::RescueOptions {
@@ -1676,7 +1349,7 @@ fn cli_clone(o: &CommonOpts) -> ExitCode {
                 Some(f)
             }
             Err(e) => {
-                eprintln!("aviso: no podré escribir el registro de tasas {}: {e}", p.display());
+                eprintln!("{}", textos::tf("rates_log_err", &[&(p.display()), &(e)]));
                 None
             }
         }
@@ -1688,18 +1361,7 @@ fn cli_clone(o: &CommonOpts) -> ExitCode {
             last_line = Instant::now();
             let rate_kibs =
                 p.copied_bytes as f64 / (t0.elapsed().as_secs().max(1) as f64) / 1024.0;
-            println!(
-                "── [{}] sector {} · buenos {} pendientes {} · bloques {}/{} ok-err · {:.0} KiB/s{} · {}",
-                p.phase.label(),
-                p.cur,
-                p.good,
-                p.pending,
-                p.blocks_ok,
-                p.block_errors,
-                rate_kibs,
-                if p.slow_deferred > 0 { format!(" · lentos {}", p.slow_deferred) } else { String::new() },
-                format_hms(t0.elapsed().as_secs())
-            );
+            println!("{}", textos::tf("rescue_progress", &[&(p.phase.label()), &(p.cur), &(p.good), &(p.pending), &(p.blocks_ok), &(p.block_errors), &format!("{:.0}", rate_kibs), &(if p.slow_deferred > 0 { textos::tf("slow_frag", &[&(p.slow_deferred)]) } else { String::new() }), &(format_hms(t0.elapsed().as_secs()))]));
             if let Some(f) = &mut rates_log {
                 let _ = writeln!(
                     f,
@@ -1718,38 +1380,26 @@ fn cli_clone(o: &CommonOpts) -> ExitCode {
     }) {
         Ok(r) => r,
         Err(e) => {
-            eprintln!("error durante el clonado: {e}");
+            eprintln!("{}", textos::tf("clone_err", &[&(e)]));
             if e.kind() == std::io::ErrorKind::Interrupted {
-                eprintln!(
-                    "  el mapa quedó guardado en {}; repite con --resume para continuar (mismos origen y destino)",
-                    map_path.display()
-                );
+                eprintln!("{}", textos::tf("clone_map_saved", &[&(map_path.display())]));
             }
             return ExitCode::from(1);
         }
     };
     if let Some(x) = &o.export_map {
         match map.export_text(x) {
-            Ok(()) => println!("mapa de texto exportado a {}", x.display()),
-            Err(e) => eprintln!("aviso: no se pudo exportar el mapa de texto: {e}"),
+            Ok(()) => println!("{}", textos::tf("map_exported", &[&(x.display())])),
+            Err(e) => eprintln!("{}", textos::tf("map_export_err", &[&(e)])),
         }
     }
-    println!("clonado terminado en {}", format_hms(rep.seconds));
-    println!(
-        "  clonados: {}  ilegibles en el origen (quedan sin copiar): {}  rascados: {}  sin reintentar aún: {}",
-        rep.good, rep.failed, rep.scraped, rep.untried
-    );
+    println!("{}", textos::tf("clone_done", &[&(format_hms(rep.seconds))]));
+    println!("{}", textos::tf("clone_counts", &[&(rep.good), &(rep.failed), &(rep.scraped), &(rep.untried)]));
     if rep.failed + rep.scraped + rep.untried > 0 {
         if rep.adaptive_leaps > 0 {
-            println!(
-                "  saltos adaptativos en la fase directa (--skip-adaptive): {}",
-                rep.adaptive_leaps
-            );
+            println!("{}", textos::tf("adaptive_leaps_line", &[&(rep.adaptive_leaps)]));
         }
-        println!(
-            "  quedan pendientes: repite con --resume (mapa {}). Un origen con ilegibles NO puede clonarse byte a byte: compara el resultado solo en los sectores buenos del mapa.",
-            map_path.display()
-        );
+        println!("{}", textos::tf("clone_pending", &[&(map_path.display())]));
     }
     ExitCode::SUCCESS
 }
@@ -1764,7 +1414,7 @@ fn cli_fill(o: &CommonOpts) -> ExitCode {
         return ExitCode::from(2);
     };
     let Some(dest) = o.image.clone() else {
-        eprintln!("error: el modo relleno necesita la imagen destino (ruta posicional antes de las opciones)");
+        eprintln!("{}", textos::t("fill_needs_image"));
         return ExitCode::from(2);
     };
     let sec = source::SECTOR_SIZE as u64;
@@ -1772,7 +1422,7 @@ fn cli_fill(o: &CommonOpts) -> ExitCode {
         match fs::metadata(&dest) {
             Ok(m) if m.len() % sec == 0 => m.len() / sec,
             Ok(m) => {
-                eprintln!("error: la imagen {} tiene {} bytes, que no es múltiplo de 512", dest.display(), m.len());
+                eprintln!("{}", textos::tf("fill_not_multiple", &[&(dest.display()), &(m.len())]));
                 return ExitCode::from(1);
             }
             Err(e) => {
@@ -1784,7 +1434,7 @@ fn cli_fill(o: &CommonOpts) -> ExitCode {
         match o.sectors {
             Some(n) if n > 0 => n,
             _ => {
-                eprintln!("error: la imagen destino no existe; indica --sectors N para crearla sparse antes del relleno");
+                eprintln!("{}", textos::t("fill_no_image"));
                 return ExitCode::from(2);
             }
         }
@@ -1799,7 +1449,7 @@ fn cli_fill(o: &CommonOpts) -> ExitCode {
     let mut donor = match FileImage::open_ro(&donor_path) {
         Ok(d) => d,
         Err(e) => {
-            eprintln!("error: no se puede abrir el donante {}: {e}", donor_path.display());
+            eprintln!("{}", textos::tf("fill_donor_open", &[&(donor_path.display()), &(e)]));
             return ExitCode::from(2);
         }
     };
@@ -1816,11 +1466,11 @@ fn cli_fill(o: &CommonOpts) -> ExitCode {
         match mapfile::MapFile::import_text(imp, total) {
             Ok(m) => {
                 let (g, f, s, u) = m.stats();
-                println!("mapa ajeno importado desde {}: {} buenos · {} pendientes", imp.display(), g, f + s + u);
+                println!("{}", textos::tf("fill_import", &[&(imp.display()), &(g), &(f + s + u)]));
                 m
             }
             Err(e) => {
-                eprintln!("error importando el mapfile: {e}");
+                eprintln!("{}", textos::tf("import_map_err", &[&(e)]));
                 return ExitCode::from(2);
             }
         }
@@ -1828,18 +1478,15 @@ fn cli_fill(o: &CommonOpts) -> ExitCode {
         match mapfile::MapFile::load(&map_path) {
             Ok(m) => {
                 if m.sector_count != total {
-                    eprintln!(
-                        "error: el mapfile es de un dominio de {} sectores y la imagen tiene {total}",
-                        m.sector_count
-                    );
+                    eprintln!("{}", textos::tf("map_domain_image", &[&(m.sector_count), &(total)]));
                     return ExitCode::from(1);
                 }
                 let (g, f, s, u) = m.stats();
-                println!("usando el mapfile {}: {} buenos preservados · {} pendientes", map_path.display(), g, f + s + u);
+                println!("{}", textos::tf("fill_using_map", &[&(map_path.display()), &(g), &(f + s + u)]));
                 m
             }
             Err(e) => {
-                eprintln!("error leyendo el mapfile: {e}");
+                eprintln!("{}", textos::tf("read_map_err", &[&(e)]));
                 return ExitCode::from(1);
             }
         }
@@ -1854,11 +1501,11 @@ fn cli_fill(o: &CommonOpts) -> ExitCode {
         {
             Ok(m) => {
                 let (g, _, _, _) = m.stats();
-                println!("mapa del donante {}: {} sectores certificables", dp.display(), g);
+                println!("{}", textos::tf("donor_map_note", &[&(dp.display()), &(g)]));
                 Some(m)
             }
             Err(e) => {
-                eprintln!("error leyendo el mapfile del donante: {e}");
+                eprintln!("{}", textos::tf("donor_map_err", &[&(e)]));
                 return ExitCode::from(2);
             }
         },
@@ -1869,24 +1516,16 @@ fn cli_fill(o: &CommonOpts) -> ExitCode {
     let start = o.start;
     let end = o.end.unwrap_or(total32).min(total32);
     if start >= end {
-        eprintln!("error: rango vacío (start={start} end={end}, total={total32})");
+        eprintln!("{}", textos::tf("range_empty_total", &[&(start), &(end), &(total32)]));
         return ExitCode::from(1);
     }
 
-    println!(
-        "relleno: {} ({total} sectores) ← donante {} ({} sectores) · ventana [{start}..{end}) · mapa {}",
-        dest.display(),
-        donor_path.display(),
-        donor_total,
-        map_path.display()
-    );
+    println!("{}", textos::tf("fill_start", &[&(dest.display()), &(total), &(donor_path.display()), &(donor_total), &(start), &(end), &(map_path.display())]));
     if donor_total < total {
-        println!("aviso: el donante llega hasta el sector {donor_total}; los pendientes más allá no podrán rellenarse desde él");
+        println!("{}", textos::tf("donor_short", &[&(donor_total)]));
     }
     if dmap.is_none() {
-        println!(
-            "sin mapa del donante: se filtran sus sectores todo-cero (un hueco y un cero son indistinguibles en un archivo); usa --donor-map para certificar, o --allow-zeros para escribirlos igualmente"
-        );
+        println!("{}", textos::t("donor_no_map"));
     }
     let backup_path = if o.no_backup {
         None
@@ -1898,8 +1537,8 @@ fn cli_fill(o: &CommonOpts) -> ExitCode {
         }))
     };
     match &backup_path {
-        Some(p) => println!("respaldo sector a sector antes de escribir: {}", p.display()),
-        None => println!("aviso: relleno SIN respaldo sector a sector (--no-backup) — lo pedido por el autor es respaldar siempre"),
+        Some(p) => println!("{}", textos::tf("fill_backup", &[&(p.display())])),
+        None => println!("{}", textos::t("fill_no_backup")),
     }
 
     let fopts = fill::FillOptions {
@@ -1922,44 +1561,29 @@ fn cli_fill(o: &CommonOpts) -> ExitCode {
         |p: &fill::FillProgress| {
             if last_line.elapsed().as_secs() >= 30 {
                 last_line = Instant::now();
-                println!(
-                    "── [relleno] sector {} · llenados {} · ceros omitidos {} · sin donante {} · pendientes {} · {}",
-                    p.cur,
-                    p.filled,
-                    p.zero_skipped,
-                    p.donor_missing,
-                    p.pending,
-                    format_hms(t0.elapsed().as_secs())
-                );
+                println!("{}", textos::tf("fill_progress", &[&(p.cur), &(p.filled), &(p.zero_skipped), &(p.donor_missing), &(p.pending), &(format_hms(t0.elapsed().as_secs()))]));
             }
         },
     ) {
         Ok(r) => r,
         Err(e) => {
-            eprintln!("error durante el relleno: {e}");
+            eprintln!("{}", textos::tf("fill_err", &[&(e)]));
             if e.kind() == std::io::ErrorKind::Interrupted {
-                eprintln!("  el mapa quedó guardado en {}", map_path.display());
+                eprintln!("{}", textos::tf("fill_map_saved", &[&(map_path.display())]));
             }
             return ExitCode::from(1);
         }
     };
     if let Some(x) = &o.export_map {
         match map.export_text(x) {
-            Ok(()) => println!("mapa de texto exportado a {}", x.display()),
-            Err(e) => eprintln!("aviso: no se pudo exportar el mapa de texto: {e}"),
+            Ok(()) => println!("{}", textos::tf("map_exported", &[&(x.display())])),
+            Err(e) => eprintln!("{}", textos::tf("map_export_err", &[&(e)])),
         }
     }
-    println!("relleno terminado en {}", format_hms(rep.seconds));
-    println!(
-        "  llenados desde el donante: {}  ceros omitidos: {}  sin dato en el donante: {}  lecturas fallidas del donante: {}",
-        rep.filled, rep.zero_skipped, rep.donor_missing, rep.donor_errors
-    );
+    println!("{}", textos::tf("fill_done", &[&(format_hms(rep.seconds))]));
+    println!("{}", textos::tf("fill_counts", &[&(rep.filled), &(rep.zero_skipped), &(rep.donor_missing), &(rep.donor_errors)]));
     let (g, f, s, u) = map.stats();
-    println!(
-        "  imagen ahora: {} buenos · {} pendientes",
-        g,
-        f + s + u
-    );
+    println!("{}", textos::tf("fill_image_now", &[&(g), &(f + s + u)]));
     ExitCode::SUCCESS
 }
 
@@ -1971,14 +1595,14 @@ fn cli_surfmap(o: &CommonOpts) -> ExitCode {
         let total = match o.sectors {
             Some(t) => t,
             None => {
-                eprintln!("error: --import-map necesita --sectors N (dominio de sectores del mapfile)");
+                eprintln!("{}", textos::t("import_needs_sectors"));
                 return ExitCode::from(2);
             }
         };
         let map = match mapfile::MapFile::import_text(mp, total) {
             Ok(m) => m,
             Err(e) => {
-                eprintln!("error importando el mapfile: {e}");
+                eprintln!("{}", textos::tf("import_map_err", &[&(e)]));
                 return ExitCode::from(2);
             }
         };
@@ -1997,10 +1621,10 @@ fn cli_surfmap(o: &CommonOpts) -> ExitCode {
             PathBuf::from(s)
         });
         if let Err(e) = std::fs::write(&out, html.as_bytes()) {
-            eprintln!("no se puede escribir {}: {e}", out.display());
+            eprintln!("{}", textos::tf("write_err", &[&(out.display()), &(e)]));
             return ExitCode::from(1);
         }
-        println!("estado del rescate escrito en {} (ábrelo en el navegador)", out.display());
+        println!("{}", textos::tf("rescue_state_written", &[&(out.display())]));
         return ExitCode::SUCCESS;
     }
     let total = match o.sectors {
@@ -2008,21 +1632,18 @@ fn cli_surfmap(o: &CommonOpts) -> ExitCode {
         None => match load_pending(&o.log_dir, o.id) {
             Ok(Some(cp)) => cp.end as u64,
             Ok(None) => {
-                eprintln!(
-                    "error: falta --sectors N y no hay checkpoint DISK{}.state del que tomar el rango",
-                    o.id
-                );
+                eprintln!("{}", textos::tf("no_sectors_no_checkpoint", &[&(o.id)]));
                 return ExitCode::from(2);
             }
             Err(e) => {
-                eprintln!("error leyendo el checkpoint: {e}");
+                eprintln!("{}", textos::tf("checkpoint_read_err", &[&(e)]));
                 return ExitCode::from(1);
             }
         },
     };
     match surfmap::write_surfmap(&o.log_dir, o.id, total, o.cells, o.out_path.as_deref()) {
         Ok(p) => {
-            println!("mapa de superficie escrito en {} (ábrelo en el navegador)", p.display());
+            println!("{}", textos::tf("surfmap_written", &[&(p.display())]));
             ExitCode::SUCCESS
         }
         Err(e) => {
@@ -2041,9 +1662,9 @@ fn verify_note(o: &CommonOpts, src: &dyn SectorSource) -> String {
         return String::new();
     }
     if src.supports_direct_verify() {
-        " — verificación directa del firmware (sin transferir contenido)".to_string()
+        textos::t("verify_direct_frag")
     } else {
-        " — el medio no expone verificación directa: degrada a lecturas normales".to_string()
+        textos::t("verify_degrade_frag")
     }
 }
 
@@ -2060,7 +1681,7 @@ fn rotation_note(dev: Option<&Path>) -> String {
     }
     match smart::query(d) {
         Ok(info) => match info.rotation_rate.as_deref() {
-            Some(r) => format!(" · rotación SMART: {r}"),
+            Some(r) => textos::tf("smart_rotation_frag", &[&(r)]),
             None => String::new(),
         },
         Err(_) => String::new(),
@@ -2085,12 +1706,7 @@ fn cli_prescan(o: &CommonOpts) -> ExitCode {
     if o.verify && src.supports_direct_verify() {
         let _ = src.verify_chunk(start as u64, 1, Duration::from_secs(o.timeout_secs));
     }
-    println!(
-        "{label}: {} sectores (medio: {}), barrido bulk [{start}..{end}) — prescan{}",
-        src.sector_count(),
-        src.media().label(),
-        verify_note(o, &*src),
-    );
+    println!("{}", textos::tf("prescan_head", &[&(label), &(src.sector_count()), &(src.media().label()), &(start), &(end), &(verify_note(o, &*src))]));
 
     let mut last_bar = String::new();
     let mut hooks = RunHooks::empty();
@@ -2127,29 +1743,23 @@ fn cli_prescan(o: &CommonOpts) -> ExitCode {
             bands[(*b - 1) as usize] += 1;
         }
     }
-    println!("Tiempo transcurrido: {}", format_hms(t_start.elapsed().as_secs()));
-    println!(
-        "{} bloques bulk limpios, {} bloques requirieron aislamiento",
-        pre.bulk_chunks, pre.retried_chunks
-    );
-    println!("{} sectores ilegibles, {} sectores lentos", unreadable, slow);
+    println!("{}", textos::tf("time_elapsed", &[&(format_hms(t_start.elapsed().as_secs()))]));
+    println!("{}", textos::tf("bulk_isolation_counts", &[&(pre.bulk_chunks), &(pre.retried_chunks)]));
+    println!("{}", textos::tf("illegible_slow_counts", &[&(unreadable), &(slow)]));
     if o.bands.is_some() && slow > 0 {
-        println!(
-            "bandas: T1 {}  T2 {}  T3 {}  T4 {}",
-            bands[0], bands[1], bands[2], bands[3]
-        );
+        println!("{}", textos::tf("bands_line", &[&(bands[0]), &(bands[1]), &(bands[2]), &(bands[3])]));
     }
     let show = pre.problems.len().min(20);
     for (sector, kind) in pre.problems.iter().take(show) {
         let k = match kind {
             ProblemKind::Unreadable => "ilegible".to_string(),
-            ProblemKind::Slow(b) if o.bands.is_some() => format!("lento banda T{b}"),
+            ProblemKind::Slow(b) if o.bands.is_some() => textos::tf("slow_band_t", &[&(b)]),
             ProblemKind::Slow(_) => "lento".to_string(),
         };
         println!("  sector {sector}: {k}");
     }
     if pre.problems.len() > show {
-        println!("  … ({} problemáticos más; el log queda detallado)", pre.problems.len() - show);
+        println!("{}", textos::tf("more_problematic", &[&(pre.problems.len() - show)]));
     }
 
     if !o.no_log {
@@ -2192,18 +1802,12 @@ pub(crate) fn cli_speedtest(o: &CommonOpts) -> ExitCode {
     if o.seek {
         // Modo seek (cosecha Victoria): tiempos de posicionamiento con
         // lecturas individuales en posiciones aleatorias. Solo lectura.
-        println!(
-            "{label}: {} sectores (medio: {}), sondeo de posicionamiento [{start}..{end}) — speedtest --seek ({} lecturas aleatorias){}",
-            src.sector_count(),
-            src.media().label(),
-            speed::SEEK_SAMPLES,
-            rotation_note(dev.as_deref()),
-        );
+        println!("{}", textos::tf("seek_head", &[&(label), &(src.sector_count()), &(src.media().label()), &(start), &(end), &(speed::SEEK_SAMPLES), &(rotation_note(dev.as_deref()))]));
         if src.media() == MediaKind::Ssd {
-            println!("aviso: en medio sólido estas cifras son tiempo de acceso, no seek mecánico");
+            println!("{}", textos::t("seek_solid_note"));
         }
         if o.verify {
-            println!("aviso: en modo seek se ignora --verify (aquí interesa el tiempo de la lectura real)");
+            println!("{}", textos::t("seek_verify_note"));
         }
         let rep = speed::run_seektest(
             &mut *src,
@@ -2212,23 +1816,14 @@ pub(crate) fn cli_speedtest(o: &CommonOpts) -> ExitCode {
             speed::SEEK_SAMPLES,
             0, // semilla interna fija: el mapa de sondeos es reproducible
             |s| {
-                let _ = write!(std::io::stdout(), "\rsondeados {} sectores", s.len());
+                let _ = write!(std::io::stdout(), "\r{}", textos::tf("probe_progress", &[&s.len()]));
                 let _ = std::io::stdout().flush();
             },
         );
         let _ = writeln!(std::io::stdout());
-        println!(
-            "media: {:.2} ms · mediana: {:.2} ms · p95: {:.2} ms · máximo: {:.2} ms en {} sondeos ({:.1} s), {} lecturas fallidas",
-            rep.avg_ms(),
-            rep.median_ms(),
-            rep.p95_ms(),
-            rep.max_ms(),
-            rep.samples.len(),
-            rep.elapsed.as_secs_f64(),
-            rep.errors,
-        );
+        println!("{}", textos::tf("seek_stats", &[&format!("{:.2}", rep.avg_ms()), &format!("{:.2}", rep.median_ms()), &format!("{:.2}", rep.p95_ms()), &format!("{:.2}", rep.max_ms()), &(rep.samples.len()), &format!("{:.1}", rep.elapsed.as_secs_f64()), &(rep.errors)]));
         if !rep.samples.is_empty() {
-            println!("sondeos más lentos:");
+            println!("{}", textos::t("slow_probes"));
             for s in rep.slowest(5) {
                 println!("  sector {}: {:.2} ms", s.lba, s.secs * 1000.0);
             }
@@ -2239,13 +1834,7 @@ pub(crate) fn cli_speedtest(o: &CommonOpts) -> ExitCode {
     if o.verify && src.supports_direct_verify() {
         let _ = src.verify_chunk(start as u64, 1, Duration::from_secs(o.timeout_secs));
     }
-    println!(
-        "{label}: {} sectores (medio: {}), lectura bulk [{start}..{end}) — speedtest ({} KiB/bloque){}",
-        src.sector_count(),
-        src.media().label(),
-        SPEED_CHUNK * 512 / 1024,
-        verify_note(o, &*src),
-    );
+    println!("{}", textos::tf("bulk_head", &[&(label), &(src.sector_count()), &(src.media().label()), &(start), &(end), &(SPEED_CHUNK * 512 / 1024), &(verify_note(o, &*src))]));
     let rep = run_speedtest(
         &mut *src,
         start,
@@ -2254,23 +1843,13 @@ pub(crate) fn cli_speedtest(o: &CommonOpts) -> ExitCode {
         Duration::from_secs(o.timeout_secs),
         |zones| {
             let done: u64 = zones.iter().map(|_| SPEED_CHUNK as u64).sum();
-            let _ = write!(
-                std::io::stdout(),
-                "\rleídos {} sectores",
-                done.min((end - start) as u64)
-            );
+            let _ = write!(std::io::stdout(), "\r{}", textos::tf("read_progress", &[&(done.min((end - start) as u64))]));
             let _ = std::io::stdout().flush();
         },
     );
     let _ = writeln!(std::io::stdout());
-    println!(
-        "media: {:.1} MB/s en {} bloques ({} sectores), {} bloques con error",
-        rep.avg_mb_per_s(),
-        rep.chunk_secs.len(),
-        rep.scanned,
-        rep.errors
-    );
-    println!("zonas más lentas:");
+    println!("{}", textos::tf("bulk_stats", &[&format!("{:.1}", rep.avg_mb_per_s()), &(rep.chunk_secs.len()), &(rep.scanned), &(rep.errors)]));
+    println!("{}", textos::t("slow_zones"));
     for z in rep.slowest(5) {
         println!("  sector {}: {:.3} s", z.start, z.secs);
     }
@@ -2304,9 +1883,9 @@ fn default_result_map(import: &Path) -> PathBuf {
 /// «1 tramo pendiente» / «7 tramos pendientes»: concuerda el número.
 fn tramos_pendentes(n: usize) -> String {
     if n == 1 {
-        "1 tramo pendiente".to_string()
+        textos::t("tramos_1")
     } else {
-        format!("{n} tramos pendientes")
+        textos::tf("tramos_pendentes", &[&(n)])
     }
 }
 
@@ -2338,29 +1917,16 @@ fn build_surgical_plan(
                 let map = match mapfile::MapFile::load(&map_path) {
                     Ok(m) if m.sector_count == total => Some(m),
                     Ok(m) => {
-                        eprintln!(
-                            "error: el mapa de resultados {} declara {} sectores y la unidad tiene {total}",
-                            map_path.display(),
-                            m.sector_count
-                        );
+                        eprintln!("{}", textos::tf("result_map_domain", &[&(map_path.display()), &(m.sector_count), &(total)]));
                         return Err(ExitCode::from(1));
                     }
                     Err(e) => {
-                        eprintln!(
-                            "error: la pasada quirúrgica reanuda anotando en {}, pero no se puede leer: {e}",
-                            map_path.display()
-                        );
+                        eprintln!("{}", textos::tf("surgical_resume_read_err", &[&(map_path.display()), &(e)]));
                         return Err(ExitCode::from(1));
                     }
                 };
                 let pend: u64 = ranges.iter().map(|&(a, b)| (b - a) as u64).sum();
-                println!(
-                    "reanudando la pasada quirúrgica ({}): {} ({} sectores) según {}",
-                    mode_word(mode),
-                    tramos_pendentes(ranges.len()),
-                    pend,
-                    rp.display()
-                );
+                println!("{}", textos::tf("surgical_resume", &[&(mode_word(mode)), &(tramos_pendentes(ranges.len())), &(pend), &(rp.display())]));
                 let window = match (ranges.first(), ranges.last()) {
                     (Some(f), Some(l)) => (f.0, l.1),
                     _ => win,
@@ -2375,17 +1941,12 @@ fn build_surgical_plan(
                 }));
             }
             Ok(saved) => {
-                eprintln!(
-                    "error: {} es el plan de una pasada {} de la unidad {}; bórralo para empezar limpia",
-                    rp.display(),
-                    mode_word(saved.mode),
-                    saved.unit
-                );
+                eprintln!("{}", textos::tf("plan_of_other_unit", &[&(rp.display()), &(mode_word(saved.mode)), &(saved.unit)]));
                 return Err(ExitCode::from(1));
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => {
-                eprintln!("error leyendo el plan de tramos {}: {e}", rp.display());
+                eprintln!("{}", textos::tf("plan_read_err", &[&(rp.display()), &(e)]));
                 return Err(ExitCode::from(1));
             }
         }
@@ -2401,7 +1962,7 @@ fn build_surgical_plan(
     let map = match mapfile::MapFile::import_text(import, total) {
         Ok(m) => m,
         Err(e) => {
-            eprintln!("error importando el mapfile {}: {e}", import.display());
+            eprintln!("{}", textos::tf("import_map_err_path", &[&(import.display()), &(e)]));
             return Err(ExitCode::from(2));
         }
     };
@@ -2412,34 +1973,19 @@ fn build_surgical_plan(
     let mut pend: u64 = 0;
     for &(a, len) in &raw {
         if a + len > u32::MAX as u64 {
-            eprintln!(
-                "error: el mapfile llega al sector {}, por encima de los {} sectores (≈2 TiB) que esta versión maneja",
-                a + len,
-                u32::MAX
-            );
+            eprintln!("{}", textos::tf("map_above_domain", &[&(a + len), &(u32::MAX)]));
             return Err(ExitCode::from(1));
         }
         ranges.push((a as u32, (a + len) as u32));
         pend += len;
     }
-    println!(
-        "mapa ajeno importado desde {}: {} sectores buenos NO se leen ni se escriben",
-        import.display(),
-        good
-    );
+    println!("{}", textos::tf("import_no_touch", &[&(import.display()), &(good)]));
     let ventana = if win.0 == 0 && win.1 as u64 == total.min(u32::MAX as u64) {
-        "todo el disco".to_string()
+        textos::t("whole_disk")
     } else {
-        format!("sectores {}..{}", win.0, win.1)
+        textos::tf("sectores_window", &[&(win.0), &(win.1)])
     };
-    println!(
-        "bisturí: {} ({} sectores, {:.2} GB; {} sectores ya rascados por otros) — ventana: {}",
-        tramos_pendentes(ranges.len()),
-        pend,
-        pend as f64 * 512.0 / 1e9,
-        scraped,
-        ventana
-    );
+    println!("{}", textos::tf("bisturi_note", &[&(tramos_pendentes(ranges.len())), &(pend), &format!("{:.2}", pend as f64 * 512.0 / 1e9), &(scraped), &(ventana)]));
     let map_path = o.map_path.clone().unwrap_or_else(|| default_result_map(import));
     let window = match (ranges.first(), ranges.last()) {
         (Some(f), Some(l)) => (f.0, l.1),
@@ -2457,7 +2003,7 @@ fn build_surgical_plan(
         ranges: ranges.clone(),
     };
     if let Err(e) = saved.save(&rp) {
-        eprintln!("error guardando el plan de tramos {}: {e}", rp.display());
+        eprintln!("{}", textos::tf("plan_save_err", &[&(rp.display()), &(e)]));
         return Err(ExitCode::from(1));
     }
     Ok(Some(SurgicalPlan {
@@ -2479,11 +2025,11 @@ fn cli_pass(o0: &CommonOpts, mode: RunMode) -> ExitCode {
         match load_pending(&o.log_dir, o.id) {
             Ok(Some(cp)) => Some(cp),
             Ok(None) => {
-                eprintln!("no hay checkpoint en {}; la pasada empieza de cero", sp.display());
+                eprintln!("{}", textos::tf("no_checkpoint_zero", &[&(sp.display())]));
                 None
             }
             Err(e) => {
-                eprintln!("error leyendo checkpoint: {e}");
+                eprintln!("{}", textos::tf("checkpoint_read_err_bare", &[&(e)]));
                 return ExitCode::from(1);
             }
         }
@@ -2492,12 +2038,7 @@ fn cli_pass(o0: &CommonOpts, mode: RunMode) -> ExitCode {
     };
     if let Some(cp) = &pending {
         if cp.mode != mode {
-            eprintln!(
-                "error: el checkpoint pendiente es de una pasada {} ({}); reanúdala con ese modo o borra {}",
-                mode_word(cp.mode),
-                resume_note(cp),
-                state_path(&o.log_dir, o.id).display()
-            );
+            eprintln!("{}", textos::tf("checkpoint_other_mode", &[&(mode_word(cp.mode)), &(resume_note(cp)), &(state_path(&o.log_dir, o.id).display())]));
             return ExitCode::from(1);
         }
     }
@@ -2518,21 +2059,11 @@ fn cli_pass(o0: &CommonOpts, mode: RunMode) -> ExitCode {
                 o.start = plan.start;
                 o.end = Some(plan.end);
                 o.merge = true; // retomar implica preservar el histórico
-                println!(
-                    "reanudando {}: {} sectores ya completados, continuación en {}..{}",
-                    mode_word(mode),
-                    plan.done,
-                    plan.start,
-                    plan.end
-                );
+                println!("{}", textos::tf("resume_completed", &[&(mode_word(mode)), &(plan.done), &(plan.start), &(plan.end)]));
                 prev = Some(cp);
             }
             None => {
-                eprintln!(
-                    "error: el checkpoint ya no deja sectores pendientes en este disco ({}); borra {} para empezar de cero",
-                    resume_note(&cp),
-                    state_path(&o.log_dir, o.id).display()
-                );
+                eprintln!("{}", textos::tf("checkpoint_exhausted", &[&(resume_note(&cp)), &(state_path(&o.log_dir, o.id).display())]));
                 return ExitCode::from(1);
             }
         }
@@ -2551,7 +2082,7 @@ fn cli_pass(o0: &CommonOpts, mode: RunMode) -> ExitCode {
     let plan = match plan {
         None => None,
         Some(p) if p.ranges.is_empty() => {
-            println!("no queda ningún tramo pendiente en la ventana: nada que hacer");
+            println!("{}", textos::t("window_nothing"));
             Checkpoint::remove(&state_path(&o.log_dir, o.id));
             state::RangePlan::remove(&state::ranges_path(&o.log_dir, o.id));
             return ExitCode::SUCCESS;
@@ -2583,19 +2114,16 @@ fn cli_pass(o0: &CommonOpts, mode: RunMode) -> ExitCode {
 /// Identidad + versión + licencia en pantalla .
 /// Solo aparecen ReGrow, el autor y la licencia.
 pub(crate) fn version_line() -> String {
-    format!(
-        "ReGrow {} — © 2026 TuckerDS · software libre bajo licencia GPL-3.0-or-later (sin garantía de uso; ver LICENSE)",
-        env!("CARGO_PKG_VERSION")
-    )
+    textos::tf("version_note", &[&(env!("CARGO_PKG_VERSION"))])
 }
 
-fn mode_word(mode: RunMode) -> &'static str {
+fn mode_word(mode: RunMode) -> String {
     match mode {
-        RunMode::Scan => "ESCANEO",
-        RunMode::Repair => "REPARACIÓN",
-        RunMode::Refresh => "REFRESCO",
-        RunMode::Regenerate => "REGENERACIÓN",
-        RunMode::TestWrite => "BATTERY MULTI-PATRÓN",
+        RunMode::Scan => textos::t("mode_scan"),
+        RunMode::Repair => textos::t("mode_repair"),
+        RunMode::Refresh => textos::t("mode_refresh"),
+        RunMode::Regenerate => textos::t("mode_regenerate"),
+        RunMode::TestWrite => textos::t("mode_testwrite"),
     }
 }
 
@@ -2625,12 +2153,7 @@ pub(crate) fn gate_regenerate(media: MediaKind, ssd_wear_ok: bool) -> Regate {
 /// Coste de desgaste actual de un medio sólido (para los avisos de las puertas).
 fn wear_note(si: &smart::SmartInfo) -> String {
     let f = |v: Option<u64>| v.map(|x| x.to_string()).unwrap_or_else(|| "?".into());
-    format!(
-        "usado={} %  mediaErrors={}  wearLeveling={}",
-        f(si.percentage_used),
-        f(si.media_errors),
-        f(si.wear_leveling)
-    )
+    textos::tf("wear_attr", &[&(f(si.percentage_used)), &(f(si.media_errors)), &(f(si.wear_leveling))])
 }
 
 /// Severidad para agregar celdas al comprimir la barra (WriteFail y Bad mandan
@@ -2695,7 +2218,7 @@ fn live_rows(
     };
     // "|{bar}| {pct}%  restante HH:MM:SS": el espacio libre tras el prefijo
     // fijo decide el ancho de la barra (mínimo 10 celdas, máximo 50).
-    let tail = format!("| {pct}%  restante {}", format_hms(eta));
+    let tail = textos::tf("panel_remaining", &[&(pct), &(format_hms(eta))]);
     let bar_w = paint
         .width()
         .saturating_sub(tail.chars().count() + 1) // + la '|' inicial
@@ -2708,17 +2231,14 @@ fn live_rows(
     } else {
         stats.bad + stats.recovered
     };
-    let linea_danados = format!("{danados} sectores dañados detectados");
+    let linea_danados = textos::tf("danados_detectados", &[&(danados)]);
     let ultima = if mode == RunMode::Scan {
         let bands = stats.slow1 + stats.slow2 + stats.slow3;
         let d = if bands > 0 {
             // Bandas: T1..T3 aparte; `delays` es la banda T4 (retardo).
-            format!(
-                "{} retardos  T1 {}  T2 {}  T3 {}",
-                stats.delays, stats.slow1, stats.slow2, stats.slow3
-            )
+            textos::tf("retardos_bands", &[&(stats.delays), &(stats.slow1), &(stats.slow2), &(stats.slow3)])
         } else {
-            format!("{} retardos detectados", stats.delays)
+            textos::tf("retardos_detectados", &[&(stats.delays)])
         };
         if stats.delays > 0 || bands > 0 {
             paint.yellow(&d)
@@ -2726,17 +2246,14 @@ fn live_rows(
             d
         }
     } else if mode == RunMode::TestWrite {
-        let r = format!(
-            "{} superaron la battery · {} marginales · {} escritura mala",
-            stats.tested_ok, stats.marginal, stats.write_fail
-        );
+        let r = textos::tf("battery_split", &[&(stats.tested_ok), &(stats.marginal), &(stats.write_fail)]);
         if stats.marginal + stats.write_fail > 0 {
             paint.yellow(&r)
         } else {
             paint.cyan(&r)
         }
     } else {
-        let r = format!("{} sectores dañados recuperados", stats.recovered);
+        let r = textos::tf("danados_recuperados", &[&(stats.recovered)]);
         if stats.recovered > 0 {
             paint.cyan(&r)
         } else {
@@ -2747,15 +2264,15 @@ fn live_rows(
     // destino y su coste medido (descargas y ya-buenas), sin promesas.
     let mut sync_tail = String::new();
     if stats.already_good > 0 {
-        sync_tail.push_str(&format!(" · ya-buenas {}", stats.already_good));
+        sync_tail.push_str(&textos::tf("ya_buenas_frag", &[&(stats.already_good)]));
     }
     if stats.sync_writes > 0 {
-        sync_tail.push_str(&format!(" · descargas {} ({} ms)", stats.sync_writes, stats.sync_ms));
+        sync_tail.push_str(&textos::tf("descargas_frag", &[&(stats.sync_writes), &(stats.sync_ms)]));
     }
     let dur_line: String = format!("{dur}{sync_tail}").chars().take(paint.width()).collect();
     vec![
         format!("|{bar}{tail}"),
-        format!("{} sectores inspeccionados", stats.scanned),
+        textos::tf("sectores_inspeccionados", &[&(stats.scanned)]),
         if danados > 0 {
             paint.red(&linea_danados)
         } else {
@@ -2789,7 +2306,7 @@ fn cola_previa(o: &CommonOpts, unit: u32) -> Cola {
     match journal.read_records() {
         Ok(v) => Cola::Leida(v),
         Err(e) => {
-            eprintln!("aviso: no se pudo leer {}: {e}", journal.path().display());
+            eprintln!("{}", textos::tf("read_file_err", &[&(journal.path().display()), &(e)]));
             Cola::NoLeible
         }
     }
@@ -2859,32 +2376,28 @@ fn write_chain(
         absorbed = true;
     }
     if absorbed {
-        println!(
-            "aviso: {} records recuperados de un corte duro previo ({})",
-            recovered.len(),
-            journal.path().display()
-        );
+        println!("{}", textos::tf("records_recovered", &[&(recovered.len()), &(journal.path().display())]));
     }
     if let Err(e) = rotate_log_chain(&log_path, 5) {
-        eprintln!("error rotando cadena de logs: {e}");
+        eprintln!("{}", textos::tf("log_rotate_err", &[&(e)]));
         return 0;
     }
     if let Err(e) = write_log(&log_path, &new_log) {
-        eprintln!("error escribiendo {}: {e}", log_path.display());
+        eprintln!("{}", textos::tf("log_write_err", &[&(log_path.display()), &(e)]));
         return 0;
     }
     // La cola ya está representada en el `.LOG`: se retira. Si la escritura
     // falló arriba, este punto no se alcanza y lo medido sobrevive en el journal.
     if retirable {
         if let Err(e) = journal.remove() {
-            eprintln!("aviso: no se pudo retirar {}: {e}", journal.path().display());
+            eprintln!("{}", textos::tf("retire_err", &[&(journal.path().display()), &(e)]));
         }
     }
     if let Err(e) = update_disklist(&o.log_dir.join("disklist.cfg"), unit, sectors) {
-        eprintln!("error actualizando disklist.cfg: {e}");
+        eprintln!("{}", textos::tf("disklist_err", &[&(e)]));
         return 0;
     }
-    println!("log escrito: {}", log_path.display());
+    println!("{}", textos::tf("log_written", &[&(log_path.display())]));
     recovered.len()
 }
 
@@ -2935,9 +2448,7 @@ pub(crate) fn jobs_decision(
         Some(n) if continuous_scan => {
             let jobs = engine::resolve_jobs(media, Some(n))?;
             let aviso = if jobs != n {
-                Some(format!(
-                    "aviso: --jobs {n} recortado a {jobs} (el techo de hebras es del motor)"
-                ))
+                Some(textos::tf("jobs_clamped", &[&(n), &(jobs)]))
             } else {
                 None
             };
@@ -2945,7 +2456,7 @@ pub(crate) fn jobs_decision(
         }
         Some(n) if n > 1 => Ok((
             1,
-            Some("aviso: --jobs solo rige el escaneo continuo; esta pasada es mono-hilo".to_string()),
+            Some(textos::t("jobs_mono_note")),
         )),
         Some(_) => Ok((1, None)),
         None if continuous_scan => Ok((engine::resolve_jobs(media, None).unwrap_or(1), None)),
@@ -3064,13 +2575,7 @@ pub(crate) fn process_run(
         let rp = state::ranges_path(&o.log_dir, o.id);
         if let Ok(saved) = state::RangePlan::load(&rp) {
             if saved.unit == o.id && saved.mode == mode {
-                eprintln!(
-                    "error: hay una pasada quirúrgica {} pendiente ({} sectores en {}, plan en {}). Reanúdala por CLI con --resume, o borra ese plan y el checkpoint para barrer el rango continuo.",
-                    mode_word(mode),
-                    saved.total(),
-                    tramos_pendentes(saved.ranges.len()),
-                    rp.display()
-                );
+                eprintln!("{}", textos::tf("surgical_pending_cli", &[&(mode_word(mode)), &(saved.total()), &(tramos_pendentes(saved.ranges.len())), &(rp.display())]));
                 return ExitCode::from(1);
             }
         }
@@ -3158,59 +2663,38 @@ pub(crate) fn process_run(
     if o.verify && opts.prescan && src.supports_direct_verify() {
         let _ = src.verify_chunk(start as u64, 1, opts.op_timeout);
     }
-    say(format!(
-        "{display}: {} sectores (medio: {}), rango [{start}..{end}) — modo {}{}",
-        src.sector_count(),
-        media.label(),
-        mode_word(mode),
-        if o.verify && opts.prescan {
+    say(textos::tf("pass_head", &[&(display), &(src.sector_count()), &(media.label()), &(start), &(end), &(mode_word(mode)), &(if o.verify && opts.prescan {
             verify_note(o, src)
         } else {
             String::new()
-        },
-    ));
+        })]));
     // Forense ATA de solo lectura (solo donde hay paso directo en disco
     // entero): capacidad real, área oculta HPA, conjuntos declarados.
     for line in ata_forensics_lines(src, true) {
         say(line);
     }
     if surgical {
-        say(format!(
-            "pasada quirúrgica: {} ({} sectores); del resto del rango no se lee ni se escribe ni un sector",
-            tramos_pendentes(plan_ranges),
-            sparse_total.unwrap_or(0)
-        ));
+        say(textos::tf("surgical_note", &[&(tramos_pendentes(plan_ranges)), &(sparse_total.unwrap_or(0))]));
     }
     if phys != 512 {
-        say(format!(
-            "bloques físicos de {phys} B (4Kn): acceso por bloque alineado; las escrituras preservan los sectores vecinos (lectura-modificación-escritura)"
-        ));
+        say(textos::tf("phys_block_note", &[&(phys)]));
     }
 
     // Puerta de regenerate : bloqueada en SSD salvo flag.
     if mode == RunMode::Regenerate {
         match gate_regenerate(media, o.ssd_wear_ok) {
             Regate::Block => {
-                say(String::from(
-                    "Bloqueado: el medio es sólido (SSD/NVMe). Regenerar páginas sanas consume ciclos P/E de toda la NAND (desgaste irreversible, sin beneficio magnético). Si aun así quieres continuar, añade --ssd-wear-ok.",
-                ));
+                say(textos::t("gate_ssd_block"));
                 return ExitCode::from(3);
             }
             Regate::Warn => {
                 if media == MediaKind::Ssd {
                     match &smart_before {
-                        Some(si) => say(format!(
-                            "aviso: regenerar sobre SSD desgasta la NAND (--ssd-wear-ok aceptado). Coste actual: {}",
-                            wear_note(si)
-                        )),
-                        None => say(String::from(
-                            "aviso: regenerar sobre SSD desgasta la NAND sin beneficio (--ssd-wear-ok aceptado)",
-                        )),
+                        Some(si) => say(textos::tf("ssd_wear_warn", &[&(wear_note(si))])),
+                        None => say(textos::t("gate_ssd_warn")),
                     }
                 } else {
-                    say(String::from(
-                        "aviso: no se pudo confirmar el tipo de medio; si fuera sólido, regenerar desgastaría la NAND sin beneficio",
-                    ));
+                    say(textos::t("gate_media_warn"));
                 }
             }
             Regate::Allow => {}
@@ -3227,45 +2711,37 @@ pub(crate) fn process_run(
     if mode == RunMode::TestWrite {
         if let Some(p) = dev_path {
             if let Some(mp) = mounted_overlap(p) {
-                say(format!(
-                    "Bloqueado: {} participa en el montaje {}; la battery reescribiría sectores mientras el sistema de archivos los usa. Desmóntalo primero o trabaja sobre una imagen.",
-                    p.display(),
-                    mp
-                ));
+                say(textos::tf("battery_mounted", &[&(p.display()), &(mp)]));
                 return ExitCode::from(3);
             }
         }
         // Ambas variantes escriben contenido adversario sobre sectores que
         // pueden guardar dato rescatable: exigen sidecar o consentimiento.
         if o.backup_dir.is_none() && !o.allow_data_loss {
-            say(String::from(if surgical {
-                "Bloqueado: la battery quirúrgica escribe patrones adversarios sobre los tramos pendientes, que suelen contener dato rescatable. Da --backup DIR (sidecar que permite restaurar) o --allow-data-loss si aceptas la pérdida."
+            say(if surgical {
+                textos::t("battery_block_surg")
             } else {
-                "Bloqueado: la battery en rango completo escribe patrones adversarios también sobre sectores sanos. Da --backup DIR (sidecar que permite restaurar) o --allow-data-loss si aceptas la pérdida; o usa --import-map para la versión quirúrgica."
-            }));
+                textos::t("battery_block_full")
+            });
             return ExitCode::from(3);
         }
         if !surgical {
             match gate_regenerate(media, o.ssd_wear_ok) {
                 Regate::Block => {
-                    say(String::from(
-                        "Bloqueado: el medio es sólido (SSD/NVMe); una battery de rango completo gastaría ciclos P/E de toda la NAND sin beneficio magnético. --ssd-wear-ok para continuar con aviso.",
-                    ));
+                    say(textos::t("battery_gate_block"));
                     return ExitCode::from(3);
                 }
                 Regate::Warn => {
                     if media == MediaKind::Ssd {
-                        say(String::from("aviso: battery sobre medio sólido: cada patrón escrito consume ciclos P/E"));
+                        say(textos::t("battery_gate_warn"));
                     } else {
-                        say(String::from(
-                            "aviso: no se pudo confirmar el tipo de medio; si fuera sólido, la battery gastaría ciclos P/E de la NAND",
-                        ));
+                        say(textos::t("battery_gate_media_warn"));
                     }
                 }
                 Regate::Allow => {}
             }
         } else if media == MediaKind::Ssd && !o.ssd_wear_ok {
-            say(String::from("aviso: la battery quirúrgica gasta ciclos P/E en los sectores pendientes de este medio sólido"));
+            say(textos::t("battery_surg_warn"));
         }
     }
 
@@ -3274,7 +2750,7 @@ pub(crate) fn process_run(
         Some(d) => match FileBackup::open(d, o.id) {
             Ok(b) => Some(b),
             Err(e) => {
-                eprintln!("error abriendo el respaldo en {}: {e}", d.display());
+                eprintln!("{}", textos::tf("backup_open_err", &[&(d.display()), &(e)]));
                 return ExitCode::from(1);
             }
         },
@@ -3285,14 +2761,12 @@ pub(crate) fn process_run(
     let mut guard = match (o.max_temp, dev_path) {
         (Some(t), Some(p)) => {
             if !smart::smart_available() {
-                say(format!(
-                    "aviso: --max-temp {t} °C solicitado, pero `smartctl` no está instalado; el control de temperatura queda inactivo"
-                ));
+                say(textos::tf("maxtemp_no_smartctl", &[&(t)]));
             }
             Some(TemperatureGuard::new(p, t))
         }
         (Some(t), None) => {
-            println!("aviso: --max-temp ignorado (SMART no disponible para una imagen de archivo; umbral {t} °C)");
+            println!("{}", textos::tf("maxtemp_image", &[&(t)]));
             None
         }
         _ => None,
@@ -3326,9 +2800,9 @@ pub(crate) fn process_run(
     // (cfmakeraw apaga ONLCR: imprimir con el raw activo escalona las filas).
     if live {
         if mode == RunMode::Regenerate {
-            println!("{}", paint.green("Regenerando…"));
+            println!("{}", paint.green(&textos::t("regen_running")));
         }
-        println!("{}", paint.yellow("ESC pausa o aborta el pase"));
+        println!("{}", paint.yellow(&textos::t("esc_hint")));
         let rows = live_rows(
             mode,
             &[Cell::Empty; GRID_CELLS],
@@ -3363,7 +2837,7 @@ pub(crate) fn process_run(
                 unit,
             };
             if let Err(e) = cp.save(&sp) {
-                eprintln!("aviso: no se pudo guardar el checkpoint: {e}");
+                eprintln!("{}", textos::tf("checkpoint_save_err", &[&(e)]));
             }
         };
         // Hook ui: sondea interrupciones (ESC en el panel vivo; bandera SIGINT/
@@ -3431,20 +2905,11 @@ pub(crate) fn process_run(
                 // RF-6: en modo degradado la línea de estado también declara
                 // la actividad de durabilidad (descargas y ya-buenas).
                 let sync_extra = if stats.sync_writes > 0 || stats.already_good > 0 {
-                    format!(" · descargas {} · ya-buenas {}", stats.sync_writes, stats.already_good)
+                    textos::tf("descargas_yabuenas_frag", &[&(stats.sync_writes), &(stats.already_good)])
                 } else {
                     String::new()
                 };
-                println!(
-                    "── sector {sector} ({pct:.2} %) · T{} U{} V{} X{} · ilegibles {}{battery}{sync_extra} · {:.1} MB · transcurrido {} · ETA ~{eta}",
-                    stats.slow1,
-                    stats.slow2,
-                    stats.slow3,
-                    stats.delays,
-                    stats.bad,
-                    done as f64 * 512.0 / 1e6,
-                    format_hms(el)
-                );
+                println!("{}", textos::tf("live_line", &[&(sector), &format!("{:.2}", pct), &(stats.slow1), &(stats.slow2), &(stats.slow3), &(stats.delays), &(stats.bad), &(battery), &(sync_extra), &format!("{:.1}", done as f64 * 512.0 / 1e6), &(format_hms(el)), &(eta)]));
             }
             if live {
                 let rows = live_rows(
@@ -3474,10 +2939,7 @@ pub(crate) fn process_run(
         let mut journal_hook = |recs: &[Record]| {
             if let Some(j) = journal_store.as_mut() {
                 if let Err(e) = j.append(recs) {
-                    eprintln!(
-                        "aviso: no se pudo volcar la cola de registros {}: {e}",
-                        j.path().display()
-                    );
+                    eprintln!("{}", textos::tf("queue_dump_err", &[&(j.path().display()), &(e)]));
                 }
             }
         };
@@ -3508,10 +2970,7 @@ pub(crate) fn process_run(
         if opts.jobs > 1 {
             // El motor paralelo reabre el objetivo en lectura independiente por
             // hebra; la fuente principal queda intacta para el after de la pasada.
-            say(format!(
-                "escaneo paralelo: {} hebras sobre tramos contiguos alineados al bloque bulk — el checkpoint avanza solo por el prefijo común",
-                opts.jobs
-            ));
+            say(textos::tf("parallel_note", &[&(opts.jobs)]));
             report = engine::scan_parallel(parallel_opener(o), &opts, hooks, draw_bar);
         } else {
             report = run(src, &opts, hooks, draw_bar);
@@ -3550,23 +3009,15 @@ pub(crate) fn process_run(
             }
         }
         match map.save(map_path.as_path()) {
-            Ok(()) => say(format!(
-                "mapa de resultados: {} sectores reparados y verificados, {} siguen pendientes → {}",
-                certified,
-                still,
-                map_path.display()
-            )),
+            Ok(()) => say(textos::tf("result_map_note", &[&(certified), &(still), &(map_path.display())])),
             Err(e) => {
-                eprintln!(
-                    "aviso: no se pudo guardar el mapa de resultados {}: {e}",
-                    map_path.display()
-                )
+                eprintln!("{}", textos::tf("result_map_save_err", &[&(map_path.display()), &(e)]))
             }
         }
         if let Some(x) = export_path.as_ref() {
             match map.export_text(x) {
-                Ok(()) => say(format!("mapa de texto exportado a {}", x.display())),
-                Err(e) => eprintln!("aviso: no se pudo exportar el mapa de texto: {e}"),
+                Ok(()) => say(textos::tf("map_exported", &[&(x.display())])),
+                Err(e) => eprintln!("{}", textos::tf("map_export_err", &[&(e)])),
             }
         }
     }
@@ -3576,87 +3027,54 @@ pub(crate) fn process_run(
         Some(p) => Checkpoint::merge_stats(p.stats, report.stats),
         None => report.stats,
     };
-    say(format!(
-        "Tiempo transcurrido: {}",
-        format_hms(t_start.elapsed().as_secs())
-    ));
-    say(format!("{} sectores inspeccionados", totals.scanned));
-    say(format!(
-        "{} sectores dañados detectados",
-        totals.bad + totals.recovered
-    ));
-    say(format!("{} sectores dañados recuperados", totals.recovered));
+    say(textos::tf("time_elapsed", &[&(format_hms(t_start.elapsed().as_secs()))]));
+    say(textos::tf("sectores_inspeccionados", &[&(totals.scanned)]));
+    say(textos::tf("danados_detectados", &[&(totals.bad + totals.recovered)]));
+    say(textos::tf("danados_recuperados", &[&(totals.recovered)]));
     if mode == RunMode::TestWrite {
-        say(format!(
-            "{} sectores superaron la battery entera (4 patrones + restauración verificada)",
-            totals.tested_ok
-        ));
+        say(textos::tf("battery_full", &[&(totals.tested_ok)]));
         if totals.marginal > 0 {
-            say(format!(
-                "aviso: {} sectores MARGINALES (M): escriben y restauran bien, pero fallan con algún patrón — sanos hoy, sospechosos mañana",
-                totals.marginal
-            ));
+            say(textos::tf("marginal_warn", &[&(totals.marginal)]));
         }
         if totals.write_fail > 0 {
-            say(format!(
-                "{} sectores con RUTA DE ESCRITURA mala (W)",
-                totals.write_fail
-            ));
+            say(textos::tf("badwrite_warn", &[&(totals.write_fail)]));
         }
     }
     if mode == RunMode::Scan {
-        say(format!("{} retardos detectados", totals.delays));
+        say(textos::tf("retardos_detectados", &[&(totals.delays)]));
         if totals.slow1 + totals.slow2 + totals.slow3 > 0 {
             if let Some(b) = o.bands {
-                say(format!(
-                    "Lentos por banda: T1(>{} ms) {}  T2(>{} ms) {}  T3(>{} ms) {}",
-                    b[0], totals.slow1, b[1], totals.slow2, b[2], totals.slow3
-                ));
+                say(textos::tf("bands_slow_line", &[&(b[0]), &(totals.slow1), &(b[1]), &(totals.slow2), &(b[2]), &(totals.slow3)]));
             }
         }
     }
     if totals.healthy_skipped > 0 {
-        say(format!(
-            "{} sectores sanos salteados (prescan o mapa ajeno)",
-            totals.healthy_skipped
-        ));
+        say(textos::tf("skipped_good", &[&(totals.healthy_skipped)]));
     }
     if totals.already_good > 0 {
         // RF-4: escrituras omitidas porque el destino ya contenía
         // exactos esos bytes — sin fingir escritura ni registro.
-        say(format!(
-            "{} unidades ya buenas (destino idéntico: se omitió la escritura física)",
-            totals.already_good
-        ));
+        say(textos::tf("already_good_units", &[&(totals.already_good)]));
         if mode == RunMode::Repair {
             // RF-9: honestidad por diseño — en repair omitir la
             // escritura es contraproducente: no reescribir un sector pendiente
             // no fuerza su remapeo.
-            say("aviso: en repair, escribir es el objetivo — la comparación previa saltó escrituras que el firmware debía recibir (no reescribir un sector pendiente NO fuerza su remapeo)".to_string());
+            say(textos::t("compare_skip_note"));
         }
     }
     if totals.sync_writes > 0 {
         // RF-6: coste REAL medido de las descargas en esta pasada.
-        say(format!(
-            "durabilidad: {} descargas ({} ms de coste medido)",
-            totals.sync_writes, totals.sync_ms
-        ));
+        say(textos::tf("durability_note", &[&(totals.sync_writes), &(totals.sync_ms)]));
     }
     if totals.backed_up > 0 {
-        say(format!(
-            "{} sectores respaldados antes de reescribir",
-            totals.backed_up
-        ));
+        say(textos::tf("backed_up_note", &[&(totals.backed_up)]));
     }
     if totals.data_lost > 0 {
-        say(format!(
-            "aviso: {} sectores ilegibles reescritos con ceros (destructivo, --allow-data-loss)",
-            totals.data_lost
-        ));
+        say(textos::tf("zeros_written_warn", &[&(totals.data_lost)]));
     }
     if let Some(g) = &guard {
         if let Some(si) = &g.last {
-            say(format!("SMART al final: {}", si.deltas_note()));
+            say(textos::tf("smart_end", &[&(si.deltas_note())]));
         }
     }
     // Deltas SMART de la pasada : primera instantánea → última.
@@ -3670,11 +3088,11 @@ pub(crate) fn process_run(
                     let fw = if matches!(mode, RunMode::Repair | RunMode::Refresh)
                         && totals.sync_writes > 0
                     {
-                        format!(" · escrituras forzosas con descarga: {}", totals.sync_writes)
+                        textos::tf("forced_writes_frag", &[&(totals.sync_writes)])
                     } else {
                         String::new()
                     };
-                    say(format!("SMART durante la pasada: {d}{fw}"));
+                    say(textos::tf("smart_during", &[&(d), &(fw)]));
                 }
             }
             Err(_) => {}
@@ -3704,16 +3122,9 @@ pub(crate) fn process_run(
         if !o.no_log {
             write_chain(o, unit, report.records.clone(), src.sector_count(), cola);
         }
-        say(format!(
-            "PASE ABORTADO en sector {}. Guardado checkpoint: {} — reanuda con --resume o eligiendo esta unidad en el menú.",
-            report.last_sector,
-            sp.display()
-        ));
+        say(textos::tf("pass_aborted", &[&(report.last_sector), &(sp.display())]));
         if surgical {
-            say(format!(
-                "los tramos pendientes quedaron en {}: --resume los retoma sin volver a dar el mapfile",
-                state::ranges_path(&o.log_dir, unit).display()
-            ));
+            say(textos::tf("ranges_saved", &[&(state::ranges_path(&o.log_dir, unit).display())]));
         }
         return ExitCode::from(1);
     }
@@ -4701,7 +4112,7 @@ mod tests {
         // El techo es del motor y se avisa; 1 hebra es el escaneo de siempre.
         let (j, a) = jobs_decision(Some(9), RunMode::Scan, false, MediaKind::Ssd).unwrap();
         assert_eq!(j, engine::MAX_JOBS);
-        assert!(a.unwrap().contains("recortado"), "el recorte se dice");
+        assert!(a.unwrap().contains("clamped"), "el recorte se dice");
         assert_eq!(
             jobs_decision(Some(1), RunMode::Scan, false, MediaKind::Hdd),
             Ok((1, None))
@@ -5039,12 +4450,12 @@ mod tests {
             "ningún hueco de refresco se estanca en segundos (peor {peor:?})"
         );
         assert!(
-            lineas.iter().any(|l| l.contains("modo ESCANEO")),
+            lineas.iter().any(|l| l.contains("SCAN mode")),
             "la cabecera de la pasada llega al panel: {lineas:?}"
         );
         assert_ne!(code, ExitCode::SUCCESS, "cancelada: la pasada no se completó");
         assert!(
-            lineas.iter().any(|l| l.contains("PASE ABORTADO")),
+            lineas.iter().any(|l| l.contains("PASS ABORTED")),
             "el panel ve el aviso honesto de abortado: {lineas:?}"
         );
         // semántica 0.7.0 intacta: checkpoint en el sector exacto de la pausa

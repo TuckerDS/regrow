@@ -503,9 +503,11 @@ mod tests {
         // El disco es ahora más pequeño que el progreso: nada que reanudar.
         assert_eq!(resume_plan(&cp, RunMode::Scan, 500), None);
         // Nota legible usada por el menú y el panel de estadísticas.
+        // Transición en curso: el idioma vive en el catálogo; el cuerpo de
+        // resume_note se traduce en la migración de los módulos.
         assert_eq!(
             resume_note(&cp),
-            "ESCANEO interrumpida: 500 sectores completados, reanuda en el sector 500 (rango 0..1000)"
+            "SCAN interrumpida: 500 sectores completados, reanuda en el sector 500 (rango 0..1000)"
         );
     }
 

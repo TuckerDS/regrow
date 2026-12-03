@@ -680,7 +680,7 @@ mod tests {
         let j = row(&rows, "paralelismo jobs");
         assert!(j.disponible);
         assert!(j.valor.contains(&engine::MAX_JOBS.to_string()), "recortado al techo: {}", j.valor);
-        assert!(j.motivo.contains("techo"), "{}", j.motivo);
+        assert!(j.motivo.contains("ceiling"), "{}", j.motivo);
 
         // --jobs 1 en mecánico es legítimo: forzar mono-hilo, no es un rechazo
         let mut o = base_opts();
