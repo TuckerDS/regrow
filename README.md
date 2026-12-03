@@ -13,9 +13,10 @@ them, running from the host operating system — no boot floppy, no bootloader.
 It reads raw sectors, tells healthy sectors apart from slow and unreadable
 ones, forces the drive to remap the bad ones (backing their content up first),
 images a failing disk to a fault-tolerant file with resumable progress, and
-stress-tests the write path of every sector it touches. Written in Rust using
-only the standard library: one binary, zero dependencies, for macOS, Linux and
-Windows.
+stress-tests the write path of every sector it touches. Written in Rust: the
+engine and the field build (`--no-default-features`) use only the standard
+library — zero dependencies, one binary, for macOS, Linux and Windows; the
+optional live interface adds a single direct dependency (crossterm).
 
 ---
 
@@ -51,9 +52,10 @@ utilidades distintas.
 - **Sin disquete de arranque ni bootloader.** Trabaja desde macOS, Linux o
   Windows sobre el dispositivo crudo (`/dev/rdiskN`, `/dev/sdX`,
   `\\.\PhysicalDriveN`) o sobre una imagen de archivo.
-- **Un binario, cero dependencias.** Escrito en Rust usando solo la biblioteca
-  estándar (sin *crates*): ni OpenSSL, ni libclang, ni Python. Se compila para
-  las tres plataformas desde un único código.
+- **Motor sin dependencias.** El motor y el build de campo (`--no-default-features`)
+  usan solo la biblioteca estándar (sin *crates*): ni OpenSSL, ni libclang, ni
+  Python. La interfaz viva opcional añade una única dependencia directa
+  (crossterm). Se compila para las tres plataformas desde un único código.
 - **Progreso que no se pierde.** Cada pasada deja un registro y un punto de
   reanudación (checkpoint y mapfile reescritos al menos cada 60 s, aun con el
   medio extremadamente lento); Ctrl+C y `kill` abortan por sector, sin perder
@@ -61,11 +63,12 @@ utilidades distintas.
 
 ## Estado actual
 
-Versión **0.6.0** — en uso sobre operaciones de recuperación reales.
+Versión **0.7.0** — en uso sobre operaciones de recuperación reales. En `main`
+avanza la interfaz viva bilingüe (la 0.8.0).
 
 | Ya disponible | En camino |
 |---|---|
-| `scan` / `repair` / `refresh` / `regenerate` / `prescan` / `speedtest` / `smart` / `selftest` | panel TUI interactivo mejorado |
+| `scan` / `repair` / `refresh` / `regenerate` / `prescan` / `speedtest` / `smart` / `selftest` | paneles de islotes y lanzamiento en la interfaz viva (0.8.0) |
 | `rescue`: disco→imagen por fases (bloques directos, división binaria, rascado sector a sector, pasada inversa) con sidecar de respaldo previo | |
 | Control de ritmo y reanudación del rescate: `--rate-limit`, `--min-read-rate`, `--max-error-rate`, `--requeue`, `--preview`, `--log-rates` | firmas de tallado ampliadas y más fabricantes en la escalera de nombres |
 | `rescue --generate-map` (herencias de `dd`: el mapa se deduce de la imagen) y `--skip-adaptive` (salto adaptativo tras bloques fallidos) | |
@@ -145,17 +148,20 @@ completa: `regrow --help`.
 ## Compilar y binarios
 
 ```bash
-cargo build --release                  # nativo, sin dependencias
-scripts/dist.sh                        # trío publicable en build/dist/:
-                                       #   regrow-macos, regrow-linux (estático),
-                                       #   regrow-windows-x64.exe
+cargo build --release                           # nativo, con interfaz viva (crossterm)
+cargo build --release --no-default-features     # build de campo: cero dependencias
+scripts/dist.sh                                 # seis binarios publicables en build/dist/:
+                                                #   regrow-macos, regrow-linux (estático),
+                                                #   regrow-windows-x64.exe — y sus gemelos -std
 ```
 
 `scripts/dist.sh` usa mingw-w64 (Windows) y un enlazador musl (Linux estático,
 para que el binario no quede atado a la glibc de la máquina de build); quien no
-los tenga simplemente no genera ese binario. Requiere Rust 2021. No hay *crates*
-en `Cargo.toml`: el acceso de bajo nivel se hace con llamadas directas a la libc
-y a la API de Windows.
+los tenga simplemente no genera ese binario. Requiere Rust 2021. El build de
+campo no tiene *crates*: el acceso de bajo nivel se hace con llamadas directas
+a la libc y a la API de Windows; los nombres sin sufijo `-std` añaden la
+interfaz viva con su única dependencia directa (crossterm). La suite se prueba
+en CI sobre las dos variantes y los tres sistemas.
 
 La suite normal no toca discos ni mueve grandes volúmenes. El guardián del
 rendimiento del barrido sí: crea un banco sintético de 800 MiB y mide las tres
