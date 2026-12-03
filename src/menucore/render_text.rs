@@ -848,6 +848,132 @@ fn run_recover_view(io: &mut dyn KeyIO, o: &CommonOpts, modo: RecoverMode) {
     ]);
 }
 
+// ---------- MAPAS: viewers de resultado corto sobre el mapfile -------------
+
+/// Validación de la resolución de surfmap en el menú: vacío = la de siempre,
+/// y solo se acepta 16..=8192; lo demás es None (el llamador anuncia la nota
+/// honesta y sigue con el default). El tope coincide con el del CLI.
+pub fn surfmap_cells(line: &str) -> Option<usize> {
+    let s = line.trim();
+    if s.is_empty() {
+        return Some(crate::surfmap::SURFMAP_DEFAULT_CELLS);
+    }
+    let n: u32 = s.parse().ok()?;
+    if (16..=8192).contains(&n) {
+        Some(n as usize)
+    } else {
+        None
+    }
+}
+
+/// Los cinco viewers vivos de MAPAS (más la declinación honesta de annotate)
+/// reutilizan los verbos y la gramática de `regrow maps`: stats, diff, export,
+/// import y surfmap. El menú solo pregunta rutas; jamás reimplementa formatos.
+pub fn run_maps_view(io: &mut dyn KeyIO, o: &CommonOpts, item: super::app::MapasItem) -> ExitCode {
+    let Some(map) = &o.map_path else {
+        println!("los viewers de MAPAS trabajan sobre el mapfile de la pasada: señálalo con --map al arrancar el menú");
+        return ExitCode::from(2);
+    };
+    let map_s = map.to_string_lossy().into_owned();
+    match item {
+        super::app::MapasItem::Stats => crate::mapops::cli_maps(&["status".into(), map_s]),
+        super::app::MapasItem::Diff => match ask(io, "otro mapfile para comparar (vacío cancela): ") {
+            Some(p) if !p.trim().is_empty() && p.trim() != "esc" => {
+                crate::mapops::cli_maps(&["diff".into(), map_s, p.trim().to_string()])
+            }
+            _ => {
+                println!("(diff necesita un segundo mapfile: sin él no hay comparación honesta)");
+                ExitCode::from(2)
+            }
+        },
+        super::app::MapasItem::Export => match ask(
+            io,
+            "archivo de texto de salida (formato ddrescue; vacío cancela): ",
+        ) {
+            Some(p) if !p.trim().is_empty() && p.trim() != "esc" => {
+                crate::mapops::cli_maps(&["export".into(), map_s, p.trim().to_string()])
+            }
+            _ => {
+                println!("(export necesita un archivo de salida)");
+                ExitCode::from(2)
+            }
+        },
+        super::app::MapasItem::Import => match ask(io, "mapfile de texto a importar (vacío cancela): ") {
+            Some(t) if !t.trim().is_empty() && t.trim() != "esc" => {
+                let texto = t.trim().to_string();
+                let destino = match ask(io, "mapfile binario de destino (vacío = <texto>.map): ") {
+                    Some(d) if !d.trim().is_empty() && d.trim() != "esc" => d.trim().to_string(),
+                    _ => {
+                        let mut s = texto.clone();
+                        s.push_str(".map");
+                        s
+                    }
+                };
+                crate::mapops::cli_maps(&["import".into(), texto, "--out".into(), destino])
+            }
+            _ => {
+                println!("(import necesita un mapfile de texto)");
+                ExitCode::from(2)
+            }
+        },
+        super::app::MapasItem::Annotate => {
+            println!("(annotate toca el mapa: llega con el mapa de islotes; por ahora `regrow maps annotate …` desde la CLI)");
+            ExitCode::from(2)
+        }
+        super::app::MapasItem::Surfmap => {
+            // Lanzamiento ligero: el dominio lo fija el propio mapa binario;
+            // la resolución se valida aquí. Se dibuja con el MISMO productor
+            // del CLI (`surfmap::render_mapfile`) y el mismo default de salida
+            // (<mapa>.surfmap.html); la ruta escrita se muestra al operador.
+            let m = match crate::mapfile::MapFile::load(map) {
+                Ok(m) => m,
+                Err(e) => {
+                    println!("no se pudo leer el mapfile: {e}");
+                    return ExitCode::from(1);
+                }
+            };
+            let cells = match ask(io, "resolución [1024] (16..8192): ") {
+                Some(l) => match surfmap_cells(&l) {
+                    Some(c) => c,
+                    None => {
+                        println!("(resolución fuera de 16..8192; se usa la de siempre, 1024)");
+                        crate::surfmap::SURFMAP_DEFAULT_CELLS
+                    }
+                },
+                None => crate::surfmap::SURFMAP_DEFAULT_CELLS,
+            };
+            let out = match ask(io, "archivo HTML de salida (vacío = junto al mapa): ") {
+                Some(p) if !p.trim().is_empty() && p.trim() != "esc" => PathBuf::from(p.trim()),
+                _ => {
+                    let mut s = map_s;
+                    s.push_str(".surfmap.html");
+                    PathBuf::from(s)
+                }
+            };
+            let html = match crate::surfmap::render_mapfile(&m, cells, 0, m.sector_count) {
+                Ok(h) => h,
+                Err(e) => {
+                    println!("{e}");
+                    return ExitCode::from(1);
+                }
+            };
+            match std::fs::write(&out, html.as_bytes()) {
+                Ok(()) => {
+                    println!(
+                        "estado del rescate escrito en {} (ábrelo en el navegador)",
+                        out.display()
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    println!("no se puede escribir {}: {e}", out.display());
+                    ExitCode::from(1)
+                }
+            }
+        }
+    }
+}
+
 // ---------- panel de estadísticas por unidad ----------
 
 /// Una entrada del mapa de unidades: archivo DISK*.LOG (o legacy HDD*.LOG)
@@ -1142,7 +1268,12 @@ pub fn group_lines(g: Group) -> Vec<String> {
         ],
         Group::Mapas => vec![
             "GRUPO · MAPAS Y VISUALIZACIÓN".into(),
-            " (stats/diff/export/import/surfmap: por ahora desde la CLI `regrow maps …`)".into(),
+            " 1. Stats (estado del mapfile: el mismo informe de `regrow maps status`)".into(),
+            " 2. Diff contra otro mapfile".into(),
+            " 3. Export a texto (formato ddrescue; la gramática golden intacta)".into(),
+            " 4. Import desde texto (propio o de ddrescue)".into(),
+            " 5. Annotate (por ahora desde la CLI `regrow maps annotate …`)".into(),
+            " 6. Surfmap → HTML (resolución validada 16..8192; regenerable, abre en el navegador)".into(),
             "Esc: volver".into(),
         ],
         Group::Medio => vec![
@@ -1454,20 +1585,38 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                 state.next(Key::Esc);
             }
             Screen::ViewerMaps(item) => {
-                view.with_plain(&mut |_v| {
-                    println!(
-                        "(mapa {} llega con la interfaz viva; por ahora `regrow maps …` desde la CLI)",
-                        match item {
-                            super::app::MapasItem::Stats => "stats",
-                            super::app::MapasItem::Diff => "diff",
-                            super::app::MapasItem::Export => "export",
-                            super::app::MapasItem::Import => "import",
-                            super::app::MapasItem::Annotate => "annotate",
-                            super::app::MapasItem::Surfmap => "surfmap",
+                if item == super::app::MapasItem::Surfmap {
+                    // Lanzamiento ligero (como lo fija la máquina): la pantalla
+                    // lo anuncia y Enter lo lanza; el HTML se muestra tal cual.
+                    let lines = vec![
+                        objective_bar(&ctx),
+                        "surfmap → HTML: estado completo del rescate sobre el mapa (regenerable; ábrelo en el navegador)".into(),
+                        "(dominio: el propio mapfile (--map) · resolución validada 16..8192)".into(),
+                        "Enter lanzar · Esc volver".into(),
+                    ];
+                    view.show_screen("MAPAS · surfmap", &lines);
+                    let key = match io.read_key("Enter lanzar · Esc volver: ") {
+                        Some(k) => k,
+                        None => return ExitCode::SUCCESS,
+                    };
+                    match state.next(key) {
+                        Transition::EjecutarLigero(super::app::Action::Surfmap) => {
+                            view.with_plain(&mut |_v| {
+                                let _ = run_maps_view(io, &o, super::app::MapasItem::Surfmap);
+                            });
+                            state.next(Key::Esc);
                         }
-                    );
-                });
-                state.next(Key::Esc);
+                        Transition::Salir => return ExitCode::SUCCESS,
+                        _ => {}
+                    }
+                } else {
+                    // stats/diff/export/import: pantalla = resultado, por los
+                    // mismos verbos y la misma gramática de `regrow maps`.
+                    view.with_plain(&mut |_v| {
+                        let _ = run_maps_view(io, &o, item);
+                    });
+                    state.next(Key::Esc);
+                }
             }
             Screen::ViewerSmart(item) => match item {
                 super::app::SmartItem::Smart => {
@@ -2157,9 +2306,16 @@ mod tests {
     #[test]
     fn mapas_y_smart_degradan_a_nota_honest() {
         // el bucle los imprime y vuelve; basta con que las filas existan
-        let v = group_lines(Group::Mapas);
-        assert!(v[1].contains("regrow maps"));
         assert!(group_lines(Group::Medio)[1].contains("SMART"));
+        // T17 reemplaza el cartel transitorio «por ahora desde la CLI» por
+        // el submenú funcional que fija el mockup (stats/diff/export/import/
+        // annotate/surfmap); la gramática export/import sigue siendo golden.
+        let v = group_lines(Group::Mapas);
+        for (i, clave) in [(1, "Stats"), (2, "Diff"), (3, "Export"), (4, "Import")] {
+            assert!(v[i].contains(clave), "{v:#?}");
+        }
+        assert!(v[5].contains("annotate"), "annotate aún honestamente CLI: {v:#?}");
+        assert!(v[6].contains("8192"), "surfmap anunciado con validación: {v:#?}");
         // MapasItem existe para el viewer vivo
         let _ = MapasItem::Stats;
     }
@@ -2366,5 +2522,144 @@ mod tests {
             .collect::<String>()
             .to_lowercase();
         assert!(rec.contains("metadatos") && rec.contains("carving"), "{v:#?}");
+    }
+
+    /// Mapfile de prueba con mezcla de estados (bueno/duro/rascado) y el
+    /// dominio cubierto por entradas: el export solo escribe filas existentes,
+    /// y el import sin --domain deriva el dominio de esas filas (gramática CLI).
+    fn mapa_de_prueba(dir: &PathBuf, nombre: &str) -> PathBuf {
+        let mut m = crate::mapfile::MapFile::new(4096);
+        m.set(0, 100, crate::mapfile::MapStatus::Good, 0);
+        m.set(100, 50, crate::mapfile::MapStatus::Failed, 0);
+        m.set(150, 10, crate::mapfile::MapStatus::Scraped, 2);
+        m.set(160, 3936, crate::mapfile::MapStatus::Failed, 0);
+        let p = dir.join(nombre);
+        m.save(&p).unwrap();
+        p
+    }
+
+    #[test]
+    fn los_viewers_de_mapas_reutilizan_el_verbo_cli_y_no_tocan_el_mapa() {
+        let dir = temp_dir("mapasview");
+        let mp = mapa_de_prueba(&dir, "m.map");
+        let antes = fs::read(&mp).unwrap();
+        let mut o = opts(dir.join("x.img"), &dir, 55);
+        o.map_path = Some(mp.clone());
+        let mut io = ScriptIO::new(Vec::<String>::new());
+        assert_eq!(
+            run_maps_view(&mut io, &o, MapasItem::Stats),
+            ExitCode::SUCCESS,
+            "stats es el informe de la CLI"
+        );
+        assert_eq!(fs::read(&mp).unwrap(), antes, "stats no escribe");
+        // sin mapfile señalado el viewer declina con la palabra honesta
+        let mut o2 = opts(dir.join("x.img"), &dir, 55);
+        o2.map_path = None;
+        let mut io2 = ScriptIO::new(Vec::<String>::new());
+        assert_eq!(
+            run_maps_view(&mut io2, &o2, MapasItem::Stats),
+            ExitCode::from(2),
+            "sin --map no hay viewer que inventar"
+        );
+        // annotate aún no es viewer vivo: declinación honesta (M17)
+        let mut io3 = ScriptIO::new(Vec::<String>::new());
+        assert_ne!(
+            run_maps_view(&mut io3, &o, MapasItem::Annotate),
+            ExitCode::SUCCESS
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn el_diff_del_menu_pide_segundo_mapa_o_declina() {
+        let dir = temp_dir("mapadiff");
+        let mp = mapa_de_prueba(&dir, "a.map");
+        let mp2 = mapa_de_prueba(&dir, "b.map");
+        let mut o = opts(dir.join("x.img"), &dir, 55);
+        o.map_path = Some(mp);
+        let mut io = ScriptIO::new(vec![mp2.to_string_lossy().into_owned()]);
+        assert_eq!(run_maps_view(&mut io, &o, MapasItem::Diff), ExitCode::SUCCESS);
+        let mut io2 = ScriptIO::new(Vec::<String>::new());
+        assert_ne!(
+            run_maps_view(&mut io2, &o, MapasItem::Diff),
+            ExitCode::SUCCESS,
+            "sin segundo mapa no hay comparación honesta"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn el_export_del_menu_saca_texto_ddrescue_y_el_import_vuelve_al_mismo_estado() {
+        // La gramática export/import es la golden de mapfile: el menú solo
+        // pregunta las rutas, jamás reescribe el formato.
+        let dir = temp_dir("mapaexpo");
+        let mp = mapa_de_prueba(&dir, "m.map");
+        let mut o = opts(dir.join("x.img"), &dir, 55);
+        o.map_path = Some(mp.clone());
+        let txt = dir.join("exp.txt");
+        let mut io = ScriptIO::new(vec![txt.to_string_lossy().into_owned()]);
+        assert_eq!(
+            run_maps_view(&mut io, &o, MapasItem::Export),
+            ExitCode::SUCCESS
+        );
+        let texto = fs::read_to_string(&txt).unwrap();
+        assert!(texto.contains("# Mapfile. Created by regrow"));
+        assert!(texto.contains("0x00000000  0x0000c800"), "{texto}");
+
+        // import: destino vacío = <texto>.map al lado; el estado debe volver idéntico
+        let mut io2 = ScriptIO::new(vec![txt.to_string_lossy().into_owned(), String::new()]);
+        assert_eq!(
+            run_maps_view(&mut io2, &o, MapasItem::Import),
+            ExitCode::SUCCESS
+        );
+        let original = crate::mapfile::MapFile::load(&mp).unwrap();
+        let round = crate::mapfile::MapFile::load(&dir.join("exp.txt.map")).unwrap();
+        assert_eq!(round.sector_count, original.sector_count);
+        assert_eq!(round.stats(), original.stats(), "ida y vuelta sin pérdida");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn la_resolucion_del_surfmap_se_valida_de_16_a_8192() {
+        assert_eq!(surfmap_cells(""), Some(1024));
+        assert_eq!(surfmap_cells("2048"), Some(2048));
+        assert_eq!(surfmap_cells("16"), Some(16));
+        assert_eq!(surfmap_cells("8192"), Some(8192));
+        assert_eq!(surfmap_cells("15"), None);
+        assert_eq!(surfmap_cells("8193"), None);
+        assert_eq!(surfmap_cells("abc"), None);
+    }
+
+    #[test]
+    fn el_surfmap_del_menu_dibuja_el_estado_del_mapa_en_html() {
+        // Lanzamiento ligero: el mapa señala el dominio; la resolución se
+        // valida en el menú y la salida se muestra al operador.
+        let dir = temp_dir("surfmenu");
+        let mp = mapa_de_prueba(&dir, "s.map");
+        let mut o = opts(dir.join("x.img"), &dir, 55);
+        o.map_path = Some(mp);
+        let html = dir.join("surf.html");
+        let mut io = ScriptIO::new(vec![
+            "2048".to_string(),
+            html.to_string_lossy().into_owned(),
+        ]);
+        assert_eq!(
+            run_maps_view(&mut io, &o, MapasItem::Surfmap),
+            ExitCode::SUCCESS
+        );
+        let doc = fs::read_to_string(&html).unwrap();
+        assert!(doc.contains("<html") || doc.contains("<!DOCTYPE"), "{doc}");
+        // resolución fuera de rango: nota honesta y default 1024, sin re-preguntar
+        let html2 = dir.join("surf2.html");
+        let mut io2 = ScriptIO::new(vec![
+            "15".to_string(),
+            html2.to_string_lossy().into_owned(),
+        ]);
+        assert_eq!(
+            run_maps_view(&mut io2, &o, MapasItem::Surfmap),
+            ExitCode::SUCCESS
+        );
+        assert!(html2.exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 }
