@@ -900,7 +900,7 @@ fn run_menu(o: &CommonOpts) -> ExitCode {
     }
 }
 
-fn cli_smart(args: &[String]) -> ExitCode {
+pub(crate) fn cli_smart(args: &[String]) -> ExitCode {
     let o = parse_common(args);
     let (_label, dev, src) = match open_target(&o, false) {
         Ok(v) => v,
@@ -938,7 +938,7 @@ fn cli_smart(args: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn cli_selftest(args: &[String]) -> ExitCode {
+pub(crate) fn cli_selftest(args: &[String]) -> ExitCode {
     let (action, rest): (String, Vec<String>) = match args.first().map(|s| s.as_str()) {
         Some(a @ ("status" | "short" | "long" | "conveyance" | "abort")) => (a.to_string(), args[1..].to_vec()),
         _ => ("status".to_string(), args.to_vec()),
@@ -2177,7 +2177,7 @@ fn cli_prescan(o: &CommonOpts) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn cli_speedtest(o: &CommonOpts) -> ExitCode {
+pub(crate) fn cli_speedtest(o: &CommonOpts) -> ExitCode {
     let (label, dev, mut src) = match open_target(o, false) {
         Ok(v) => v,
         Err((msg, code)) => {

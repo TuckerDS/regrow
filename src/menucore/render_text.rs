@@ -26,7 +26,7 @@ use crate::state::{
 use crate::{process_run, CommonOpts};
 
 use super::app::{
-    Action, AppState, Group, Key, PasadaVista, PostPasada, Screen, Transition,
+    Action, AppState, Group, Key, PasadaVista, PostPasada, Screen, SelftestKind, Transition,
 };
 use super::model::{self, Objective};
 
@@ -324,6 +324,7 @@ pub fn action_label(a: Action) -> &'static str {
         Action::Sanitize => "sanitize",
         Action::Surfmap => "mapa de superficie",
         Action::Reanudar => "reanudar pasada interrumpida",
+        Action::Selftest(_) => "selftest",
     }
 }
 
@@ -431,6 +432,15 @@ pub fn launch_lines(state: &AppState, ctx: &Ctx, o: &CommonOpts, a: Action) -> V
             v.push("Discrimina ilegibles (B), ruta de escritura mala (W) y sectores marginales (M):".into());
             v.push("escriben y restauran bien, pero fallan con algún patrón — sanos hoy, sospechosos mañana.".into());
             v.push("Nunca corre sobre un disco montado; los ilegibles no se escriben sin --allow-data-loss.".into());
+        }
+        Action::Speedtest => {
+            v.push(String::new());
+            v.push("Solo lectura: mide el ritmo del rango (lineal) o el tiempo de posicionamiento (seek: 256 lecturas aleatorias, mapa reproducible).".into());
+            v.push(format!(
+                "Modo elegido: {}  ·  tecla s: seek · tecla l: lineal",
+                if state.speed_seek { "SEEK (posicionamiento)" } else { "LINEAL (secuencial)" }
+            ));
+            v.push("No escribe datos: sin registro y sin checkpoint.".into());
         }
         Action::Reanudar => {
             if let Some(cp) = &ctx.pending {
@@ -665,6 +675,53 @@ pub fn run_fs_view(o: &CommonOpts) {
         args.extend_from_slice(&["--map".into(), m.display().to_string()]);
     }
     let _ = crate::fsops::cli_fs(&args);
+}
+
+// ---------- MEDIO: smart / selftest / speedtest (los tres de solo lectura) --
+
+/// Target del runner: como lo abriría la CLI (crudo, dev o imagen).
+fn target_args(o: &CommonOpts, head: &[&str]) -> Vec<String> {
+    let mut args: Vec<String> = head.iter().map(|s| s.to_string()).collect();
+    if let Some(n) = o.raw {
+        args.extend_from_slice(&["--raw".into(), n.to_string()]);
+    } else if let Some(p) = &o.dev {
+        args.extend_from_slice(&["--dev".into(), p.display().to_string()]);
+    } else if let Some(p) = &o.image {
+        args.push(p.display().to_string());
+    }
+    if o.id_explicit {
+        args.extend_from_slice(&["--id".into(), o.id.to_string()]);
+    }
+    args
+}
+
+/// MEDIO · smart: la pantalla ES el resultado, con la MISMA salida (y el
+/// mismo código) que `regrow smart`: SMART si hay dispositivo, forense ATA
+/// cuando el paso directo existe, y la palabra honesta cuando no.
+pub fn run_smart_view(o: &CommonOpts) -> ExitCode {
+    crate::cli_smart(&target_args(o, &[]))
+}
+
+/// MEDIO · selftest: `None` imprime el registro; una variante inicia o
+/// aborta el mandato smartctl correspondiente. Sobre imagen, la CLI dice la
+/// verdad (rc 2) y nada se inicia.
+pub fn run_selftest_view(o: &CommonOpts, kind: Option<SelftestKind>) -> ExitCode {
+    let head: &[&str] = match kind {
+        None => &["status"],
+        Some(SelftestKind::Corto) => &["short"],
+        Some(SelftestKind::Largo) => &["long"],
+        Some(SelftestKind::Conveyance) => &["conveyance"],
+        Some(SelftestKind::Abortar) => &["abort"],
+    };
+    crate::cli_selftest(&target_args(o, head))
+}
+
+/// PASADAS · speedtest: línea o seek, por el MISMO camino que la CLI
+/// (`cli_speedtest` con sus `build_opts` dentro). No escribe datos: sin log
+/// y sin checkpoint.
+pub fn run_speedtest_view(o: &mut CommonOpts, seek: bool) -> ExitCode {
+    o.seek = seek;
+    crate::cli_speedtest(o)
 }
 
 fn run_recover_view(io: &mut dyn KeyIO, o: &CommonOpts) {
@@ -969,7 +1026,7 @@ pub fn group_lines(g: Group) -> Vec<String> {
             " 3. Refrescar sectores lentos".into(),
             " 4. Regenerar rango".into(),
             " 5. Prescan (por ahora desde la CLI)".into(),
-            " 6. Speedtest (por ahora desde la CLI)".into(),
+            " 6. Speedtest (lineal o seek, solo lectura)".into(),
             "Esc: volver".into(),
         ],
         Group::Rescate => vec![
@@ -991,8 +1048,8 @@ pub fn group_lines(g: Group) -> Vec<String> {
         ],
         Group::Medio => vec![
             "GRUPO · MEDIO".into(),
-            " 1. SMART (llega con la interfaz viva)".into(),
-            " 2. Selftest (llega con la interfaz viva)".into(),
+            " 1. SMART (atributos y forense ATA, solo lectura)".into(),
+            " 2. Selftest (registro; iniciar C/L/V y abortar — mandatos smartctl)".into(),
             " 3. Battery multipatrón († ESCRIBIR: escribe 00/AA/55/FF y restaura)".into(),
             " 4. Sanitize († BORRAR: llega con la interfaz viva; por ahora desde la CLI)".into(),
             "Esc: volver".into(),
@@ -1313,18 +1370,44 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                 });
                 state.next(Key::Esc);
             }
-            Screen::ViewerSmart(item) => {
-                view.with_plain(&mut |_v| {
-                    println!(
-                        "({} llega con la interfaz viva; por ahora `regrow smart …` desde la CLI)",
-                        match item {
-                            super::app::SmartItem::Smart => "smart",
-                            super::app::SmartItem::Selftest => "selftest",
+            Screen::ViewerSmart(item) => match item {
+                super::app::SmartItem::Smart => {
+                    // La pantalla ES el resultado: la misma gramática (y el
+                    // mismo código) que `regrow smart`, bajando a pantalla
+                    // normal como toda salida del motor.
+                    view.with_plain(&mut |_v| {
+                        let _ = run_smart_view(&o);
+                    });
+                    state.next(Key::Esc);
+                }
+                super::app::SmartItem::Selftest => {
+                    // Primero el registro de smartctl, tal cual; la letra
+                    // inicia o aborta y la pantalla se reentra con el
+                    // registro ya actualizado.
+                    view.with_plain(&mut |_v| {
+                        let _ = run_selftest_view(&o, None);
+                    });
+                    let lines = vec![
+                        "selftest: [C]orta · [L]arga · [V]conveyance · [A]abortar".to_string(),
+                        "(mandatos smartctl: ningún selftest escribe datos; sobre una imagen no hay selftest)".to_string(),
+                        "Esc: volver".to_string(),
+                    ];
+                    view.show_screen("SELFTEST", &lines);
+                    let key = match io.read_key("letra (o Esc): ") {
+                        Some(k) => k,
+                        None => return ExitCode::SUCCESS,
+                    };
+                    match state.next(key) {
+                        Transition::EjecutarLigero(Action::Selftest(k)) => {
+                            view.with_plain(&mut |_v| {
+                                let _ = run_selftest_view(&o, Some(k));
+                            });
                         }
-                    );
-                });
-                state.next(Key::Esc);
-            }
+                        Transition::Salir => return ExitCode::SUCCESS,
+                        _ => {}
+                    }
+                }
+            },
             Screen::Islotes | Screen::IslotesVentana => {
                 view.with_plain(&mut |_v| {
                     println!("(el mapa de islotes y su ventana derivada llegan con M17)");
@@ -1397,6 +1480,39 @@ fn launch_action(
     match a {
         Action::Recover => {
             run_recover_view(io, o);
+            state.next(Key::Esc);
+        }
+        Action::Speedtest => {
+            // No es un modo del motor: cronómetro puro de solo lectura, por el
+            // mismo camino de la CLI (build_opts dentro). El ajuste del panel
+            // se aplica como en cualquier pasada; el dominio es rango o ventana
+            // (si la CLI no lo fijó con --start/--end, se pregunta).
+            let mut oo = opts_efectivos(o, &state.ajuste);
+            let total64 = ctx.total as u64;
+            if oo.start == 0 && oo.end.is_none() {
+                let start = match ask_sector(io, "primer sector (vacío = 0, Mb con 'M'): ", 0, total64) {
+                    Some(v) => v,
+                    None => {
+                        state.next(Key::Esc);
+                        return;
+                    }
+                };
+                let end = match ask_sector(
+                    io,
+                    "último sector exclusivo (vacío = total, Mb con 'M'): ",
+                    total64,
+                    total64,
+                ) {
+                    Some(v) => v,
+                    None => {
+                        state.next(Key::Esc);
+                        return;
+                    }
+                };
+                oo.start = start.min(u32::MAX as u64) as u32;
+                oo.end = Some(end.min(u32::MAX as u64) as u32);
+            }
+            let _ = run_speedtest_view(&mut oo, state.speed_seek);
             state.next(Key::Esc);
         }
         _ => {
@@ -1947,5 +2063,40 @@ mod tests {
         assert!(group_lines(Group::Medio)[1].contains("SMART"));
         // MapasItem existe para el viewer vivo
         let _ = MapasItem::Stats;
+    }
+
+    #[test]
+    fn el_speedtest_del_menu_cronometra_sin_escribir_nada() {
+        // El lanzamiento speedtest del menú usa el mismo camino que la CLI
+        // (build_opts dentro) y es de SOLO LECTURA: sin log, sin checkpoint.
+        let dir = temp_dir("speedmenu");
+        let img = dir.join("s.img");
+        fs::write(&img, vec![0xA5u8; 512 * 64]).unwrap();
+        let mut o = opts(img, &dir, 7);
+        assert_eq!(run_speedtest_view(&mut o, false), ExitCode::SUCCESS, "lineal");
+        assert_eq!(run_speedtest_view(&mut o, true), ExitCode::SUCCESS, "seek");
+        // ninguna escritura: ni registros ni checkpoint en el log-dir
+        let diskstats = dir.join("diskstats");
+        let vacio = !diskstats.exists()
+            || diskstats.read_dir().map(|mut d| d.next().is_none()).unwrap_or(false);
+        assert!(vacio, "speedtest no debe dejar registros ni checkpoint");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn las_vistas_smart_y_selftest_de_una_imagen_dice_la_verdad() {
+        // Sin dispositivo no hay SMART ni selftest: el menú reutiliza la
+        // palabra y el código de la CLI, sin inventar una lectura falsa.
+        let dir = temp_dir("smartmenu");
+        let img = dir.join("x.img");
+        fs::write(&img, vec![0u8; 512]).unwrap();
+        let o = opts(img, &dir, 8);
+        assert_eq!(run_smart_view(&o), ExitCode::from(2));
+        assert_eq!(run_selftest_view(&o, None), ExitCode::from(2));
+        assert_eq!(
+            run_selftest_view(&o, Some(SelftestKind::Corto)),
+            ExitCode::from(2)
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

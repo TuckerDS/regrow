@@ -41,6 +41,8 @@ pub enum Action {
     Sanitize,   // † BORRAR
     Surfmap,    // lanzamiento ligero (no pasa por EJECUCIÓN VIVA)
     Reanudar,   // desde DISKn.state detectado
+    /// MEDIO: mandato selftest de smartctl (ligero, sin escritura de datos).
+    Selftest(SelftestKind),
 }
 
 impl Action {
@@ -88,6 +90,16 @@ pub enum MapasItem {
 pub enum SmartItem {
     Smart,
     Selftest,
+}
+
+/// Qué self-test de SMART pide la pantalla MEDIO (son mandatos smartctl, no
+/// modos del motor: jamás escriben datos).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SelftestKind {
+    Corto,
+    Largo,
+    Conveyance,
+    Abortar,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -241,6 +253,8 @@ pub struct AppState {
     pub reanudar_unit: Option<u32>,
     /// pasada larga en curso (la pausa la usa para cambiar rango/modo)
     pub ejecutando: Option<Action>,
+    /// modo elegido en el lanzamiento de speedtest (false = lineal, true = seek)
+    pub speed_seek: bool,
 }
 
 impl AppState {
@@ -260,6 +274,7 @@ impl AppState {
             confirmacion: None,
             reanudar_unit: None,
             ejecutando: None,
+            speed_seek: false,
         }
     }
 
@@ -503,6 +518,15 @@ impl AppState {
                     self.confirmacion = None;
                     self.volver()
                 }
+                // speedtest: las teclas de modo solo eligen (no ejecutan nada)
+                Key::Char('s') if a == Action::Speedtest => {
+                    self.speed_seek = true;
+                    Transition::Nada
+                }
+                Key::Char('l') if a == Action::Speedtest => {
+                    self.speed_seek = false;
+                    Transition::Nada
+                }
                 _ => Transition::Nada,
             },
             Run => match key {
@@ -543,6 +567,17 @@ impl AppState {
                     }
                     _ if self.screen == ViewerMaps(MapasItem::Surfmap) && key == Key::Enter => {
                         Transition::EjecutarLigero(Action::Surfmap)
+                    }
+                    // MEDIO · selftest: la letra manda un mandato smartctl
+                    // (registro + iniciar/abortar); la pantalla es el resultado.
+                    Key::Char(c) if self.screen == ViewerSmart(SmartItem::Selftest) => {
+                        match c {
+                            'c' => Transition::EjecutarLigero(Action::Selftest(SelftestKind::Corto)),
+                            'l' => Transition::EjecutarLigero(Action::Selftest(SelftestKind::Largo)),
+                            'v' => Transition::EjecutarLigero(Action::Selftest(SelftestKind::Conveyance)),
+                            'a' => Transition::EjecutarLigero(Action::Selftest(SelftestKind::Abortar)),
+                            _ => Transition::Nada,
+                        }
                     }
                     _ => Transition::Nada,
                 }
@@ -873,6 +908,57 @@ mod tests {
         // forense fs: su pantalla ES el resultado; Enter no lanza nada
         a.screen = Screen::ViewerFs;
         assert_eq!(a.next(Key::Enter), Transition::Nada);
+    }
+
+    #[test]
+    fn la_pantalla_selftest_inicia_y_aborta_desde_la_maquina() {
+        // MEDIO · selftest: la letra elige la acción; la pantalla no declara
+        // nada más (el registro se relee al reentrar).
+        let mut a = AppState::nuevo(vec![], vec![]);
+        a.screen = Screen::ViewerSmart(SmartItem::Selftest);
+        assert_eq!(
+            a.next(Key::Char('c')),
+            Transition::EjecutarLigero(Action::Selftest(SelftestKind::Corto))
+        );
+        a.screen = Screen::ViewerSmart(SmartItem::Selftest);
+        assert_eq!(
+            a.next(Key::Char('l')),
+            Transition::EjecutarLigero(Action::Selftest(SelftestKind::Largo))
+        );
+        a.screen = Screen::ViewerSmart(SmartItem::Selftest);
+        assert_eq!(
+            a.next(Key::Char('v')),
+            Transition::EjecutarLigero(Action::Selftest(SelftestKind::Conveyance))
+        );
+        a.screen = Screen::ViewerSmart(SmartItem::Selftest);
+        assert_eq!(
+            a.next(Key::Char('a')),
+            Transition::EjecutarLigero(Action::Selftest(SelftestKind::Abortar))
+        );
+        a.screen = Screen::ViewerSmart(SmartItem::Selftest);
+        assert_eq!(a.next(Key::Esc), Transition::Volver);
+        a.screen = Screen::ViewerSmart(SmartItem::Smart);
+        assert_eq!(a.next(Key::Char('c')), Transition::Nada, "SMART no tiene acciones");
+    }
+
+    #[test]
+    fn el_lanzamiento_speedtest_elige_lineal_o_seek_sin_ejecutar() {
+        // speedtest: las teclas de modo no ejecutan nada; Enter sí.
+        let mut a = AppState::nuevo(vec![], vec![]);
+        a.ir(Screen::Launch(Action::Speedtest));
+        assert_eq!(a.next(Key::Char('s')), Transition::Nada);
+        assert!(a.speed_seek, "'s' elige el modo seek sin lanzar");
+        assert_eq!(a.next(Key::Enter), Transition::Ejecutar(Action::Speedtest));
+        let mut b = AppState::nuevo(vec![], vec![]);
+        b.ir(Screen::Launch(Action::Speedtest));
+        b.next(Key::Char('s'));
+        assert_eq!(b.next(Key::Char('l')), Transition::Nada);
+        assert!(!b.speed_seek, "'l' devuelve al modo lineal");
+        // el conmutador de modo NO existe en ningún otro lanzamiento
+        let mut c = AppState::nuevo(vec![], vec![]);
+        c.ir(Screen::Launch(Action::Scan));
+        assert_eq!(c.next(Key::Char('s')), Transition::Nada);
+        assert!(!c.speed_seek);
     }
 
     #[test]
