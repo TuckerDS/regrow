@@ -29,6 +29,9 @@ pub fn restaurar_si_activo() -> bool {
         };
         let _ = DisableMouseCapture::off();
         let _ = EnterOrLeave::leave();
+        // el cursor también vuelve: algunos terminales no lo re-visualizan
+        // solos al salir de la pantalla alternativa
+        let _ = crossterm_io::ShowCursor::on();
         let _ = disable_raw_mode();
         RESTAURACIONES.fetch_add(1, Ordering::SeqCst);
         true
@@ -124,6 +127,13 @@ mod crossterm_io {
         pub fn off() -> std::io::Result<()> {
             use crossterm::{event::DisableMouseCapture, execute};
             execute!(std::io::stdout(), DisableMouseCapture)
+        }
+    }
+    pub struct ShowCursor;
+    impl ShowCursor {
+        pub fn on() -> std::io::Result<()> {
+            use crossterm::{cursor::Show, execute};
+            execute!(std::io::stdout(), Show)
         }
     }
 }
