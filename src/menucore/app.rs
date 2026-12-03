@@ -731,13 +731,16 @@ pub struct FrameLayout {
 
 /// Click ≡ tecla (RF-3): una pulsación sobre una fila de opción numerada
 /// equivale a la tecla de esa opción. Una fila de opción es `N.` al
-/// principio (con o sin marcado ▶). Cualquier otra fila —títulos, frases
-/// con números como «10.5 Gb» o «128/256», continuaciones de envoltura—
-/// no es clicable: NINGÚN flujo requiere ratón, el teclado siempre basta.
+/// principio (con o sin marca de selección ▶, ■ o □). Cualquier otra fila
+/// —títulos, frases con números como «10.5 Gb» o «128/256», o
+/// continuaciones de envoltura— no es clicable: NINGÚN flujo requiere
+/// ratón, el teclado siempre basta.
 pub fn from_mouse(ev: &MouseTap, layout: &FrameLayout) -> Option<Key> {
     let body_row = (ev.row >= layout.body_top).then(|| ev.row - layout.body_top)? as usize;
     let raw = layout.body.get(body_row)?.trim();
-    let t = raw.trim_start_matches('▶').trim_start();
+    // la marca de selección (▶) y la de islote marcado (■/□) van ANTES del nº:
+    // no dejan de ser una fila de opción por llevarla
+    let t = raw.trim_start_matches(['▶', '■', '□']).trim_start();
     let digits: String = t.chars().take_while(|c| c.is_ascii_digit()).collect();
     if digits.is_empty() {
         return None;
@@ -1311,7 +1314,7 @@ mod tests {
             " 4. Mapas y visualización",
             " 5. Medio",
             " 6. Ajuste de la pasada",
-            " 7. Islotes",
+            " 7. Islotes pendientes (lista por tamaño; nº marcar · ventana derivada)",
             " 9. Modo simple",
             " 0. Salir (checkpoint garantizado)",
         ];
@@ -1340,6 +1343,29 @@ mod tests {
         let mut a = app();
         a.screen = Screen::Group(Group::Pasadas);
         assert_eq!(a.next(from_mouse(&tap(3), &lg).unwrap()), Transition::Ir(Screen::Launch(Action::Repair)));
+    }
+
+    #[test]
+    fn click_en_una_fila_de_islotes_equivale_a_su_numero() {
+        // Las filas de ISLOTES llevan la marca ■/□ ANTES del nº: seguir siendo
+        // la misma tecla es lo que hace falta para marcar un islote a golpe de
+        // click igual que a golpe de nº.
+        let body = [
+            "objetivo · medio",
+            "ISLOTES PENDIENTES · 2 islotes ordenados por tamaño (rango [inicio, fin))",
+            "  □ 1. 0..100 · 100 sectores · 0.05 MiB · pendiente",
+            "  ■ 2. 400..450 · 50 sectores · 0.02 MiB · pendiente machacada",
+            "(el mapa maestro NO se edita: la ventana genera un artefacto derivado)",
+        ];
+        let l = layout_of(&body);
+        assert_eq!(from_mouse(&tap(3), &l), Some(Key::Num(1)), "sin marcar también es clicable");
+        assert_eq!(from_mouse(&tap(4), &l), Some(Key::Num(2)), "marcado sigue siendo clicable");
+        assert_eq!(from_mouse(&tap(5), &l), None, "la advertencia final no es una opción");
+        let mut a = app();
+        a.screen = Screen::Islotes;
+        a.islotes = vec![Islote { start: 0, end: 100 }, Islote { start: 400, end: 450 }];
+        assert_eq!(a.next(from_mouse(&tap(3), &l).unwrap()), Transition::Nada);
+        assert_eq!(a.marcados, vec![0], "el click marcó el islote 1");
     }
 
     #[test]

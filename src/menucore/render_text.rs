@@ -1237,7 +1237,7 @@ pub fn home_expert_lines() -> Vec<String> {
         " 4. Mapas y visualización (llega con la interfaz viva)".into(),
         " 5. Medio (llega con la interfaz viva)".into(),
         " 6. Ajuste de la pasada".into(),
-        " 7. Islotes (llega con el mapa derivado M17)".into(),
+        " 7. Islotes pendientes (lista por tamaño; nº marcar · ventana derivada)".into(),
         " 9. Modo simple".into(),
         " 0. Salir (checkpoint garantizado)".into(),
     ]
@@ -1483,6 +1483,95 @@ pub fn ajuste_edit(
         },
         _ => Err(format!("campo no reconocido: {campo}")),
     }
+}
+
+/// Lista numerada de islotes (filas del mockup): marca ■/□, nº, rango
+/// [inicio, fin), sectores, MiB y situación honesta salida de los datos
+/// del propio islote. La fila n corresponde a `state.islotes[n-1]`; el
+/// click sobre la fila equivale a su nº (paridad de siempre), así que cada
+/// islote debe ser UNA fila física: el frame envuelve lo que desborde y una
+/// fila partida desplazaría las siguientes, rompiendo esa paridad. Por eso la
+/// situación se acorta cuando hace falta — jamás se acortan el nº, el rango
+/// ni el tamaño, que son lo que permite atacar el islote.
+pub fn islotes_lines(state: &AppState, islas: &[crate::mapfile::Island]) -> Vec<String> {
+    // Ancho útil máximo del frame: ANCHO_MAX (78) − 2 bordes − 1 margen tras ║.
+    const ANCHO_FILA: usize = 75;
+    let plural = if islas.len() == 1 { "islote" } else { "islotes" };
+    let mut v = vec![format!(
+        "ISLOTES PENDIENTES · {} {} ordenados por tamaño (rango [inicio, fin))",
+        islas.len(),
+        plural
+    )];
+    for (i, isl) in islas.iter().enumerate() {
+        let marcado = state.marcados.contains(&i);
+        // Situación en tres longitudes: la llena (la que se prefiere), la media
+        // y la esencia. Se pinta la más larga que quepa en la fila.
+        let (llena, media, esencia) = if isl.scraped == isl.len {
+            (
+                if isl.retries_max > 0 {
+                    format!("ilegibles agotados · reint {}", isl.retries_max)
+                } else {
+                    "ilegibles agotados".to_string()
+                },
+                if isl.retries_max > 0 {
+                    format!("agotados · reint {}", isl.retries_max)
+                } else {
+                    "agotados".to_string()
+                },
+                "agotados".to_string(),
+            )
+        } else if isl.failed == isl.len {
+            (
+                if isl.retries_max > 0 {
+                    format!("pendiente machacada · reint {}", isl.retries_max)
+                } else {
+                    "pendiente".to_string()
+                },
+                if isl.retries_max > 0 {
+                    format!("machacada · reint {}", isl.retries_max)
+                } else {
+                    "pendiente".to_string()
+                },
+                "pendiente".to_string(),
+            )
+        } else {
+            let p = isl.failed as f64 * 100.0 / isl.len as f64;
+            let q = isl.scraped as f64 * 100.0 / isl.len as f64;
+            (
+                format!(
+                    "pendientes {:.0} % · agotados {:.0} % · reint {}",
+                    p, q, isl.retries_max
+                ),
+                format!("pend {:.0}% · agot {:.0}%", p, q),
+                // la esencia nombra la clase mayoritaria con su proporción
+                if isl.failed >= isl.scraped {
+                    format!("pend {:.0}%", p)
+                } else {
+                    format!("agot {:.0}%", q)
+                },
+            )
+        };
+        let base = format!(
+            " {} {}. {}..{} · {} sectores · {:.2} MiB",
+            if marcado { "■" } else { "□" },
+            i + 1,
+            isl.start,
+            isl.start + isl.len,
+            isl.len,
+            (isl.len * 512) as f64 / 1_048_576.0,
+        );
+        let situacion = [llena, media, esencia]
+            .into_iter()
+            .find(|s| base.chars().count() + 3 + s.chars().count() <= ANCHO_FILA)
+            .unwrap_or_default();
+        v.push(if situacion.is_empty() {
+            base
+        } else {
+            format!("{base} · {situacion}")
+        });
+    }
+    v.push("(el mapa maestro NO se edita: la ventana genera un artefacto derivado)".into());
+    v
 }
 
 // ---------- bucle principal de sesión (compartido por los dos renderers) ----------
@@ -1791,11 +1880,75 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                     }
                 }
             },
-            Screen::Islotes | Screen::IslotesVentana => {
+            Screen::IslotesVentana => {
+                // La pasada-ventana derivada (artefacto a partir de los
+                // marcados) se materializa en la siguiente tarea; por ahora,
+                // aviso honesto y vuelta a la lista.
                 view.with_plain(&mut |_v| {
-                    println!("(el mapa de islotes y su ventana derivada llegan con M17)");
+                    println!("(la pasada-ventana sobre los islotes marcados llega con el artefacto derivado; marca con nº y pulsa l para verla anunciada)");
                 });
                 state.next(Key::Esc);
+            }
+            Screen::Islotes => {
+                // Lista viva sobre el mapfile de la pasada (solo lectura del
+                // maestro): nº marca/desmarca (click equivale), l abre el
+                // anuncio de la ventana derivada, Esc vuelve.
+                let islas_res: Option<Result<Vec<crate::mapfile::Island>, String>> = o
+                    .map_path
+                    .as_ref()
+                    .map(|p| crate::mapfile::MapFile::load(p).map(|m| m.islands()).map_err(|e| e.to_string()));
+                match islas_res {
+                    Some(Ok(islas)) => {
+                        state.islotes = islas
+                            .iter()
+                            .map(|i| super::app::Islote {
+                                start: i.start,
+                                end: i.start + i.len,
+                            })
+                            .collect();
+                        let mut lines = vec![objective_bar(&ctx)];
+                        lines.extend(islotes_lines(&state, &islas));
+                        view.show_screen("ISLOTES", &lines);
+                        let key = match io.read_key("nº marcar/desmarcar · l ventana derivada · Esc volver: ") {
+                            Some(k) => k,
+                            None => return ExitCode::SUCCESS,
+                        };
+                        // la máquina hace el toggle (Num), el salto (l) y la salida (Esc)
+                        state.next(key);
+                    }
+                    Some(Err(e)) => {
+                        view.show_screen(
+                            "ISLOTES",
+                            &[
+                                objective_bar(&ctx),
+                                format!("islotes: no se pudo leer el mapfile: {e}"),
+                                "Esc: volver".into(),
+                            ],
+                        );
+                        match io.read_key("Esc: volver: ") {
+                            Some(k) => {
+                                state.next(k);
+                            }
+                            None => return ExitCode::SUCCESS,
+                        }
+                    }
+                    None => {
+                        view.show_screen(
+                            "ISLOTES",
+                            &[
+                                objective_bar(&ctx),
+                                "los islotes trabajan sobre el mapfile de la pasada: señálalo con --map al arrancar el menú".into(),
+                                "Esc: volver".into(),
+                            ],
+                        );
+                        match io.read_key("Esc: volver: ") {
+                            Some(k) => {
+                                state.next(k);
+                            }
+                            None => return ExitCode::SUCCESS,
+                        }
+                    }
+                }
             }
             Screen::Estado => {
                 view.with_plain(&mut |_v| {
@@ -1817,26 +1970,17 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                 // imprimió) y conserva el flujo de teclas de siempre.
                 match view.show_cierre(&cierre_lines(ultimo.as_ref(), pendientes)) {
                     Some(k) => {
-                        let tr = state.next(k);
-                        if matches!(tr, Transition::Salir) {
+                        if matches!(state.next(k), Transition::Salir) {
                             return ExitCode::SUCCESS;
                         }
-                        // La ruta Cierre→ISLOTES llega con el mapa derivado (M17).
-                        // Mientras ese mapa no exista, Islotes es un aviso que
-                        // rebota aquí: cerrar el panel va directo al menú.
-                        state.ir_a_casa();
+                        // la máquina ya encamina: con pendientes → ISLOTES
+                        // (lectura del mapa, jamás edición del maestro); sin
+                        // ellas, la casa de cada modo.
                     }
                     None => {
-                        if pendientes {
-                            // el mapa de islotes (M17) todavía no existe: aviso
-                            // honesto y vuelta a casa
-                            view.with_plain(&mut |_v| {
-                                println!("(quedan sectores pendientes; el mapa de islotes para atacarlas llega con la interfaz viva)");
-                            });
-                            state.ir_a_casa();
-                        } else {
-                            state.next(Key::Enter); // → menú
-                        }
+                        // renderer de texto: la tecla es la decisión de la
+                        // máquina sobre su propio cierre
+                        state.next(if pendientes { Key::Enter } else { Key::Esc });
                     }
                 }
             }
@@ -2558,9 +2702,183 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    // ---- islotes (pantalla M17) ------------------------------------------------
+
+    /// Mapa deislotes de prueba: tres islotes separados por terreno sano
+    /// (100 pendientes machacados, 50 agotados, 10 agotados).
+    fn mapa_de_islotes(dir: &PathBuf, nombre: &str) -> PathBuf {
+        let mut m = crate::mapfile::MapFile::new(1000);
+        m.set(0, 100, crate::mapfile::MapStatus::Scraped, 4);
+        m.set(400, 50, crate::mapfile::MapStatus::Failed, 0);
+        m.set(900, 10, crate::mapfile::MapStatus::Scraped, 2);
+        m.set(100, 300, crate::mapfile::MapStatus::Good, 0);
+        m.set(450, 450, crate::mapfile::MapStatus::Good, 0);
+        m.set(910, 90, crate::mapfile::MapStatus::Good, 0);
+        let p = dir.join(nombre);
+        m.save(&p).unwrap();
+        p
+    }
+
     #[test]
-    fn mapas_y_smart_degradan_a_nota_honest() {
-        // el bucle los imprime y vuelve; basta con que las filas existan
+    fn la_lista_de_islotes_pinta_rango_tamaño_y_situación_por_tamaño() {
+        let dir = temp_dir("islotes");
+        let mp = mapa_de_islotes(&dir, "i.map");
+        let m = crate::mapfile::MapFile::load(&mp).unwrap();
+        let islas = m.islands();
+        let mut st = AppState::nuevo(vec![], vec![]);
+        st.islotes = islas
+            .iter()
+            .map(|i| super::super::app::Islote {
+                start: i.start,
+                end: i.start + i.len,
+            })
+            .collect();
+        st.marcados = vec![1];
+        let v = islotes_lines(&st, &islas);
+        assert!(v[0].contains("3 islotes"), "{v:#?}");
+        // orden por tamaño decreciente: 100, 50, 10
+        assert!(
+            v[1].starts_with(" □ 1.") && v[1].contains("0..100") && v[1].contains("100 sectores"),
+            "fila 1: {}",
+            v[1]
+        );
+        assert!(v[2].contains('■') && v[2].contains("400..450"), "marcado en ■: {}", v[2]);
+        assert!(v[2].contains("MiB") && v[3].contains("MiB"), "{v:#?}");
+        // situación desde los datos del propio islote, jamás inventada
+        assert!(v[1].contains("ilegibles agotados") && v[1].contains("reint 4"), "fila 1: {}", v[1]);
+        assert!(v[2].contains("pendiente"), "fila 2: {}", v[2]);
+        assert!(v[3].contains("agotados"), "fila 3: {}", v[3]);
+        assert!(v.iter().any(|l| l.contains("maestro NO se edita")), "{v:#?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn una_fila_de_islote_cabe_en_el_frame_y_no_se_parte_en_dos() {
+        // Números enormes (dominio de cientos de GB) y la situación más larga:
+        // la fila sigue dentro del ancho útil del frame (75) porque una fila
+        // partida en dos desplazaría las siguientes y rompería click≡tecla. Lo
+        // que se acorta es la situación, jamás el nº, el rango ni el tamaño.
+        let mut st = AppState::nuevo(vec![], vec![]);
+        let islas = vec![
+            crate::mapfile::Island {
+                start: 939_860_792,
+                len: 12_664,
+                failed: 7_850,
+                scraped: 4_814,
+                retries_max: 255,
+            },
+            crate::mapfile::Island {
+                start: 111_588,
+                len: 5,
+                failed: 5,
+                scraped: 0,
+                retries_max: 255,
+            },
+        ];
+        let v = islotes_lines(&st, &islas);
+        for l in &v[1..=2] {
+            assert!(l.chars().count() <= 75, "fila de {} columnas: {}", l.chars().count(), l);
+        }
+        assert!(v[1].contains("939860792..939873456") && v[1].contains("12664 sectores"), "{}", v[1]);
+        assert!(v[1].contains("MiB") && v[1].contains("pend"), "{}", v[1]);
+        assert!(v[2].contains("machacada") && v[2].contains("reint 255"), "{}", v[2]);
+    }
+
+    #[test]
+    fn el_menu_lista_islotes_los_marca_y_baja_a_la_ventana_derivada() {
+        // experto → 7 · nº marcar · l ventana (aviso hasta la pasada-ventana) ·
+        // Esc a casa · 0 salir.
+        let dir = temp_dir("islotesmenu");
+        let img = dir.join("i.img");
+        fs::write(&img, vec![0u8; 1000 * 512]).unwrap();
+        let mp = mapa_de_islotes(&dir, "i.map");
+        let mut o = opts(img, &dir, 21);
+        o.map_path = Some(mp);
+        let mut io = ScriptIO::new(vec!["9", "7", "1", "l", "esc", "esc", "0"]);
+        assert_eq!(run_with(&mut io, &mut TextRenderer, &o), ExitCode::SUCCESS);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn islotes_sin_mapfile_declinan_con_la_palabra_honesta() {
+        let dir = temp_dir("islotesnomap");
+        let img = dir.join("i.img");
+        fs::write(&img, vec![0u8; 8 * 512]).unwrap();
+        let o = opts(img, &dir, 22);
+        let mut io = ScriptIO::new(vec!["9", "7", "esc", "0"]);
+        assert_eq!(run_with(&mut io, &mut TextRenderer, &o), ExitCode::SUCCESS);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn el_cierre_con_pendientes_aterriza_en_islotes_sin_rebotar_al_menú() {
+        // Estado de campo: una pasada anterior quedó interrumpida dejando su
+        // checkpoint (DISK78.state) y su plan de tramos (DISK78.ranges). El
+        // menú NO puede reanudar un plan quirúrgico (red de seguridad del
+        // motor: barrer el rango volvería a tocar lo que el mapa declara sano),
+        // así que la pasada se rehúsa y el checkpoint sobrevive — exactamente el
+        // caso en que el cierre debe llevar a ISLOTES, no al menú.
+        let dir = temp_dir("cierreislotes");
+        let img = dir.join("c.img");
+        fs::write(&img, vec![0xA5u8; 16 * 512]).unwrap();
+        let mut m = crate::mapfile::MapFile::new(16);
+        m.set(0, 4, crate::mapfile::MapStatus::Good, 0);
+        m.set(4, 12, crate::mapfile::MapStatus::Scraped, 3);
+        let mp = dir.join("c.map");
+        m.save(&mp).unwrap();
+        let mut o = opts(img.clone(), &dir, 78);
+        o.map_path = Some(mp.clone());
+        let cp = crate::state::Checkpoint {
+            mode: RunMode::Scan,
+            start: 0,
+            end: 16,
+            last_sector: 4,
+            stats: crate::engine::EngineStats::default(),
+            unit: 78,
+        };
+        cp.save(&crate::state::state_path(&o.log_dir, 78)).unwrap();
+        let rp = crate::state::RangePlan {
+            mode: RunMode::Scan,
+            unit: 78,
+            window_start: 0,
+            window_end: 16,
+            source: "c.map".into(),
+            result_map: "c.map".into(),
+            ranges: vec![(4, 16)],
+        };
+        rp.save(&crate::state::ranges_path(&o.log_dir, 78)).unwrap();
+        // 2 = solo escanear · Enter ejecutar · «y» reanudar (el rango lo toma el
+        // checkpoint: no se pregunta) · la pasada se rehúsa → cierre CON
+        // pendientes → la máquina decide Enter → ISLOTES: «1» marcar · «l» la
+        // ventana derivada (aviso hasta el artefacto) · esc volver · 0 salir.
+        let code = run_cursor(std::io::Cursor::new(b"2\n\ny\n1\nl\nesc\n0\n"), &o);
+        assert_eq!(code, ExitCode::SUCCESS);
+        // El checkpoint pendiente sobrevivió INTACTO. Si el cierre hubiera
+        // rebotado al menú, el «1» de la lista habría lanzado una reparación:
+        // esa pasada habría reescrito (o borrado al completar) este checkpoint.
+        let cp2 = load_pending(&o.log_dir, 78)
+            .unwrap()
+            .expect("el checkpoint pendiente sigue ahí");
+        assert_eq!(
+            (cp2.mode, cp2.unit, cp2.last_sector),
+            (RunMode::Scan, 78, 4),
+            "{cp2:?}"
+        );
+        assert!(
+            !o.log_dir.join("DISK78.LOG").exists(),
+            "ninguna pasada adicional corrió: {cp2:?}"
+        );
+        // El maestro no se tocó: sigue con su islote agotado de 12 sectores.
+        let map = crate::mapfile::MapFile::load(&mp).expect("el maestro sigue legible");
+        let islas = map.islands();
+        assert_eq!(islas.len(), 1, "{islas:?}");
+        assert_eq!((islas[0].start, islas[0].len), (4, 12), "{islas:?}");
+        assert_eq!(fs::read(&img).unwrap(), vec![0xA5u8; 16 * 512], "el menú no escribió el medio");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mapas_y_smart_degradan_a_nota_honest() {        // el bucle los imprime y vuelve; basta con que las filas existan
         assert!(group_lines(Group::Medio)[1].contains("SMART"));
         // T17 reemplaza el cartel transitorio «por ahora desde la CLI» por
         // el submenú funcional que fija el mockup (stats/diff/export/import/
