@@ -308,6 +308,10 @@ impl SectorSource for FileImage {
 
     fn sync_to_media(&mut self, full: bool) -> io::Result<()> {
         self.file.sync_all()?;
+        // Fuera de macOS no existe equivalente a F_FULLFSYNC: fsync ya es la
+        // máxima garantía POSIX disponible y `full` no añade nada que bajar.
+        #[cfg(not(target_os = "macos"))]
+        let _ = full;
         #[cfg(target_os = "macos")]
         if full {
             use std::os::unix::io::AsRawFd;
@@ -925,6 +929,10 @@ impl SectorSource for RawDisk {
 
     fn sync_to_media(&mut self, full: bool) -> io::Result<()> {
         self.file.sync_all()?;
+        // Fuera de macOS no hay F_FULLFSYNC que pedir: fsync es la garantía
+        // máxima disponible en el nodo crudo y `full` no añade nada que bajar.
+        #[cfg(not(target_os = "macos"))]
+        let _ = full;
         #[cfg(target_os = "macos")]
         if full {
             use std::os::unix::io::AsRawFd;
