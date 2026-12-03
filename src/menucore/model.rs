@@ -254,9 +254,9 @@ pub fn effective_options(
         valor: textos::tf("opt_val_bulk", &[&(bulk_chunk)]),
         disponible: prescan,
         motivo: if prescan {
-            "bloques de lectura de este tamaño (128/256/512/1024 con --bulk)".to_string()
+            textos::t("opt_bulk_m_on")
         } else {
-            "sin barrido: esta pasada no barre antes de actuar".to_string()
+            textos::t("opt_bulk_m_off")
         },
     });
     rows.push(OptRow {

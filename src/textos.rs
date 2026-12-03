@@ -3078,6 +3078,12 @@ pub const TEXTOS: &[(&str, &str, &str)] = &[
     ("wnd_err_none",
      "no islet marked: press its no. to mark it and then l to derive the window",
      "ningún islote marcado: pulsa su nº para marcarlo y luego l para derivar la ventana"),
+    ("opt_bulk_m_on",
+     "read blocks of this size (128/256/512/1024 with --bulk)",
+     "bloques de lectura de este tamaño (128/256/512/1024 con --bulk)"),
+    ("opt_bulk_m_off",
+     "no sweep: this pass does not sweep before acting",
+     "sin barrido: esta pasada no barre antes de actuar"),
 ];
 
 static ENV_LANG: OnceLock<Lang> = OnceLock::new();
