@@ -53,6 +53,11 @@ pub trait KeyIO {
 /// Cómo el bucle pinta una pantalla completa (título + filas).
 pub trait View {
     fn show_screen(&mut self, title: &str, lines: &[String]);
+    /// El renderer vivo (alt-screen) elige el objetivo en su propia pantalla
+    /// OBJETIVO (RF-1, T28); el de texto conserva el selector plano cocido.
+    fn viva(&self) -> bool {
+        false
+    }
     /// Secciones cuya salida es del motor o un listado largo: el renderer de
     /// texto las imprime tal cual; el vivo baja de la pantalla alternativa
     /// para que salgan en pantalla normal (barra `\r` y Ctrl+C intactos).
@@ -1776,77 +1781,126 @@ pub fn run(o: &CommonOpts) -> ExitCode {
 
 pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> ExitCode {
     let mut o = o0.clone();
-    // Objetivo inicial: el fijado por argumentos, o el selector de siempre.
-    // La apertura imprime la ficha y los avisos en modo plano (en el vivo,
-    // antes del primer frame, el usuario ve el texto completo).
-    let mut inicial: Option<Objective> = None;
-    let mut salir = false;
-    let mut ctx_res: Option<Result<Ctx, ExitCode>> = None;
-    view.with_plain(&mut |_v| {
-        inicial = match model::from_opts(&o) {
-            Some(t) => Some(t),
-            None => {
-                let disks = print_native_disks();
-                // Selector con re-pregunta (campo A1): entrada inválida avisa
-                // y reintenta; línea vacía (p. ej. tras un Ctrl+C que ya solo
-                // marca la bandera) vuelve al prompt; EOF sale limpio.
-                let mut elegido = None;
-                loop {
-                    match ask(io, &textos::t("rt_unit_q")) {
-                        None => break,
-                        Some(line) => {
-                            // El vivo entrega ESC y Ctrl+C como «esc» y bajo
-                            // with_plain (canonical) la tecla física llega
-                            // como byte de control; «q»/«0» son la salida
-                            // global del menú.
-                            let t = line.trim().to_ascii_lowercase();
-                            if t == "esc" || t == "\u{1b}" || t == "q" || t == "0" {
-                                salir = true;
-                                break;
-                            }
-                            if t.is_empty() {
-                                continue;
-                            }
-                            match model::resolve_objective(&line, &disks) {
-                                Some(ob) => {
-                                    elegido = Some(ob);
-                                    break;
-                                }
-                                None => {
-                                    eprintln!("{}", textos::tf("rt_bad_unit", &[&(line)]));
-                                }
-                            }
-                        }
-                    }
-                }
-                elegido
-            }
-        };
-        if let Some(t) = &inicial {
-            ctx_res = Some(open_ctx(&mut o, t));
-        }
-    });
-    if salir {
-        return ExitCode::SUCCESS;
-    }
-    let (Some(initial), Some(res)) = (inicial, ctx_res) else {
-        return ExitCode::SUCCESS;
-    };
-    let _ = initial;
-    let mut ctx = match res {
-        Ok(c) => c,
-        Err(code) => return code,
-    };
-
     let mut state = AppState::nuevo(vec![], pendientes_from(&o));
     // El panel de ajuste arranca mostrando exactamente lo que la CLI fijó
     // para esta sesión («lo que ves es lo que se aplica»).
     state.ajuste = super::app::Ajuste::desde_opts(&o);
-    if model::from_opts(o0).is_some() {
-        // objetivo pre-fijado por argumentos: entrada directa al menú (igual que hoy)
+
+    // Objetivo inicial (T28, campo A1 2026-12-03): los argumentos lo fijan y la
+    // ficha/avisos se imprimen en plano; en terminal viva el selector es la
+    // pantalla OBJETIVO (bootstrap vivo, sin pregunta plana ni alt-screen
+    // abandonada); en degradado/-std el selector sigue siendo plano cocido con
+    // re-pregunta (RF-2: semántica 0.7.0).
+    let mut ctx_res: Option<Result<Ctx, ExitCode>> = None;
+    let mut desde_selector = false;
+    if let Some(t) = model::from_opts(&o) {
+        view.with_plain(&mut |_v| ctx_res = Some(open_ctx(&mut o, &t)));
+    } else if view.viva() {
+        // Bootstrap vivo: el frame OBJETIVO es EL selector. El ctx solo se abre
+        // tras la elección — antes no hay unidad que abrir.
+        state.objetivos = model::detect_list(&list_native_disks(), &o);
+        loop {
+            let mut lines = objetivo_lines(&state);
+            if state.objetivos.is_empty() {
+                lines.insert(1, textos::t("rt_no_native"));
+            }
+            view.show_screen(&textos::t("scr_objetivo"), &lines);
+            let key = match io.read_key(&textos::t("rt_choose_r")) {
+                Some(k) => k,
+                None => return ExitCode::SUCCESS, // terminal cerrado
+            };
+            match key {
+                Key::Char('q') | Key::Char('Q') | Key::Num(0) | Key::Esc => {
+                    // Nada elegido, nada que hacer: salida limpia.
+                    return ExitCode::SUCCESS;
+                }
+                Key::Char('r') => {
+                    match ask(io, &textos::t("rt_path_q")) {
+                        Some(line) => {
+                            if line.trim().eq_ignore_ascii_case("esc") {
+                                continue; // Esc en el prompt vivo = cancelar
+                            }
+                            match model::parse_objective(&line) {
+                                Some(t) => {
+                                    state.objetivos.push(model::describe(&t, Some(o.id), &o.log_dir));
+                                    state.objetivo = state.objetivos.len() - 1;
+                                    break;
+                                }
+                                None => println!("{}", textos::tf("rt_bad_unit", &[&(line)])),
+                            }
+                        }
+                        None => return ExitCode::SUCCESS,
+                    }
+                }
+                Key::Num(n) if n >= 1 && (n as usize) <= state.objetivos.len() => {
+                    state.objetivo = n as usize - 1;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        desde_selector = true;
+        let sel = state.objetivos[state.objetivo].objective.clone();
+        view.with_plain(&mut |_v| ctx_res = Some(open_ctx(&mut o, &sel)));
+    } else {
+        let mut salir = false;
+        view.with_plain(&mut |_v| {
+            let disks = print_native_disks();
+            // Selector plano con re-pregunta (campo A1): entrada inválida avisa
+            // y reintenta; línea vacía (p. ej. tras un Ctrl+C que ya solo marca
+            // la bandera) vuelve al prompt; EOF sale limpio.
+            let mut elegido = None;
+            loop {
+                match ask(io, &textos::t("rt_unit_q")) {
+                    None => break,
+                    Some(line) => {
+                        // El vivo entrega ESC y Ctrl+C como «esc» y bajo
+                        // with_plain (canonical) la tecla física llega como byte
+                        // de control; «q»/«0» son la salida global del menú.
+                        let t = line.trim().to_ascii_lowercase();
+                        if t == "esc" || t == "\u{1b}" || t == "q" || t == "0" {
+                            salir = true;
+                            break;
+                        }
+                        if t.is_empty() {
+                            continue;
+                        }
+                        match model::resolve_objective(&line, &disks) {
+                            Some(ob) => {
+                                elegido = Some(ob);
+                                break;
+                            }
+                            None => {
+                                eprintln!("{}", textos::tf("rt_bad_unit", &[&(line)]));
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(ob) = &elegido {
+                ctx_res = Some(open_ctx(&mut o, ob));
+            }
+        });
+        if salir {
+            return ExitCode::SUCCESS;
+        }
+    }
+    let mut ctx = match ctx_res {
+        Some(Ok(c)) => c,
+        Some(Err(code)) => return code,
+        None => return ExitCode::SUCCESS, // EOF sin objetivo
+    };
+
+    state.objetivos = objetivos_for(&o, &ctx);
+    // Sincronización única (T28): lo elegido —bootstrap o selector plano— o lo
+    // traído por argumentos es el objetivo activo y es el que va marcado con ▶.
+    if let Some(i) = state.objetivos.iter().position(|m| m.objective == ctx.target) {
+        state.objetivo = i;
+    }
+    if model::from_opts(o0).is_some() || desde_selector {
+        // Objetivo ya fijado: entrada directa al menú; OBJETIVO queda 'o'.
         state.ir_a_casa();
     }
-    state.objetivos = objetivos_for(&o, &ctx);
     // Lo que dejó la última pasada, para que el cierre pueda decirlo.
     let mut ultimo: Option<ResumenCierre> = None;
     // Motivo visible del último rechazo en el panel de ajuste: se pinta

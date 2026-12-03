@@ -185,6 +185,9 @@ struct ScreenPainter {
 }
 
 impl View for ScreenPainter {
+    fn viva(&self) -> bool {
+        true
+    }
     fn show_screen(&mut self, title: &str, lines: &[String]) {
         // Smoke PTY de terminal viva (T27): SOLO en builds de debug, con el
         // env explícito, el primer trazo fuerza un panic. Sirve para probar

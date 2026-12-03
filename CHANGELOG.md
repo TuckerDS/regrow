@@ -54,6 +54,24 @@ y el versionado sigue [Semantic Versioning](https://semver.org/lang/es/).
   «cero dependencias» se acota con exactitud: motor y build de campo sí; la
   interfaz viva añade una única dependencia directa.
 
+### Fixed
+
+- El arranque sin argumentos equivale por fin a `regrow menu`: consulta la
+  capacidad de la terminal y en una terminal capable abre la interfaz viva
+  (antes degradaba siempre a texto). El selector de unidad re-pregunta si la
+  entrada falla, y `q`, `0` o ESC salen limpio en vez de terminar en un falso
+  «error opening the unit».
+- La interfaz viva deja de tragarse el movimiento del ratón: las secciones
+  planas sueltan el tracking del ratón antes de salir de la pantalla
+  alternativa y lo recuperan al volver a vivo (antes, con el tracking activo
+  durante el selector, la terminal inyectaba reportes de ratón en los prompts
+  leídos en modo canonical).
+- En la interfaz viva el selector de objetivo es único: la pantalla OBJETIVO
+  elige (lista de nativos o `r` + ruta), sin pregunta plana aparte; lo elegido
+  queda marcado con ▶ y es el objetivo activo que muestra la barra del menú.
+  La variante degradada y la de campo conservan su selector plano de siempre
+  con re-pregunta.
+
 ## [0.7.0] - 2026-12-02
 
 ### Added

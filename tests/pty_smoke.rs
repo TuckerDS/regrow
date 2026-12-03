@@ -12,7 +12,8 @@
 //!      de texto plano SIN tocar la pantalla alternativa (RNF-4).
 //!   3. ESC en plena pasada regenerando con `--sync sector` ⇒ checkpoint en
 //!      disco en menos de 60 s (RF-6).
-//!   4. arranque pelado en terminal capaz ⇒ menú vivo (alt-screen), como el
+//!   4. arranque pelado en terminal capaz ⇒ menú vivo que abre en la
+//!      pantalla OBJETIVO (selector único, sin pregunta plana; T28) y el
 //!      verbo `menu` (lo destapó la sesión A1 de campo 2026-12-03).
 //!
 //! Son `#[ignore]`: necesitan pseudo-terminal y binario de debug. Se
@@ -281,28 +282,35 @@ fn arranque_desnudo_abre_el_menu_vivo() {
             "120×40 con TERM=xterm-256color no debe degradar: {}",
             String::from_utf8_lossy(&out)
         );
-        // Campo A1, segunda ronda: la sección plana del selector baja de la
-        // alt-screen PERO también debe soltar el tracking de ratón; si no,
-        // Terminal.app inyecta reportes SGR en la línea canonical del prompt
-        // (contaminación visible y del input leído).
+        // Campo A1, tercera ronda (T28): en terminal viva NO debe existir
+        // pregunta plana de unidad — la pantalla OBJETIVO del menú vivo es el
+        // selector único. El arranque pelado debe mostrar el frame OBJETIVO.
         while t0.elapsed() < Duration::from_secs(8) {
             drain(master, &mut out);
-            if encontrar(&out, b"unit:").is_some() {
+            if encontrar(&out, b"OBJECTIVE SELECTION").is_some()
+                || encontrar(&out, b"OBJETIVO SELECTION").is_some()
+            {
                 break;
             }
             std::thread::sleep(Duration::from_millis(50));
         }
-        let deja_raton = encontrar(&out, b"\x1b[?1000l");
-        let prompt = encontrar(&out, b"unit:");
         assert!(
-            prompt.is_some() && deja_raton.is_some() && deja_raton.unwrap() < prompt.unwrap(),
-            "el selector plano debía soltar el ratón (1000l) ANTES de preguntar la unidad: {}",
+            encontrar(&out, b"OBJECTIVE SELECTION").is_some()
+                || encontrar(&out, b"OBJETIVO SELECTION").is_some(),
+            "el pelado vivo debe abrir en la pantalla OBJETIVO, sin prompt plano: {}",
             String::from_utf8_lossy(&out)
         );
+        assert!(
+            encontrar(&out, b"unit: [no. from the list").is_none()
+                && encontrar(&out, b"unidad: [n").is_none(),
+            "en vivo está prohibida la pregunta plana de unidad (RF-1): {}",
+            String::from_utf8_lossy(&out)
+        );
+        // Salida sin objetivo elegido: 'q' es la salida global y cierra limpio
+        // desde el bootstrap. (No encadenar esc+q: la segunda letra llega dentro
+        // de la ventana de desambiguación de crossterm y se lee como Alt-q.)
         thread::sleep(Duration::from_millis(600)); // lección T16: tecla con la
-        teclear(master, b"\x1b\r"); // pantalla ya redibujada; si no, se traga.
-        // Bajo with_plain el vivo lee en modo canonical: ESC necesita Enter.
-        // El selector lo traduce en «esc» → salida limpia 0.
+        teclear(master, b"q"); // pantalla ya redibujada; si no, se traga.
         let st = esperar_hijo(&mut child, master, 10);
         limpiar(master, slave);
         assert_eq!(st.map(|s| s.code()), Some(Some(0)), "el menú vivo cierra limpio con q");
@@ -396,6 +404,18 @@ fn esc_en_plena_pasada_deja_checkpoint() {
         let out = out.lock().unwrap().clone();
 
         assert!(visto_checkpoint, "ESC no dejó checkpoint: {}", String::from_utf8_lossy(&out));
+        // Fix del ratón (campo A1 2026-12-03): la bajada del panel a plano
+        // suelta el tracking ANTES de imprimir las notas. Si no lo soltara,
+        // el único ?1000l sería el del cierre, tardío.
+        let deja_raton = encontrar(&out, b"\x1b[?1000l");
+        let nota_plana = encontrar(&out, b"PASS ABORTED");
+        assert!(
+            nota_plana.is_some()
+                && deja_raton.is_some()
+                && deja_raton.unwrap() < nota_plana.unwrap(),
+            "el panel debió soltar el ratón (1000l) antes de las notas planas: {}",
+            String::from_utf8_lossy(&out)
+        );
         assert!(
             st.is_some(),
             "el menú vivo no cerró tras la pausa: {}",
