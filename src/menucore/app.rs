@@ -124,6 +124,9 @@ pub enum Screen {
     Run,
     Pause,
     Ajuste,
+    /// Pantalla intermedia de un campo del panel AJUSTE (T29): menú de
+    /// opciones para valores cerrados, entrada inline para valores libres.
+    AjusteCampo(u8),
     Estado,
     DriveMap,
     Reanudar,
@@ -349,7 +352,7 @@ impl AppState {
         self.screen = home_of(self.modo);
     }
 
-    fn ir(&mut self, s: Screen) -> Transition {
+    pub fn ir(&mut self, s: Screen) -> Transition {
         self.back.push(self.screen);
         self.screen = s;
         Transition::Ir(s)
@@ -521,8 +524,9 @@ impl AppState {
     }
 
     pub fn next(&mut self, key: Key) -> Transition {        use Screen::{
-            Ajuste, Cierre, DriveMap, Estado, HomeExpert, HomeSimple, Islotes, IslotesVentana,
-            Launch, Objetivo, Pause, Reanudar, Run, ViewerFs, ViewerMaps, ViewerSmart,
+            Ajuste, AjusteCampo, Cierre, DriveMap, Estado, HomeExpert, HomeSimple, Islotes,
+            IslotesVentana, Launch, Objetivo, Pause, Reanudar, Run, ViewerFs, ViewerMaps,
+            ViewerSmart,
         };
         // Transversales (flujo §4): q sale desde todas; O alcanza el selector
         // desde todas; E cambia de modo salvo mientras hay pasada en curso.
@@ -682,6 +686,12 @@ impl AppState {
                 Key::Esc => self.volver(),
                 // la edición de valores es del ajuste puro (set_bulk & Cía.),
                 // no de la navegación
+                _ => Transition::Nada,
+            },
+            AjusteCampo(_) => match key {
+                // el subpanel devuelve SIEMPRE al panel AJUSTE; la aplicación
+                // de valores es del ajuste puro, no de la navegación (T29)
+                Key::Esc => self.volver(),
                 _ => Transition::Nada,
             },
             Estado | DriveMap | IslotesVentana | ViewerFs | ViewerMaps(_) | ViewerSmart(_) => {
@@ -937,6 +947,7 @@ mod tests {
             Screen::Group(Group::Medio),
             Screen::Launch(Action::Scan),
             Screen::Ajuste,
+            Screen::AjusteCampo(1),
             Screen::Estado,
             Screen::DriveMap,
             Screen::Reanudar,
@@ -1136,6 +1147,20 @@ mod tests {
         assert_eq!(a.next(Key::Num(1)), Transition::Ir(Screen::Launch(Action::Reanudar)));
         assert_eq!(a.reanudar_unit, Some(9), "la pasada a reanudar queda fijada");
         assert_eq!(a.next(Key::Enter), Transition::Ejecutar(Action::Reanudar));
+    }
+
+    #[test]
+    fn el_subpanel_de_ajuste_vuelve_al_panel_con_esc() {
+        // T29 (RF-5, aclaración 2026-12-03): la pantalla intermedia de un
+        // campo es una pantalla de la máquina: Esc vuelve al panel AJUSTE sin
+        // cambiar nada; q y O la alcanzan como a todas.
+        let mut a = app();
+        a.screen = Screen::Ajuste;
+        a.ir(Screen::AjusteCampo(3));
+        assert_eq!(a.next(Key::Esc), Transition::Volver);
+        assert_eq!(a.screen, Screen::Ajuste);
+        a.screen = Screen::AjusteCampo(1);
+        assert_eq!(a.next(Key::Char('q')), Transition::Salir);
     }
 
     #[test]

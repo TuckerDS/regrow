@@ -2882,8 +2882,31 @@ pub const TEXTOS: &[(&str, &str, &str)] = &[
      "PASS SETTING (what you see is what is applied)",
      "AJUSTE DE LA PASADA (lo que ves es lo que se aplica)"),
     ("adj_keys",
-     "numbers edit (1 bulk · 2 on/off · 3 no. · 4 auto/off/checkpoint/every/sector · 5 auto/on/off · 6 block retries · 7 start end)",
-     "números editar (1 bulk · 2 on/off · 3 nº · 4 auto/off/checkpoint/every/sector · 5 auto/on/off · 6 bloque reintentos · 7 inicio fin)"),
+     "numbers edit (1 bulk · 2 on/off · 3 no. · 4 auto/off/checkpoint/every/sector · 5 auto/on/off · 6 block retries · 7 start end) · a lone field opens its menu",
+     "números editar (1 bulk · 2 on/off · 3 nº · 4 auto/off/checkpoint/every/sector · 5 auto/on/off · 6 bloque reintentos · 7 inicio fin) · un campo solo abre su menú"),
+    ("scr_ajuste_campo",
+     "SETTING · {0}",
+     "AJUSTE · {0}"),
+    ("adj_n1", "bulk sweep", "barrido bulk"),
+    ("adj_n2", "prefetch", "prefetch"),
+    ("adj_n3", "jobs (parallelism)", "jobs (paralelismo)"),
+    ("adj_n4", "durability", "durabilidad"),
+    ("adj_n5", "verification", "verificación"),
+    ("adj_n6", "block & retries", "bloque y reintentos"),
+    ("adj_n7", "window", "ventana"),
+    ("adj_campo_cur",
+     "current [{0}] · click or number to apply",
+     "actual [{0}] · clic o número para aplicar"),
+    ("adj_campo_q",
+     "empty or Esc: back without changing",
+     "vacío o Esc: volver sin cambiar"),
+    ("adj_free6",
+     "type \"block retries\" (rescue/clone only)",
+     "escribe «bloque reintentos» (solo rescate/clon)"),
+    ("adj_free7",
+     "type \"start end\" · 0 = full map",
+     "escribe «inicio fin» · 0 = mapa completo"),
+    ("adj_full", "full map", "mapa completo"),
     ("adj_parity",
      "This setting CANNOT offer what the CLI would reject.",
      "Este ajuste NO puede ofrecer lo que la CLI rechazaría."),
@@ -3230,11 +3253,11 @@ mod tests {
         // (identidades intencionadas: vocabulario técnico que ambos idiomas
         // escriben igual — tokens de delta SMART y la cabecera, que solo lleva
         // el acrónimo con sus valores)
-        const IDENTICAS: [&str; 21] = ["dl_crc", "dl_media_errors", "dl_wear", "smart_header",
+        const IDENTICAS: [&str; 22] = ["dl_crc", "dl_media_errors", "dl_wear", "smart_header",
         "smart_delta_item", "ann_row", "fs_base_line", "dur_panel", "carve_sector_err",
         "opt_prefetch", "opt_prescan", "opt_val_sync",
         "rt_act_prescan", "rt_act_speedtest", "rt_act_sanitize", "rt_act_selftest", "rt_rec_carving",
-        "adj_err_prefetch", "isl_ess_pend", "scr_selftest", "adj_row3"];
+        "adj_err_prefetch", "adj_n2", "isl_ess_pend", "scr_selftest", "adj_row3"];
         let mut seen = std::collections::HashSet::new();
         for (k, en, es) in TEXTOS {
             assert!(!en.trim().is_empty() && !es.trim().is_empty(), "fila incompleta: {k}");

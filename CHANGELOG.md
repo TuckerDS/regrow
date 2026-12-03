@@ -19,6 +19,11 @@ y el versionado sigue [Semantic Versioning](https://semver.org/lang/es/).
   su puerta con motivo (bulk, prefetch, jobs, durabilidad, verificación,
   bloque/reintentos, ventana), y no puede ofrecer lo que la CLI rechazaría:
   los quince rechazos de edición son idénticos a los del CLI.
+- **Edición de AJUSTE con menú de opciones**: pulsar un campo solo (número o
+  nombre) abre su pantalla intermedia, donde los valores cerrados se eligen
+  por tecla o clic (click≡tecla) con el actual resaltado; los campos de valor
+  libre (bloque/reintentos y ventana) se editan inline con la gramática de la
+  CLI. La edición rápida de una línea («1 256», «bulk 256») sigue valiendo.
 - **ISLOTES pendientes**: lista de zonas malas ordenada por tamaño (rango,
   sectores, MiB y situación honesta desde el propio mapfile), marcado por
   número y ventana derivada que actúa sin editar jamás el mapa maestro.

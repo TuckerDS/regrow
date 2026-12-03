@@ -1499,6 +1499,104 @@ pub fn ajuste_lines(state: &AppState, solido: bool) -> Vec<String> {
     ]
 }
 
+/// Campo del panel AJUSTE a partir del número o del nombre tal cual se
+/// muestra (T29): `1`/`bulk`, `7`/`window`/`ventana`… None = no es campo.
+pub fn ajuste_campo_numero(campo: &str) -> Option<u8> {
+    match campo.trim().to_ascii_lowercase().as_str() {
+        "1" | "bulk" => Some(1),
+        "2" | "prefetch" => Some(2),
+        "3" | "jobs" => Some(3),
+        "4" | "durability" | "durabilidad" => Some(4),
+        "5" | "verify" | "verification" => Some(5),
+        "6" | "block" | "retries" => Some(6),
+        "7" | "window" | "ventana" => Some(7),
+        _ => None,
+    }
+}
+
+/// Valores cerrados que el subpanel puede ofrecer (T29): exactamente los que
+/// la CLI aceptaría (RF-4). Vacío = campo de valor libre (entrada inline) o
+/// puerta cerrada (jobs sin sólido: la puerta es la respuesta).
+pub fn ajuste_opciones(campo: u8, solido: bool) -> Vec<String> {
+    match campo {
+        1 => ["128", "256", "512", "1024"].iter().map(|s| s.to_string()).collect(),
+        2 => vec!["on".to_string(), "off".to_string()],
+        3 if solido => (1..=crate::engine::MAX_JOBS).map(|n| n.to_string()).collect(),
+        4 => ["auto", "off", "checkpoint", "every", "sector"].iter().map(|s| s.to_string()).collect(),
+        5 => vec!["auto".to_string(), "on".to_string(), "off".to_string()],
+        _ => Vec::new(), // 3 sin sólido (puerta), 6 y 7 (valor libre)
+    }
+}
+
+fn ajuste_actual(state: &AppState, campo: u8) -> String {
+    let a = &state.ajuste;
+    match campo {
+        1 => a.bulk.to_string(),
+        2 => (if a.prefetch { "ON" } else { "OFF" }).to_string(),
+        3 => a.jobs.map(|j| j.to_string()).unwrap_or_else(|| "OFF".into()),
+        4 => match a.sync {
+            None => "AUTO".to_string(),
+            Some(crate::engine::SyncLevel::Off) => "OFF".into(),
+            Some(crate::engine::SyncLevel::Checkpoint) => "CHECKPOINT".into(),
+            Some(crate::engine::SyncLevel::Every) => "EVERY".into(),
+            Some(crate::engine::SyncLevel::Sector) => "SECTOR".into(),
+        },
+        5 => match a.compare {
+            Some(true) => "ON".to_string(),
+            Some(false) => "OFF".into(),
+            None => "AUTO".into(),
+        },
+        6 => format!("{} {}", a.bloque, a.reintentos),
+        7 => match a.ventana {
+            Some((s, e)) => format!("{s}..{e}"),
+            None => textos::t("adj_full"),
+        },
+        _ => String::new(),
+    }
+}
+
+/// Filas del subpanel AJUSTE·CAMPO (T29): opciones numeradas con el actual
+/// resaltado (click≡tecla sobre la fila), puerta con motivo si está cerrada,
+/// o la gramática inline del CLI para los campos de valor libre.
+pub fn ajuste_campo_lines(state: &AppState, campo: u8, solido: bool, _dominio: u64) -> Vec<String> {
+    let nombre = textos::t(match campo {
+        1 => "adj_n1",
+        2 => "adj_n2",
+        3 => "adj_n3",
+        4 => "adj_n4",
+        5 => "adj_n5",
+        6 => "adj_n6",
+        _ => "adj_n7",
+    });
+    let mut v = vec![
+        textos::tf("scr_ajuste_campo", &[&(nombre)]),
+        textos::tf("adj_campo_cur", &[&(ajuste_actual(state, campo))]),
+    ];
+    let opts = ajuste_opciones(campo, solido);
+    if opts.is_empty() {
+        if campo == 3 {
+            // puerta: mismo motivo que la fila del panel; nada que ofrecer
+            v.push(textos::t("adj_jobs_off"));
+        } else if campo == 6 {
+            v.push(textos::t("adj_free6"));
+        } else {
+            v.push(textos::t("adj_free7"));
+        }
+        v.push(textos::t("adj_campo_q"));
+        return v;
+    }
+    let actual = ajuste_actual(state, campo);
+    for (i, op) in opts.iter().enumerate() {
+        if op.eq_ignore_ascii_case(&actual) {
+            v.push(format!("  {}. ▶{}◀", i + 1, op));
+        } else {
+            v.push(format!("  {}. {}", i + 1, op));
+        }
+    }
+    v.push(textos::t("adj_campo_q"));
+    v
+}
+
 /// Edición del panel de ajuste: una fila «campo valor…» del operador, con las
 /// MISMAS validaciones y topes que aplicaría la CLI (reject igual, clamp
 /// igual). Err = el motivo honesto que ve el operador; el estado no cambia.
@@ -1511,17 +1609,17 @@ pub fn ajuste_edit(
 ) -> Result<(), String> {
     // Acepta el número del panel o su nombre tal cual se muestra (campo A3:
     // la intuición del operador es escribir `bulk 256`, no `1 256`). Misma
-    // validación y mismos rechazos con motivo.
-    let nombre = campo.trim().to_ascii_lowercase();
-    let campo = match nombre.as_str() {
-        "bulk" => "1",
-        "prefetch" => "2",
-        "jobs" => "3",
-        "durability" | "durabilidad" => "4",
-        "verify" | "verification" => "5",
-        "block" | "retries" => "6",
-        "window" | "ventana" => "7",
-        other => other,
+    // validación y mismos rechazos con motivo. Un campo sin valor ya no es un
+    // error: el renderer lo deriva al subpanel de opciones (T29).
+    let campo = match ajuste_campo_numero(campo) {
+        Some(1) => "1",
+        Some(2) => "2",
+        Some(3) => "3",
+        Some(4) => "4",
+        Some(5) => "5",
+        Some(6) => "6",
+        Some(_) => "7",
+        None => return Err(textos::tf("adj_err_field", &[&(campo.trim())])),
     };
     match campo {
         "1" => {
@@ -2119,9 +2217,80 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                 let mut parts = line.split_whitespace();
                 let campo = parts.next().unwrap_or("");
                 let args: Vec<&str> = parts.collect();
+                // T29 (RF-5): pulsar un campo solo (número o nombre) abre su
+                // pantalla intermedia de opciones; ya no es un error.
+                if args.is_empty() {
+                    if let Some(nn) = ajuste_campo_numero(campo) {
+                        state.ir(Screen::AjusteCampo(nn));
+                        nota_ajuste = None;
+                        continue;
+                    }
+                }
                 match ajuste_edit(&mut state, campo, &args, solido, dominio) {
                     Ok(()) => nota_ajuste = None,
                     Err(e) => nota_ajuste = Some(e),
+                }
+            }
+            Screen::AjusteCampo(n) => {
+                // Pantalla intermedia por campo (T29, RF-5): los valores
+                // cerrados se eligen en un menú (tecla o clic sobre la fila,
+                // click≡tecla; el actual resaltado ▶). Los valores libres
+                // (6 bloque/reintentos, 7 ventana) viajan inline con la
+                // gramática de la CLI. Vacío o Esc vuelve al panel sin cambiar
+                // nada; cada aplicación reentra el subpanel con el actual.
+                let solido = crate::engine::media_is_solid(ctx.media);
+                let dominio = ctx.total as u64;
+                let mut lines = vec![objective_bar(&ctx)];
+                if let Some(nn) = &nota_ajuste {
+                    lines.push(format!("⚠ {nn}"));
+                }
+                lines.extend(ajuste_campo_lines(&state, n, solido, dominio));
+                view.show_screen(&textos::t("scr_ajuste"), &lines);
+                let opts = ajuste_opciones(n, solido);
+                if opts.is_empty() {
+                    let line = match ask(io, &textos::t("adj_campo_q")) {
+                        Some(l) => l,
+                        None => return ExitCode::SUCCESS,
+                    };
+                    let t = line.trim();
+                    if t.is_empty() || t.eq_ignore_ascii_case("esc") {
+                        state.next(Key::Esc);
+                        nota_ajuste = None;
+                        continue;
+                    }
+                    let args: Vec<&str> = t.split_whitespace().collect();
+                    // ventana: un 0 solo = mapa completo (misma semántica que
+                    // la fila 7 del panel)
+                    let args: Vec<&str> =
+                        if n == 7 && args.as_slice() == ["0"] { Vec::new() } else { args };
+                    match ajuste_edit(&mut state, &n.to_string(), &args, solido, dominio) {
+                        Ok(()) => nota_ajuste = None,
+                        Err(e) => nota_ajuste = Some(e),
+                    }
+                    continue;
+                }
+                let key = match io.read_key(&textos::t("rt_choose")) {
+                    Some(k) => k,
+                    None => return ExitCode::SUCCESS,
+                };
+                match key {
+                    Key::Num(k) if k >= 1 && (k as usize) <= opts.len() => {
+                        match ajuste_edit(
+                            &mut state,
+                            &n.to_string(),
+                            &[&opts[k as usize - 1]],
+                            solido,
+                            dominio,
+                        ) {
+                            Ok(()) => nota_ajuste = None,
+                            Err(e) => nota_ajuste = Some(e),
+                        }
+                    }
+                    Key::Esc => {
+                        state.next(Key::Esc);
+                        nota_ajuste = None;
+                    }
+                    _ => {}
                 }
             }
             Screen::ViewerFs => {
@@ -3053,6 +3222,40 @@ mod tests {
         assert_eq!(st.ajuste.ventana, None);
         // campo que no existe en el panel
         assert!(ajuste_edit(&mut st, "9", &["1"], false, 100).is_err());
+    }
+
+    #[test]
+    fn el_subpanel_de_ajuste_lista_las_opciones_cerradas_con_su_puerta() {
+        // T29 (RF-5, aclaración 2026-12-03): los valores cerrados se eligen en
+        // un menú de opciones; la puerta (jobs sin sólido) no ofrece valores.
+        assert_eq!(ajuste_opciones(1, false), vec!["128", "256", "512", "1024"]);
+        assert_eq!(ajuste_opciones(2, true), vec!["on", "off"]);
+        assert_eq!(ajuste_opciones(3, false), Vec::<String>::new(), "puerta: nada que ofrecer");
+        assert_eq!(ajuste_opciones(3, true), vec!["1", "2", "3", "4"]);
+        assert_eq!(ajuste_opciones(4, false), vec!["auto", "off", "checkpoint", "every", "sector"]);
+        assert_eq!(ajuste_opciones(5, false), vec!["auto", "on", "off"]);
+        assert!(ajuste_opciones(6, false).is_empty(), "valor libre: entrada inline");
+        assert!(ajuste_opciones(7, false).is_empty(), "valor libre: entrada inline");
+        // número o nombre del panel → mismo campo; lo demás no es campo
+        assert_eq!(ajuste_campo_numero("3"), Some(3));
+        assert_eq!(ajuste_campo_numero("Bulk"), Some(1));
+        assert_eq!(ajuste_campo_numero("ventana"), Some(7));
+        assert_eq!(ajuste_campo_numero("256"), None);
+        assert_eq!(ajuste_campo_numero("9"), None);
+    }
+
+    #[test]
+    fn las_filas_del_subpanel_resaltan_el_actual_y_la_puerta() {
+        let mut st = AppState::nuevo(vec![], vec![]);
+        ajuste_edit(&mut st, "1", &["256"], false, 100).unwrap();
+        let v = ajuste_campo_lines(&st, 1, false, 100);
+        assert!(v.iter().any(|l| l.contains("128")), "{v:#?}");
+        assert!(v.iter().any(|l| l.contains("▶256")), "{v:#?}");
+        let door = ajuste_campo_lines(&st, 3, false, 100);
+        assert!(door.iter().any(|l| l.contains("solid")), "la puerta con su motivo: {door:#?}");
+        assert!(!door.iter().any(|l| l.contains(" 1. 1")), "no ofrecer lo que la CLI rechazaría");
+        let libre = ajuste_campo_lines(&st, 7, false, 100);
+        assert!(libre.iter().any(|l| l.contains("0")), "ventana: 0 = mapa completo: {libre:#?}");
     }
 
     #[test]
