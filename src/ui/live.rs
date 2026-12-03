@@ -317,12 +317,14 @@ impl View for ScreenPainter {
 
     /// Cierre de pasada en pantalla alternativa: el panel con el resumen y una
     /// tecla. La tecla la interpreta la máquina (Enter/Esc cerrar, q salir).
-    fn show_cierre(&mut self, lines: &[String]) -> Option<Key> {
+    /// El título lo trae el renderer desde el catálogo (campo A4: el vivo no
+    /// cocina idioma).
+    fn show_cierre(&mut self, title: &str, lines: &[String]) -> Option<Key> {
         if PLANO.load(Ordering::SeqCst) {
             // sección plana: el flujo de siempre, sin panel
             return None;
         }
-        self.show_screen("CIERRE DE PASADA", lines);
+        self.show_screen(title, lines);
         loop {
             match crossterm::event::read() {
                 Ok(ev) => {

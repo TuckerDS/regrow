@@ -3036,6 +3036,9 @@ pub const TEXTOS: &[(&str, &str, &str)] = &[
     ("scr_ajuste",
      "SETTING",
      "AJUSTE"),
+    ("scr_cierre",
+     "PASS CLOSE",
+     "CIERRE DE PASADA"),
     ("rt_ajuste_q",
      "setting (empty = apply and go back): ",
      "ajuste (vacío = aplicar y volver): "),
@@ -3271,6 +3274,15 @@ mod tests {
         assert!(text_for(Lang::Es, "degrade_notice").contains("menú de texto"));
         assert_eq!(text_for(Lang::En, "clave_inexistente"), "clave_inexistente",
                    "sin fila: se devuelve la clave (visible en pantallas, detectable en tests)");
+    }
+
+    #[test]
+    fn el_titulo_del_cierre_sale_del_catalogo() {
+        // Campo A4 (2026-12-04): en vivo el cierre pintaba «CIERRE DE PASADA»
+        // cocido en español aunque la interfaz fuera inglesa. El título viaja
+        // por el catálogo como el de cualquier pantalla.
+        assert_eq!(text_for(Lang::En, "scr_cierre"), "PASS CLOSE");
+        assert_eq!(text_for(Lang::Es, "scr_cierre"), "CIERRE DE PASADA");
     }
 
     #[test]

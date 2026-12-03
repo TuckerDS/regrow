@@ -85,9 +85,10 @@ pub trait View {
     /// Cierre de pasada. El vivo pinta su panel con el resumen y devuelve la
     /// tecla con que el usuario lo cerró (la máquina decide qué significa).
     /// El renderer de texto no añade pantalla: su resumen ya se imprimió y su
-    /// flujo de teclas es el de siempre.
-    fn show_cierre(&mut self, lines: &[String]) -> Option<Key> {
-        let _ = lines;
+    /// flujo de teclas es el de siempre. El título viene del catálogo (como
+    /// el de cualquier pantalla): el vivo jamás cocina idioma.
+    fn show_cierre(&mut self, title: &str, lines: &[String]) -> Option<Key> {
+        let _ = (title, lines);
         None
     }
 }
@@ -2514,7 +2515,7 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                 // El vivo pinta el cierre con el resumen de la pasada y espera la
                 // tecla; el renderer de texto no pinta nada (su resumen ya se
                 // imprimió) y conserva el flujo de teclas de siempre.
-                match view.show_cierre(&cierre_lines(ultimo.as_ref(), pendientes)) {
+                match view.show_cierre(&textos::t("scr_cierre"), &cierre_lines(ultimo.as_ref(), pendientes)) {
                     Some(k) => {
                         if matches!(state.next(k), Transition::Salir) {
                             return ExitCode::SUCCESS;
@@ -2779,7 +2780,7 @@ mod tests {
             }
         }
         let mut v = SoloTexto;
-        assert_eq!(v.show_cierre(&cierre_lines(None, false)), None);
+        assert_eq!(v.show_cierre("PASS CLOSE", &cierre_lines(None, false)), None);
     }
 
     #[test]
