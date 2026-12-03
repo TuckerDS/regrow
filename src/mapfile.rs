@@ -97,6 +97,52 @@ pub struct MapEntry {
     pub retries: u8,
 }
 
+/// Islote: corrida contigua de sectores no terminados (pendientes y
+/// agotados, incluidos los huecos sin mapear, que valen por pendientes).
+/// `failed`/`scraped` cuentan sectores de cada clase dentro del islote;
+/// `retries_max` es el reintento más alto de sus entradas (qué tan
+/// machacado está el tramo).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Island {
+    pub start: u64,
+    pub len: u64,
+    pub failed: u64,
+    pub scraped: u64,
+    pub retries_max: u8,
+}
+
+/// Extiende el islote en construcción si el segmento es limítrofe; si no,
+/// cierra el actual y abre uno nuevo. Es la unión `damage_areas`−D-A1: aquí
+/// un `?` pegado a un `-` es parte del mismo islote.
+fn island_push(out: &mut Vec<Island>, cur: &mut Option<Island>, s: u64, l: u64, st: MapStatus, retries: u8) {
+    if l == 0 {
+        return;
+    }
+    match cur {
+        Some(ref mut c) if c.start + c.len == s => {
+            c.len += l;
+            match st {
+                MapStatus::Failed => c.failed += l,
+                MapStatus::Scraped => c.scraped += l,
+                MapStatus::Good => {}
+            }
+            c.retries_max = c.retries_max.max(retries);
+        }
+        _ => {
+            if let Some(c) = cur.take() {
+                out.push(c);
+            }
+            *cur = Some(Island {
+                start: s,
+                len: l,
+                failed: if st == MapStatus::Failed { l } else { 0 },
+                scraped: if st == MapStatus::Scraped { l } else { 0 },
+                retries_max: retries,
+            });
+        }
+    }
+}
+
 /// Mapa de dominio [0, sector_count). Solo se almacenan rangos con estado
 /// conocido; un hueco entre rangos equivale a `Failed` sin reintentar.
 #[derive(Debug, Clone)]
@@ -252,6 +298,39 @@ impl MapFile {
         }
         let untried = self.sector_count.saturating_sub(good + failed + scraped);
         (good, failed, scraped, untried)
+    }
+
+    /// Islotes del mapa, ordenados por tamaño decreciente (el grande es el
+    /// primero: es el que más merece una pasada-ventana). Agrupa entradas
+    /// no-buenas contiguas aunque su estado difiera (limítrofes se fusionan,
+    /// a diferencia de `damage_areas`, que separa `-` de `?` por decisión
+    /// D-A1) y traga los huecos sin mapear.
+    pub fn islands(&self) -> Vec<Island> {
+        let mut out: Vec<Island> = Vec::new();
+        let mut cur: Option<Island> = None;
+        let mut pos = 0u64;
+        for e in &self.entries {
+            if e.start > pos {
+                // hueco sin mapear: pendiente por definición
+                island_push(&mut out, &mut cur, pos, e.start - pos, MapStatus::Failed, 0);
+            }
+            if e.status == MapStatus::Good {
+                if let Some(c) = cur.take() {
+                    out.push(c);
+                }
+            } else {
+                island_push(&mut out, &mut cur, e.start, e.len, e.status, e.retries);
+            }
+            pos = e.start + e.len;
+        }
+        if pos < self.sector_count {
+            island_push(&mut out, &mut cur, pos, self.sector_count - pos, MapStatus::Failed, 0);
+        }
+        if let Some(c) = cur.take() {
+            out.push(c);
+        }
+        out.sort_by(|a, b| b.len.cmp(&a.len).then(a.start.cmp(&b.start)));
+        out
     }
 
     // ------------------------------------------------ persistente binario ----
@@ -652,5 +731,54 @@ mod tests {
         assert_eq!(m.retries_at(30), 0); // fuera del rango: sin mapear
         assert_eq!(m.retries_at(60), 0);
         assert_eq!(m.retries_at(999), 0);
+    }
+
+    // ---- islotes (pantalla M17) ------------------------------------------------
+
+    #[test]
+    fn islas_vacío_sin_daño_y_una_cuando_el_mapa_entero_está_mal() {
+        let mut sano = MapFile::new(100);
+        sano.set(0, 100, MapStatus::Good, 0);
+        assert!(sano.islands().is_empty(), "mapa sano: ningún islote");
+        // Sin entradas: los huecos valen por pendientes ⇒ un islote = mapa completo.
+        let todo = MapFile::new(100);
+        let v = todo.islands();
+        assert_eq!(v.len(), 1, "{v:?}");
+        assert_eq!((v[0].start, v[0].len, v[0].failed), (0, 100, 100));
+        // Dominio vacío: nada que agrupar.
+        assert!(MapFile::new(0).islands().is_empty());
+    }
+
+    #[test]
+    fn islas_fusionan_adyacentes_de_estado_distinto_y_se_cortan_en_lo_bueno() {
+        let mut m = MapFile::new(100);
+        m.set(0, 10, MapStatus::Failed, 1);
+        m.set(10, 5, MapStatus::Scraped, 3); // limítrofe con estado distinto: mismo islote
+        m.set(15, 10, MapStatus::Good, 0); // corte honesto
+        m.set(30, 5, MapStatus::Failed, 0);
+        m.set(35, 65, MapStatus::Good, 0); // y el mapa termina en terreno sano
+        let v = m.islands();
+        assert_eq!(v.len(), 2, "{v:?}");
+        assert_eq!((v[0].start, v[0].len), (0, 15));
+        assert_eq!((v[0].failed, v[0].scraped, v[0].retries_max), (10, 5, 3));
+        // El segundo se traga el hueco 25..30 (hueco = pendiente por definición).
+        assert_eq!((v[1].start, v[1].len), (25, 10));
+        assert_eq!((v[1].failed, v[1].scraped), (10, 0));
+    }
+
+    #[test]
+    fn islas_ordenados_por_tamaño_decreciente() {
+        // Terreno sano separa los tres islotes; el dominio termina sano.
+        let mut m = MapFile::new(1000);
+        m.set(0, 100, MapStatus::Failed, 0);
+        m.set(400, 50, MapStatus::Scraped, 4);
+        m.set(900, 10, MapStatus::Scraped, 2);
+        m.set(100, 300, MapStatus::Good, 0);
+        m.set(450, 450, MapStatus::Good, 0);
+        m.set(910, 90, MapStatus::Good, 0);
+        let v = m.islands();
+        let lens: Vec<u64> = v.iter().map(|i| i.len).collect();
+        assert_eq!(lens, vec![100, 50, 10], "el islote grande manda: {v:?}");
+        assert_eq!(v[2].retries_max, 2);
     }
 }
