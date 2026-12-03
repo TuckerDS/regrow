@@ -281,6 +281,24 @@ fn arranque_desnudo_abre_el_menu_vivo() {
             "120×40 con TERM=xterm-256color no debe degradar: {}",
             String::from_utf8_lossy(&out)
         );
+        // Campo A1, segunda ronda: la sección plana del selector baja de la
+        // alt-screen PERO también debe soltar el tracking de ratón; si no,
+        // Terminal.app inyecta reportes SGR en la línea canonical del prompt
+        // (contaminación visible y del input leído).
+        while t0.elapsed() < Duration::from_secs(8) {
+            drain(master, &mut out);
+            if encontrar(&out, b"unit:").is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let deja_raton = encontrar(&out, b"\x1b[?1000l");
+        let prompt = encontrar(&out, b"unit:");
+        assert!(
+            prompt.is_some() && deja_raton.is_some() && deja_raton.unwrap() < prompt.unwrap(),
+            "el selector plano debía soltar el ratón (1000l) ANTES de preguntar la unidad: {}",
+            String::from_utf8_lossy(&out)
+        );
         thread::sleep(Duration::from_millis(600)); // lección T16: tecla con la
         teclear(master, b"\x1b\r"); // pantalla ya redibujada; si no, se traga.
         // Bajo with_plain el vivo lee en modo canonical: ESC necesita Enter.

@@ -15,6 +15,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use crossterm::cursor::MoveTo;
+use crossterm::event::{DisableMouseCapture, EnableMouseCapture};
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen,
 };
@@ -223,10 +224,14 @@ impl View for ScreenPainter {
 
     /// Sección plana: baja de la pantalla alternativa CON raw mode apagado, de
     /// modo que la barra `\r`, la gramática y el Ctrl+C (checkpoint) se
-    /// comportan exactamente como en 0.7.0; luego sube.
+    /// comportan exactamente como en 0.7.0; luego sube. El tracking de ratón
+    /// se suelta al bajar (campo A1): si no, la terminal inyecta reportes SGR
+    /// en la línea canonical del prompt — contaminación visible y del input.
     fn with_plain(&mut self, f: &mut dyn FnMut(&mut dyn View)) {
-        let _ = disable_raw_mode();
+        // orden del guard (RF-7): soltar ratón → salir de alt-screen → salir de raw
+        let _ = execute!(io::stdout(), DisableMouseCapture);
         let _ = execute!(io::stdout(), LeaveAlternateScreen);
+        let _ = disable_raw_mode();
         PLANO.store(true, Ordering::SeqCst);
         f(self);
         PLANO.store(false, Ordering::SeqCst);
@@ -245,8 +250,10 @@ impl View for ScreenPainter {
         // con el terminal ya restaurado.
         self.subir();
         let vista = runpanel::run_pass(job, objetivo, rango);
-        let _ = disable_raw_mode();
+        // bajar para las notas: mismo ritual que with_plain (ratón primero)
+        let _ = execute!(io::stdout(), DisableMouseCapture);
         let _ = execute!(io::stdout(), LeaveAlternateScreen);
+        let _ = disable_raw_mode();
         for l in &vista.notas {
             println!("{l}");
         }
@@ -287,5 +294,7 @@ impl ScreenPainter {
     fn subir(&mut self) {
         let _ = enable_raw_mode();
         let _ = execute!(io::stdout(), EnterAlternateScreen);
+        // espejo del guard::enter: la sesión viva captura el ratón de nuevo
+        let _ = execute!(io::stdout(), EnableMouseCapture);
     }
 }
