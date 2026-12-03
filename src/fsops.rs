@@ -2019,32 +2019,31 @@ fn pos_status(map: Option<&MapFile>, sector: u64, len: u64) -> String {
     }
 }
 
-fn cmd_status(a: &FsArgs) -> ExitCode {
-    let (label, mut src) = match open_ro(a) {
-        Ok(v) => v,
-        Err((e, _)) => return fs_err(e),
-    };
-    let map = match &a.map {
-        Some(p) => match MapFile::load(p) {
-            Ok(m) => Some(m),
-            Err(e) => return fs_err(e),
-        },
-        None => None,
-    };
-    println!("fuente: {label} ({} sectores)", src.sector_count());
+/// Productor de filas del estado `fs` (visor vivo y `fs status` de la CLI
+/// consumen las MISMAS filas). `Err((filas_ya_dichas, mensaje))` conserva el
+/// comportamiento exacto de antes: lo ya impreso se imprime, y luego el error
+/// sale por stderr en el mismo orden.
+pub fn fs_report_lines(
+    label: &str,
+    src: &mut dyn SectorSource,
+    map: Option<&MapFile>,
+    partition: Option<usize>,
+) -> Result<Vec<String>, (Vec<String>, String)> {
+    let mut out: Vec<String> = Vec::new();
+    out.push(format!("fuente: {label} ({} sectores)", src.sector_count()));
 
     // 1) capa de particionado en el sector 0 / LBA 1
     let s0 = match read_sectors(&mut *src, 0, 1) {
         Some(b) => b,
-        None => return fs_err("no se pudo leer el sector 0".into()),
+        None => return Err((out, "no se pudo leer el sector 0".into())),
     };
     let mbr = if detect_boot(&s0) == BootKind::Unknown {
         Mbr::parse(&s0)
     } else {
         // El sector 0 ya es un BPB (partición suelta, el caso del campo):
         // los bytes 446.. son código de arranque, no tabla de particiones.
-        if a.partition.is_some() {
-            return fs_err("el dominio es una partición suelta (firma de FS en el sector 0): no hay tabla de particiones que seleccionar".into());
+        if partition.is_some() {
+            return Err((out, "el dominio es una partición suelta (firma de FS en el sector 0): no hay tabla de particiones que seleccionar".into()));
         }
         None
     };
@@ -2060,18 +2059,18 @@ fn cmd_status(a: &FsArgs) -> ExitCode {
                 let entries = read_sectors(&mut *src, elba, (num * esz).div_ceil(SECTOR_SIZE).min(128));
                 if let Some(g) = parse_gpt(&h, entries.as_deref().unwrap_or(&[])) {
                     gpt_shown = true;
-                    println!(
+                    out.push(format!(
                         "GPT: header {} CRC {}, entradas {} CRC {} (declaradas {})",
                         g.my_lba,
                         if g.header_crc_ok { "OK" } else { "ROTO" },
                         elba,
                         if g.entries_crc_ok { "OK" } else { "ROTO" },
                         g.entries_declared
-                    );
-                    println!(
+                    ));
+                    out.push(format!(
                         "  dominio utilizable {}..{} · array de entradas en LBA {}",
                         g.first_usable, g.last_usable, g.entries_lba
-                    );
+                    ));
                     if g.alternate_lba < src.sector_count() {
                         if let Some(bh) = read_sectors(&mut *src, g.alternate_lba, 1) {
                             let bnum = u32::from_le_bytes(bh[80..84].try_into().unwrap()) as usize;
@@ -2079,34 +2078,37 @@ fn cmd_status(a: &FsArgs) -> ExitCode {
                             let belba = u64::from_le_bytes(bh[72..80].try_into().unwrap());
                             let bentries = read_sectors(&mut *src, belba, bnum * besz / SECTOR_SIZE + 1);
                             match parse_gpt(&bh, bentries.as_deref().unwrap_or(&[])) {
-                                Some(bg) => println!(
+                                Some(bg) => out.push(format!(
                                     "GPT backup ({}): header CRC {}, entradas CRC {}",
                                     g.alternate_lba,
                                     if bg.header_crc_ok { "OK" } else { "ROTO" },
                                     if bg.entries_crc_ok { "OK" } else { "ROTO" }
-                                ),
-                                None => println!("GPT backup ({}): ilegible o sin firma", g.alternate_lba),
+                                )),
+                                None => out.push(format!(
+                                    "GPT backup ({}): ilegible o sin firma",
+                                    g.alternate_lba
+                                )),
                             }
                         }
                     }
                     for (i, p) in g.partitions.iter().enumerate() {
-                        println!(
+                        out.push(format!(
                             "  partición {}: {}..{}  {}  «{}»  estado mapa: {}",
                             i + 1,
                             p.start_lba,
                             p.end_lba,
                             p.type_guid,
                             p.name,
-                            pos_status(map.as_ref(), p.start_lba, p.end_lba - p.start_lba + 1)
-                        );
+                            pos_status(map, p.start_lba, p.end_lba - p.start_lba + 1)
+                        ));
                     }
-                    if let Some(n) = a.partition {
+                    if let Some(n) = partition {
                         match g.partitions.get(n.wrapping_sub(1)) {
                             Some(p) => {
                                 base = p.start_lba;
                                 base_note = format!("GPT partición {n} (sector {})", p.start_lba);
                             }
-                            None => return fs_err(format!("no hay partición GPT {n}")),
+                            None => return Err((out, format!("no hay partición GPT {n}"))),
                         }
                     }
                 }
@@ -2117,54 +2119,54 @@ fn cmd_status(a: &FsArgs) -> ExitCode {
         if let Some(m) = &mbr {
             let vivos: Vec<&MbrEntry> = m.entries.iter().filter(|e| e.sectors > 0 && e.kind != 0).collect();
             if m.is_gpt_protective() {
-                println!("MBR protector GPT presente (la tabla GPT no se encontró o está dañada)");
+                out.push("MBR protector GPT presente (la tabla GPT no se encontró o está dañada)".to_string());
             }
             for (i, e) in vivos.iter().enumerate() {
-                println!(
+                out.push(format!(
                     "  entrada MBR {}: tipo {:#04X}  {}..{} {}",
                     i + 1,
                     e.kind,
                     e.start_lba,
                     e.start_lba + e.sectors - 1,
                     if e.bootable { "arrancable" } else { "" }
-                );
+                ));
             }
-            if let Some(n) = a.partition {
+            if let Some(n) = partition {
                 match m.entries.get(n.wrapping_sub(1)) {
                     Some(e) if e.sectors > 0 => {
                         base = e.start_lba;
                         base_note = format!("MBR entrada {n} (sector {})", e.start_lba);
                     }
-                    _ => return fs_err(format!("no hay entrada MBR {n}")),
+                    _ => return Err((out, format!("no hay entrada MBR {n}"))),
                 }
             }
         }
     }
 
     // 2) sistema de archivos en la base elegida
-    let mut view = PartitionView { src: &mut *src, base };
-    println!("base: {base_note}");
+    let mut view = PartitionView { src, base };
+    out.push(format!("base: {base_note}"));
     let sec0 = match read_sectors(&mut view, 0, 1) {
         Some(b) => b,
-        None => return fs_err("no se pudo leer el sector de arranque de la base".into()),
+        None => return Err((out, "no se pudo leer el sector de arranque de la base".into())),
     };
     match detect_boot(&sec0) {
         BootKind::Ntfs => {
-            println!("firma NTFS presente");
+            out.push("firma NTFS presente".to_string());
             let layout = match parse_ntfs_bpb(&sec0) {
                 Some(l) => l,
                 None => match locate_mft_by_scan(&mut view) {
                     Some((l, note)) => {
-                        println!("BPB ilegible: {note}");
+                        out.push(format!("BPB ilegible: {note}"));
                         l
                     }
                     None => {
-                        println!("layout no derivable (BPB ilegible y no se localizó la $MFT)");
-                        return ExitCode::SUCCESS;
+                        out.push("layout no derivable (BPB ilegible y no se localizó la $MFT)".to_string());
+                        return Ok(out);
                     }
                 },
             };
-            println!(
+            out.push(format!(
                 "geometría: {} B/sector, {} sectores/cluster (cluster {} B), {} clusters, registro MFT {} B (cpr {})",
                 layout.sector_size,
                 layout.sectors_per_cluster,
@@ -2172,28 +2174,28 @@ fn cmd_status(a: &FsArgs) -> ExitCode {
                 layout.cluster_count,
                 layout.mft_record_size,
                 layout.clusters_per_mft_record
-            );
-            println!(
+            ));
+            out.push(format!(
                 "  $MFT     sector {:>12}  [{}/mapa]",
                 layout.mft_sector,
-                pos_status(map.as_ref(), layout.mft_sector, 8 * layout.sectors_per_cluster as u64)
-            );
-            println!(
+                pos_status(map, layout.mft_sector, 8 * layout.sectors_per_cluster as u64)
+            ));
+            out.push(format!(
                 "  MFTMirr  sector {:>12}  [{}/mapa]",
                 layout.mftmirr_sector,
-                pos_status(map.as_ref(), layout.mftmirr_sector, 8 * layout.sectors_per_cluster as u64)
-            );
-            println!(
+                pos_status(map, layout.mftmirr_sector, 8 * layout.sectors_per_cluster as u64)
+            ));
+            out.push(format!(
                 "  backup boot sector {:>12}  [{}/mapa]",
                 layout.backup_boot_sector,
-                pos_status(map.as_ref(), layout.backup_boot_sector, 1)
-            );
+                pos_status(map, layout.backup_boot_sector, 1)
+            ));
         }
         BootKind::Fat32 => {
-            println!("firma FAT32 presente");
+            out.push("firma FAT32 presente".to_string());
             match parse_fat32_bpb(&sec0) {
                 Some(l) => {
-                    println!(
+                    out.push(format!(
                         "geometría: {} B/sector, {} sectores/cluster, reservados {}, {} FAT × {} sectores, datos desde {}, clusters raíz {}, fsinfo {}, backup boot +{}",
                         l.sector_size,
                         l.sectors_per_cluster,
@@ -2204,24 +2206,56 @@ fn cmd_status(a: &FsArgs) -> ExitCode {
                         l.root_cluster,
                         l.fsinfo_sector,
                         l.backup_boot_offset
-                    );
-                    println!("  estado FS según mapa: [{}]", pos_status(map.as_ref(), 0, 1));
-                    println!("  estado FAT según mapa: [{}]", pos_status(map.as_ref(), l.reserved_sectors as u64, 8));
+                    ));
+                    out.push(format!("  estado FS según mapa: [{}]", pos_status(map, 0, 1)));
+                    out.push(format!(
+                        "  estado FAT según mapa: [{}]",
+                        pos_status(map, l.reserved_sectors as u64, 8)
+                    ));
                 }
-                None => println!("layout no derivable (BPB FAT32 ilegible)"),
+                None => out.push("layout no derivable (BPB FAT32 ilegible)".to_string()),
             }
         }
-        BootKind::Fat16 => println!("firma FAT16 presente (el parseo completo de FAT16 no está en esta versión)"),
-        BootKind::ExFat => println!("firma exFAT presente (no soportada por regrow)"),
+        BootKind::Fat16 => out.push("firma FAT16 presente (el parseo completo de FAT16 no está en esta versión)".to_string()),
+        BootKind::ExFat => out.push("firma exFAT presente (no soportada por regrow)".to_string()),
         BootKind::Unknown => {
             if has_boot_marker(&sec0) {
-                println!("sector de arranque con marca 55AA pero sin firma conocida");
+                out.push("sector de arranque con marca 55AA pero sin firma conocida".to_string());
             } else {
-                println!("sin sector de arranque reconocible en esta base");
+                out.push("sin sector de arranque reconocible en esta base".to_string());
             }
         }
     }
-    ExitCode::SUCCESS
+    Ok(out)
+}
+
+fn cmd_status(a: &FsArgs) -> ExitCode {
+    let (label, mut src) = match open_ro(a) {
+        Ok(v) => v,
+        Err((e, _)) => return fs_err(e),
+    };
+    let map = match &a.map {
+        Some(p) => match MapFile::load(p) {
+            Ok(m) => Some(m),
+            Err(e) => return fs_err(e),
+        },
+        None => None,
+    };
+    match fs_report_lines(&label, &mut *src, map.as_ref(), a.partition) {
+        Ok(lines) => {
+            for line in lines {
+                println!("{line}");
+            }
+            ExitCode::SUCCESS
+        }
+        Err((lines, e)) => {
+            // Como antes: lo ya dicho sale por stdout y el error por stderr.
+            for line in lines {
+                println!("{line}");
+            }
+            fs_err(e)
+        }
+    }
 }
 
 pub(crate) fn ntfs_layout_for(src: &mut dyn SectorSource) -> Result<NtfsBpb, String> {
@@ -2758,6 +2792,88 @@ pub(crate) mod tests {
         // firma ausente → None
         s[82] = b'X';
         assert!(parse_fat32_bpb(&s).is_none());
+    }
+
+    // ---- productores de filas del visor (el panel vivo los consume) ------
+
+    struct ImgSrc {
+        data: Vec<u8>,
+    }
+    impl SectorSource for ImgSrc {
+        fn sector_count(&self) -> u64 {
+            self.data.len() as u64 / SECTOR_SIZE as u64
+        }
+        fn read_sector(&mut self, lba: u64, buf: &mut [u8; SECTOR_SIZE]) -> std::io::Result<()> {
+            let i = lba as usize * SECTOR_SIZE;
+            if i + SECTOR_SIZE > self.data.len() {
+                return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "fuera"));
+            }
+            buf.copy_from_slice(&self.data[i..i + SECTOR_SIZE]);
+            Ok(())
+        }
+        fn write_sector(&mut self, _lba: u64, _buf: &[u8; SECTOR_SIZE]) -> std::io::Result<()> {
+            Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "solo lectura"))
+        }
+    }
+
+    fn bpb_fat32_sector() -> Vec<u8> {
+        let mut s = sector0_blank();
+        s[82..90].copy_from_slice(b"FAT32   ");
+        s[11..13].copy_from_slice(&512u16.to_le_bytes());
+        s[13] = 4;
+        s[14..16].copy_from_slice(&32u16.to_le_bytes());
+        s[16] = 2;
+        s[32..36].copy_from_slice(&1_048_576u32.to_le_bytes());
+        s[36..40].copy_from_slice(&1024u32.to_le_bytes());
+        s[44..48].copy_from_slice(&2u32.to_le_bytes());
+        s[48..50].copy_from_slice(&1u16.to_le_bytes());
+        s[50..52].copy_from_slice(&6u16.to_le_bytes());
+        s
+    }
+
+    #[test]
+    fn fs_report_lines_dice_lo_que_el_status_de_la_cli_dice() {
+        // Mismas filas, en el mismo orden, que los println del status actual.
+        let data = bpb_fat32_sector();
+        let mut src = ImgSrc { data };
+        let l = fs_report_lines("img", &mut src, None, None).expect("dominio FAT32 suelto");
+        assert_eq!(
+            l,
+            vec![
+                "fuente: img (1 sectores)".to_string(),
+                "base: sector 0 del dominio".to_string(),
+                "firma FAT32 presente".to_string(),
+                "geometría: 512 B/sector, 4 sectores/cluster, reservados 32, 2 FAT × 1024 sectores, datos desde 2080, clusters raíz 2, fsinfo 1, backup boot +6".to_string(),
+                "  estado FS según mapa: [—]".to_string(),
+                "  estado FAT según mapa: [—]".to_string(),
+            ],
+            "{l:?}"
+        );
+
+        // Sin sector de arranque reconocible: la frase exacta de siempre.
+        let blank = sector0_blank();
+        let mut src = ImgSrc { data: blank };
+        let l = fs_report_lines("img", &mut src, None, None).unwrap();
+        assert_eq!(
+            l[2],
+            "sector de arranque con marca 55AA pero sin firma conocida",
+            "{l:?}"
+        );
+    }
+
+    #[test]
+    fn fs_report_lines_devuelve_lo_ya_dicho_cuando_falla() {
+        // Un dominio suelto que pide partición: las filas ya IMPRESAS viajan
+        // con el error, para que el cmd conserve el orden exacto (stdout
+        // hasta donde había llegado, luego el error por stderr).
+        let data = bpb_fat32_sector();
+        let mut src = ImgSrc { data };
+        let (lines, err) = fs_report_lines("img", &mut src, None, Some(1)).unwrap_err();
+        assert_eq!(lines, vec!["fuente: img (1 sectores)".to_string()]);
+        assert_eq!(
+            err,
+            "el dominio es una partición suelta (firma de FS en el sector 0): no hay tabla de particiones que seleccionar"
+        );
     }
 
     // ---- estado de rango desde mapfile --------------------------------------

@@ -187,35 +187,48 @@ pub fn query(path: &Path) -> std::io::Result<SmartInfo> {
     }
 }
 
-/// Imprime el estado SMART completo (subcomando `smart`).
-pub fn print_status(info: &SmartInfo, device: &str) {
+/// Productor de filas del estado SMART (visor vivo y `smart` de la CLI
+/// pintan las MISMAS filas; `?` donde el atributo no existe).
+pub fn smart_lines(info: &SmartInfo, device: &str) -> Vec<String> {
+    let mut v = Vec::new();
     if !info.available {
-        println!("{device}: SMART no disponible (instala smartmontools/smartctl)");
-        return;
+        v.push(format!("{device}: SMART no disponible (instala smartmontools/smartctl)"));
+        return v;
     }
-    println!("{device}: SMART {}", if info.smart_enabled { "habilitado" } else { "deshabilitado" });
+    v.push(format!(
+        "{device}: SMART {}",
+        if info.smart_enabled { "habilitado" } else { "deshabilitado" }
+    ));
     if let Some(m) = &info.model {
-        println!("  modelo: {m}");
+        v.push(format!("  modelo: {m}"));
     }
-    let f = |v: Option<u64>| v.map(|x| x.to_string()).unwrap_or_else(|| "?".into());
-    println!("  sectores reasignados: {}", f(info.reallocated));
-    println!("  sectores pendientes de reasignación: {}", f(info.pending));
-    println!("  sectores no corregibles: {}", f(info.uncorrectable));
-    println!("  errores CRC de transporte: {}", f(info.crc_errors));
-    println!("  temperatura: {}", f(info.temperature_c));
+    let f = |x: Option<u64>| x.map(|n| n.to_string()).unwrap_or_else(|| "?".into());
+    v.push(format!("  sectores reasignados: {}", f(info.reallocated)));
+    v.push(format!("  sectores pendientes de reasignación: {}", f(info.pending)));
+    v.push(format!("  sectores no corregibles: {}", f(info.uncorrectable)));
+    v.push(format!("  errores CRC de transporte: {}", f(info.crc_errors)));
+    v.push(format!("  temperatura: {}", f(info.temperature_c)));
     if let Some(r) = &info.rotation_rate {
-        println!("  rotación: {r}");
+        v.push(format!("  rotación: {r}"));
     }
     if info.percentage_used.is_some()
         || info.media_errors.is_some()
         || info.wear_leveling.is_some()
     {
-        println!(
+        v.push(format!(
             "  desgaste: usado={} %  mediaErrors={}  wearLeveling={}",
             f(info.percentage_used),
             f(info.media_errors),
             f(info.wear_leveling)
-        );
+        ));
+    }
+    v
+}
+
+/// Imprime el estado SMART completo (subcomando `smart`).
+pub fn print_status(info: &SmartInfo, device: &str) {
+    for line in smart_lines(info, device) {
+        println!("{line}");
     }
 }
 
@@ -613,6 +626,57 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(delta_note(&before, &vacio), None);
+    }
+
+    #[test]
+    fn smart_lines_son_exactamente_lo_que_imprime_el_status() {
+        // El productor entrega las MISMAS filas que los println del status
+        // actual: el visor vivo puede pintarlas sin reinventar la gramática.
+        let info = SmartInfo {
+            available: true,
+            smart_enabled: true,
+            model: Some("WDC WD5000BMCS-55MU0".into()),
+            reallocated: Some(5),
+            pending: Some(0),
+            uncorrectable: Some(0),
+            crc_errors: Some(10),
+            temperature_c: Some(36),
+            rotation_rate: Some("7200.0 rpm".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            smart_lines(&info, "disk1"),
+            vec![
+                "disk1: SMART habilitado".to_string(),
+                "  modelo: WDC WD5000BMCS-55MU0".to_string(),
+                "  sectores reasignados: 5".to_string(),
+                "  sectores pendientes de reasignación: 0".to_string(),
+                "  sectores no corregibles: 0".to_string(),
+                "  errores CRC de transporte: 10".to_string(),
+                "  temperatura: 36".to_string(),
+                "  rotación: 7200.0 rpm".to_string(),
+            ]
+        );
+        // Sin SMART: la frase de siempre, en una sola fila.
+        assert_eq!(
+            smart_lines(&SmartInfo::default(), "/dev/disk2"),
+            vec![
+                "/dev/disk2: SMART no disponible (instala smartmontools/smartctl)".to_string()
+            ]
+        );
+        // SSD con desgaste: la fila de desgaste aparece una vez, con `?` donde
+        // falta un valor; sin rotación no hay fila de rotación.
+        let ssd = SmartInfo {
+            available: true,
+            smart_enabled: false,
+            percentage_used: Some(7),
+            ..Default::default()
+        };
+        let l = smart_lines(&ssd, "disk0");
+        assert_eq!(l[0], "disk0: SMART deshabilitado");
+        assert!(l.iter().any(|x| x == "  desgaste: usado=7 %  mediaErrors=?  wearLeveling=?"), "{l:?}");
+        assert!(!l.iter().any(|x| x.contains("rotación")), "{l:?}");
+        assert!(l.iter().any(|x| x == "  temperatura: ?"), "{l:?}");
     }
 
     #[test]

@@ -79,7 +79,9 @@ fn pct(part: u64, total: u64) -> f64 {
 }
 
 /// Resumen humano del mapa: conteos por estado con porcentaje y tamaño.
-pub fn summary_lines(m: &MapFile) -> Vec<String> {
+/// Productor de filas del resumen de un mapfile (visor de mapas y `maps
+/// status` consumen las MISMAS filas; nadie reimprime números aparte).
+pub fn maps_stats_lines(m: &MapFile) -> Vec<String> {
     let (good, failed, scraped, untried) = m.stats();
     let areas = damage_areas(m);
     let a_scraped = areas.iter().filter(|a| a.2 == MapStatus::Scraped).count();
@@ -807,7 +809,7 @@ pub fn cli_maps(args: &[String]) -> ExitCode {
             let Some(path) = args.get(1) else { return maps_usage() };
             match MapFile::load(&PathBuf::from(path)) {
                 Ok(m) => {
-                    for line in summary_lines(&m) {
+                    for line in maps_stats_lines(&m) {
                         println!("{line}");
                     }
                     ExitCode::SUCCESS
@@ -999,7 +1001,7 @@ pub fn cli_maps(args: &[String]) -> ExitCode {
             };
             match result.save(&out) {
                 Ok(()) => {
-                    for line in summary_lines(&result) {
+                    for line in maps_stats_lines(&result) {
                         println!("{line}");
                     }
                     println!("guardado en {}", out.display());
@@ -1129,7 +1131,7 @@ pub fn cli_maps(args: &[String]) -> ExitCode {
             };
             match m.save(&out) {
                 Ok(()) => {
-                    for line in summary_lines(&m) {
+                    for line in maps_stats_lines(&m) {
                         println!("{line}");
                     }
                     println!("guardado en {}", out.display());
@@ -1262,7 +1264,7 @@ pub fn cli_maps(args: &[String]) -> ExitCode {
             match MapFile::import_text(path, domain) {
                 Ok(m) => match m.save(&out) {
                     Ok(()) => {
-                        for line in summary_lines(&m) {
+                        for line in maps_stats_lines(&m) {
                             println!("{line}");
                         }
                         println!("guardado en {}", out.display());
@@ -1526,7 +1528,7 @@ mod tests {
         or.save(&p).unwrap();
         let loaded = MapFile::load(&p).unwrap();
         assert_eq!(loaded.entries(), or.entries());
-        let lines = summary_lines(&loaded);
+        let lines = maps_stats_lines(&loaded);
         assert!(lines[1].contains("terminados"), "{lines:?}");
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1577,11 +1579,28 @@ mod tests {
     #[test]
     fn status_incluye_areas_de_dano() {
         let m = mapa(100, &[(10, 5, MapStatus::Good), (15, 10, MapStatus::Scraped)]);
-        let lines = summary_lines(&m);
+        let lines = maps_stats_lines(&m);
         let areas = lines.iter().find(|l| l.contains("áreas de daño"));
         assert!(areas.is_some(), "{lines:?}");
         // 3 áreas: hueco inicial (-), agotado (?), hueco final (-).
         assert!(areas.unwrap().contains("3"), "{areas:?}");
+    }
+
+    #[test]
+    fn maps_stats_lines_quedan_fijadas_de_la_primera_a_la_ultima() {
+        // El productor de filas para el visor vivo: cada fila queda fijada
+        // byte a byte (el visor no vuelve a formatear números).
+        let m = mapa(100, &[(10, 5, MapStatus::Good), (15, 10, MapStatus::Scraped)]);
+        assert_eq!(
+            maps_stats_lines(&m),
+            vec![
+                "dominio: 100 sectores = 0.00 GiB · 2 rangos".to_string(),
+                "  + terminados :            5 (  5.00 %)".to_string(),
+                "  - pendientes :           85 (explícitos            0 + huecos sin mapear           85)".to_string(),
+                "  ? agotados   :           10 ( 10.00 %)".to_string(),
+                "  áreas de daño:            3 (pendientes 2 · agotadas 1)".to_string(),
+            ]
+        );
     }
 
     #[test]
