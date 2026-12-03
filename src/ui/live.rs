@@ -119,7 +119,9 @@ impl KeyReader {
                     KeyCode::Backspace => {
                         buf.pop();
                     }
-                    KeyCode::Char(c) if !k.modifiers.contains(KeyModifiers::CONTROL) => {
+                    KeyCode::Char(c)
+                        if !k.modifiers.contains(KeyModifiers::CONTROL) && !c.is_control() =>
+                    {
                         buf.push(c);
                     }
                     _ => {}

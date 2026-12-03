@@ -34,6 +34,10 @@ pub fn key_from_key_event(k: &KeyEvent) -> Option<Key> {
     }
     match k.code {
         KeyCode::Char(c) if c.is_ascii_digit() => Some(Key::Num((c as u8) - b'0')),
+        // Un cruce plano/cocido puede colar \n, \r o \t como Char sin
+        // modificadores: Enter ya es KeyCode::Enter y el control no es tecla
+        // de menú (si no, cada byte rezagado redibujaría la pantalla).
+        KeyCode::Char(c) if c.is_control() => None,
         KeyCode::Char(c) => Some(Key::Char(c.to_ascii_lowercase())),
         KeyCode::Enter => Some(Key::Enter),
         KeyCode::Esc => Some(Key::Esc),
@@ -57,6 +61,17 @@ mod tests {
         assert_eq!(key_from_event(&key(KeyCode::Char('q'), KeyModifiers::NONE)), Some(Key::Char('q')));
         assert_eq!(key_from_event(&key(KeyCode::Enter, KeyModifiers::NONE)), Some(Key::Enter));
         assert_eq!(key_from_event(&key(KeyCode::Esc, KeyModifiers::NONE)), Some(Key::Esc));
+    }
+
+    #[test]
+    fn los_caracteres_de_control_no_son_teclas_de_menu() {
+        // Con cruce plano/cocido el lector crudo puede recibir \n o \t como
+        // Char sin modificadores: Enter ya es KeyCode::Enter, y un control
+        // jamás debe producir una tecla que redibuje la pantalla.
+        assert_eq!(key_from_event(&key(KeyCode::Char('\n'), KeyModifiers::NONE)), None);
+        assert_eq!(key_from_event(&key(KeyCode::Char('\r'), KeyModifiers::NONE)), None);
+        assert_eq!(key_from_event(&key(KeyCode::Char('\t'), KeyModifiers::NONE)), None);
+        assert_eq!(key_from_event(&key(KeyCode::Char('\u{1b}'), KeyModifiers::NONE)), None);
     }
 
     #[test]
