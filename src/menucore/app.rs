@@ -731,7 +731,14 @@ impl AppState {
             Cierre { pendientes } => match key {
                 Key::Enter | Key::Esc => {
                     if pendientes {
-                        self.ir(Islotes)
+                        // El cierre con pendientes abre ISLOTES SOBRE LA CASA: la
+                        // cadena de lanzamiento que terminó (islotes → ventana →
+                        // lanzamiento) queda atrás. Si el cierre se queda en la
+                        // pila, Esc desde ISLOTES devuelve al mismo cierre y
+                        // cierre↔islotes se persiguen sin salida al menú.
+                        self.back = vec![home_of(self.modo)];
+                        self.screen = Islotes;
+                        Transition::Ir(Islotes)
                     } else {
                         self.ejecutando = None;
                         self.ir(home_of(self.modo))
@@ -1280,6 +1287,21 @@ mod tests {
             Transition::Ejecutar(Action::Regenerate),
             "el lanzamiento confirmado sí ejecuta"
         );
+    }
+
+    #[test]
+    fn el_cierre_con_pendientes_no_persegue_con_los_islotes() {
+        // Cierre con pendientes ⇒ ISLOTES. Desde ISLOTES, Esc tiene que devolver
+        // al MENÚ: si el cierre se queda en la pila, Esc reabre el mismo cierre
+        // y cierre↔islotes se persiguen sin salida (destapado en el smoke PTY).
+        let mut a = app();
+        a.modo = Modo::Expert;
+        a.screen = Screen::Run;
+        a.fin_pasada(true);
+        assert_eq!(a.next(Key::Enter), Transition::Ir(Screen::Islotes));
+        assert_eq!(a.next(Key::Esc), Transition::Volver, "Esc desde ISLOTES vuelve a casa");
+        assert_eq!(a.screen, Screen::HomeExpert);
+        assert_eq!(a.next(Key::Num(0)), Transition::Salir, "desde casa sí se puede salir");
     }
 
     #[test]
