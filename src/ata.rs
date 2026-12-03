@@ -338,12 +338,12 @@ fn sg_exec(
     if hdr.status == 0 && host_did != 0 {
         return Err(io::Error::new(
             io::ErrorKind::TimedOut,
-            textos::tf("ata_not_completed", &[&format!("{02x}", host_did), &format!("{02x}", hdr.driver_status), &(timeout.as_secs())]),
+            textos::tf("ata_not_completed", &[&format!("{:02x}", host_did), &format!("{:02x}", hdr.driver_status), &(timeout.as_secs())]),
         ));
     }
     Err(io::Error::new(
         io::ErrorKind::Other,
-        textos::tf("ata_failed", &[&(hdr.status), &(hdr.host_status), &(hdr.driver_status), &format!("{02x}", sense_key), &(ard.map(|a| format!(" ata_error=0x{:02x}", a.error))
+        textos::tf("ata_failed", &[&(hdr.status), &(hdr.host_status), &(hdr.driver_status), &format!("{:02x}", sense_key), &(ard.map(|a| format!(" ata_error=0x{:02x}", a.error))
                 .or_else(|| fix_err.map(|e| format!(" ata_error=0x{e:02x}")))
                 .unwrap_or_default()), &(ard.map(|a| format!(" ata_status=0x{:02x}", a.status))
                 .or_else(|| fix_status.map(|e| format!(" ata_status=0x{e:02x}")))
