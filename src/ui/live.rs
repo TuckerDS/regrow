@@ -12,7 +12,7 @@ use std::cell::RefCell;
 use std::io::{self, BufRead, Write};
 use std::process::ExitCode;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use crossterm::cursor::MoveTo;
 use crossterm::terminal::{
@@ -31,6 +31,11 @@ use super::runpanel;
 /// Hay una sección «plana» en curso (fuera de la pantalla alternativa):
 /// los prompts se leen entonces por stdin cocido, como en 0.7.0.
 static PLANO: AtomicBool = AtomicBool::new(false);
+
+/// Latch del smoke PTY (T27): cuenta trazos emitidos. Solo existe en builds
+/// de debug; en release el disparador no se compila.
+#[cfg(debug_assertions)]
+static TRAZOS: AtomicUsize = AtomicUsize::new(0);
 
 pub fn plano() -> bool {
     PLANO.load(Ordering::SeqCst)
@@ -180,6 +185,16 @@ struct ScreenPainter {
 
 impl View for ScreenPainter {
     fn show_screen(&mut self, title: &str, lines: &[String]) {
+        // Smoke PTY de terminal viva (T27): SOLO en builds de debug, con el
+        // env explícito, el primer trazo fuerza un panic. Sirve para probar
+        // contra un pseudo-terminal real que el hook de `guard` restaura la
+        // terminal ANTES de imprimir el fallo (RF-7). En release no existe.
+        #[cfg(debug_assertions)]
+        if std::env::var_os("REGROW_PTY_PANIC").is_some()
+            && TRAZOS.fetch_add(1, Ordering::SeqCst) == 0
+        {
+            panic!("REGROW-PANIC-SMOKE");
+        }
         let (w, h) = crossterm::terminal::size().unwrap_or((80, 24));
         let f = layout::frame(title, lines, w, h);
         // publicar el cuerpo real SIN bordes para la paridad del ratón

@@ -1,0 +1,373 @@
+#![cfg(all(unix, feature = "ui"))]
+//! T27 (spec 006): smokes PTY finales contra el binario real.
+//!
+//! Abre un pseudo-terminal con `posix_openpt` (libc puro, sin crates), monta
+//! el binario de regrow sobre su lado slave y lo maneja como un operador:
+//!
+//!   1. panic forzado en plena pantalla viva ⇒ la terminal vuelve a ser
+//!      usable: el hook de `guard` sale de la alt-screen ANTES de imprimir
+//!      el fallo (RF-7). Disparador: `REGROW_PTY_PANIC=1`, que solo existe
+//!      en builds de debug.
+//!   2. terminal de 40×10 (por debajo del umbral 80×24) ⇒ degrada al menú
+//!      de texto plano SIN tocar la pantalla alternativa (RNF-4).
+//!   3. ESC en plena pasada regenerando con `--sync sector` ⇒ checkpoint en
+//!      disco en menos de 60 s (RF-6).
+//!
+//! Son `#[ignore]`: necesitan pseudo-terminal y binario de debug. Se
+//! ejecutan a propósito con `cargo test --test pty_smoke -- --ignored`.
+
+use std::os::unix::process::CommandExt;
+use std::os::raw::{c_char, c_int, c_ulong, c_void};
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+const O_RDWR: c_int = 2;
+#[cfg(target_os = "macos")]
+const O_NOCTTY: c_int = 0x0100;
+#[cfg(target_os = "macos")]
+const O_NONBLOCK: c_int = 0x4;
+#[cfg(target_os = "linux")]
+const O_NOCTTY: c_int = 0x0004_0000;
+#[cfg(target_os = "linux")]
+const O_NONBLOCK: c_int = 0x0800;
+// F_GETFL/F_SETFL valen igual en macOS y Linux (fcntl.h)
+const F_GETFL: c_int = 3;
+const F_SETFL: c_int = 4;
+#[cfg(target_os = "macos")]
+const TIOCSWINSZ: c_ulong = 0x8008_7467;
+#[cfg(target_os = "linux")]
+const TIOCSWINSZ: c_ulong = 0x0000_5414;
+#[cfg(target_os = "linux")]
+const TIOCSWINSZ: c_ulong = 0x0000_5414;
+
+#[repr(C)]
+struct WinSize {
+    rows: u16,
+    cols: u16,
+    xpix: u16,
+    ypix: u16,
+}
+
+extern "C" {
+    fn posix_openpt(flags: c_int) -> c_int;
+    fn grantpt(fd: c_int) -> c_int;
+    fn unlockpt(fd: c_int) -> c_int;
+    fn ptsname(fd: c_int) -> *const c_char;
+    fn open(path: *const c_char, flags: c_int, ...) -> c_int;
+    fn close(fd: c_int) -> c_int;
+    fn read(fd: c_int, buf: *mut c_void, n: usize) -> isize;
+    fn write(fd: c_int, buf: *const c_void, n: usize) -> isize;
+    fn ioctl(fd: c_int, req: c_ulong, ...) -> c_int;
+    fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
+    fn dup2(src: c_int, dst: c_int) -> c_int;
+}
+
+fn dir_de(prueba: &str) -> PathBuf {
+    std::env::temp_dir().join(format!("regrow_t27_{}_{}", std::process::id(), prueba))
+}
+
+unsafe fn abrir_pty(cols: u16, rows: u16) -> (c_int, c_int) {
+    let master = posix_openpt(O_RDWR | O_NOCTTY);
+    assert!(master >= 0, "posix_openpt falló");
+    assert_eq!(grantpt(master), 0, "grantpt falló");
+    assert_eq!(unlockpt(master), 0, "unlockpt falló");
+    let nombre = ptsname(master);
+    assert!(!nombre.is_null(), "ptsname falló");
+    let slave = open(nombre, O_RDWR | O_NOCTTY);
+    assert!(slave >= 0, "open del slave falló");
+    let ws = WinSize { rows, cols, xpix: 0, ypix: 0 };
+    assert_eq!(ioctl(slave, TIOCSWINSZ, &ws), 0, "TIOCSWINSZ falló");
+    let flags = fcntl(master, F_GETFL);
+    assert!(flags >= 0);
+    assert_eq!(fcntl(master, F_SETFL, flags | O_NONBLOCK), 0, "O_NONBLOCK falló");
+    (master, slave)
+}
+
+/// El binario entra con stdin/stdout/stderr apuntando al slave del PTY,
+/// como cualquier programa colgado de una terminal de verdad.
+unsafe fn lanzar(master: c_int, slave: c_int, args: &[&str], envs: &[(&str, &str)]) -> Child {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_regrow"));
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .env("TERM", "xterm-256color")
+        .env("LANG", "C")
+        .env_remove("LC_ALL")
+        .env_remove("COLUMNS")
+        .env_remove("LINES");
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    cmd.pre_exec(move || {
+        if dup2(slave, 0) < 0 || dup2(slave, 1) < 0 || dup2(slave, 2) < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        close(slave);
+        close(master);
+        Ok(())
+    });
+    cmd.spawn().expect("el binario debe arrancar sobre el PTY")
+}
+
+unsafe fn teclear(master: c_int, bytes: &[u8]) {
+    let n = write(master, bytes.as_ptr() as *const c_void, bytes.len());
+    assert!(n >= 0, "el teclado al PTY fue rechazado");
+}
+
+/// Vacía el master sin bloquear. `Ok(true)` = todavía hay trato; `false` =
+/// el lado slave cerró (EOF en macOS, EIO en Linux).
+unsafe fn drain(master: c_int, out: &mut Vec<u8>) -> bool {
+    let mut buf = [0u8; 8192];
+    loop {
+        let n = read(master, buf.as_mut_ptr() as *mut c_void, buf.len());
+        if n > 0 {
+            out.extend_from_slice(&buf[..n as usize]);
+        } else {
+            return false;
+        }
+    }
+}
+
+fn encontrar(agujas: &[u8], needle: &[u8]) -> Option<usize> {
+    agujas.windows(needle.len()).position(|w| w == needle)
+}
+
+unsafe fn esperar_hijo(child: &mut Child, master: c_int, segundos: u64) -> Option<std::process::ExitStatus> {
+    let t0 = Instant::now();
+    loop {
+        if let Some(st) = child.try_wait().expect("try_wait") {
+            return Some(st);
+        }
+        drain(master, &mut Vec::new());
+        if t0.elapsed() > Duration::from_secs(segundos) {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+unsafe fn limpiar(master: c_int, slave: c_int) {
+    close(master);
+    close(slave);
+}
+
+#[test]
+#[ignore = "smoke PTY (T27): pseudo-terminal real contra el binario de debug"]
+fn el_panic_en_pantalla_viva_devuelve_la_terminal_usable() {
+    let dir = dir_de("panic");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("img.raw"), vec![0x55u8; 512]).unwrap();
+    let img = dir.join("img.raw");
+    let log = dir.join("glog");
+
+    unsafe {
+        let (master, slave) = abrir_pty(100, 30);
+        let mut child = lanzar(
+            master,
+            slave,
+            &["menu", img.to_str().unwrap(), "--log-dir", log.to_str().unwrap()],
+            &[("REGROW_PTY_PANIC", "1")],
+        );
+        let mut out: Vec<u8> = Vec::new();
+        let t0 = Instant::now();
+        while t0.elapsed() < Duration::from_secs(10) {
+            drain(master, &mut out);
+            if encontrar(&out, b"REGROW-PANIC-SMOKE").is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let st = esperar_hijo(&mut child, master, 5);
+        limpiar(master, slave);
+
+        let texto = String::from_utf8_lossy(&out);
+        let entrada = encontrar(&out, b"\x1b[?1049h");
+        let salida = encontrar(&out, b"\x1b[?1049l");
+        let panic_idx = encontrar(&out, b"REGROW-PANIC-SMOKE");
+        assert!(entrada.is_some(), "la interfaz viva debía entrar en alt-screen: {texto}");
+        assert!(panic_idx.is_some(), "el disparador de smoke debía provocar el panic: {texto}");
+        assert!(salida.is_some(), "la terminal debía salir de la alt-screen: {texto}");
+        assert!(
+            salida.unwrap() < panic_idx.unwrap(),
+            "RF-7: el hook restaura ANTES de imprimir el fallo: {texto}"
+        );
+        assert!(encontrar(&out, b"\x1b[?25h").is_some(), "el cursor debía volver a ser visible");
+        assert_eq!(st.map(|s| s.code()), Some(Some(101)), "un panic cierra con 101");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+#[ignore = "smoke PTY (T27): 40×10 degrada al menú de texto sin alt-screen"]
+fn la_terminal_diminuta_degrada_a_texto_plano() {
+    let dir = dir_de("degrade");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("img.raw"), vec![0x55u8; 512]).unwrap();
+    let img = dir.join("img.raw");
+    let log = dir.join("glog");
+
+    unsafe {
+        let (master, slave) = abrir_pty(40, 10);
+        let mut child = lanzar(
+            master,
+            slave,
+            &["menu", img.to_str().unwrap(), "--log-dir", log.to_str().unwrap()],
+            &[],
+        );
+        let mut out: Vec<u8> = Vec::new();
+        let t0 = Instant::now();
+        while t0.elapsed() < Duration::from_secs(8) {
+            drain(master, &mut out);
+            if encontrar(&out, b"non-interactive or tiny terminal").is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(
+            encontrar(&out, b"non-interactive or tiny terminal").is_some(),
+            "debía degradar con aviso: {}",
+            String::from_utf8_lossy(&out)
+        );
+        assert!(
+            encontrar(&out, b"\x1b[?1049h").is_none(),
+            "degradado está PROHIBIDO entrar en la pantalla alternativa: {}",
+            String::from_utf8_lossy(&out)
+        );
+
+        // y el menú de texto responde a sus teclas normales: 0 = salir. En
+        // modo degradado no hay raw mode: la línea canonical pide Enter.
+        teclear(master, b"0\r");
+        let st = esperar_hijo(&mut child, master, 10);
+        limpiar(master, slave);
+        assert!(st.is_some(), "el menú degradado no cerró con '0'");
+        assert_eq!(st.unwrap().code(), Some(0), "salir de un menú degradado es un 0 limpio");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+#[ignore = "smoke PTY (T27): ESC en plena pasada deja checkpoint en <60 s"]
+fn esc_en_plena_pasada_deja_checkpoint() {
+    let dir = dir_de("esc");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    // 8 MiB: regenerar con fsync por sector dura lo suficiente para que el
+    // ESC caiga en plena pasada en cualquier máquina razonable.
+    let imagen = vec![0xA5u8; 8 * 1024 * 1024];
+    std::fs::write(dir.join("img.raw"), &imagen).unwrap();
+    let img = dir.join("img.raw");
+    let log = dir.join("glog");
+    let estado = log.join("DISK1.state");
+
+    unsafe {
+        let (master, slave) = abrir_pty(100, 30);
+        let t0 = Instant::now();
+        let mut child = lanzar(
+            master,
+            slave,
+            &[
+                "menu",
+                img.to_str().unwrap(),
+                "--sync",
+                "sector",
+                "--log-dir",
+                log.to_str().unwrap(),
+            ],
+            &[],
+        );
+        // Drenaje continuo: el panel vivo reescribe el frame a cada refresco
+        // y, si nadie consume el master, el búfer de salida del PTY se llena
+        // y el hijo se bloquea pintando.
+        let out: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let drainer = {
+            let (out, stop) = (out.clone(), stop.clone());
+            thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    drain(master, &mut out.lock().unwrap());
+                    thread::sleep(Duration::from_millis(30));
+                }
+                drain(master, &mut out.lock().unwrap());
+            })
+        };
+        // Coreografía real del menú vivo (capturada en el propio smoke):
+        // 3 = regenerar rango ⇒ panel LAUNCH con lo que SÍ se aplica; Enter
+        // lo ejecuta; el gate de medio sin confirmar pregunta (y/N) antes
+        // de arrancar; el rango por defecto es el mapa completo (los Enter
+        // extra son inocuos dentro del panel en marcha).
+        teclear(master, b"3");
+        std::thread::sleep(Duration::from_millis(500));
+        teclear(master, b"\r");
+        std::thread::sleep(Duration::from_millis(500));
+        teclear(master, b"y\r");
+        std::thread::sleep(Duration::from_millis(400));
+        teclear(master, b"\r");
+        std::thread::sleep(Duration::from_millis(300));
+        teclear(master, b"\r");
+
+        // la pasada corre en el panel vivo; el ESC debe llegar en plena pasada
+        thread::sleep(Duration::from_millis(1500));
+        teclear(master, b"\x1b"); // ESC ⇒ abortar con checkpoint garantizado
+
+        let mut visto_checkpoint = false;
+        while t0.elapsed() < Duration::from_secs(45) {
+            if estado.exists() {
+                visto_checkpoint = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        // 'q' sale desde CUALQUIER pantalla de la máquina (barra [q]uit):
+        // el checkpoint de la pasada abortada queda en disco intacto. El
+        // primero puede gastarse en el propio panel (doble detener inocuo);
+        // el segundo ya cae sobre el cierre.
+        thread::sleep(Duration::from_millis(1200));
+        teclear(master, b"q");
+        thread::sleep(Duration::from_millis(600));
+        teclear(master, b"q");
+        stop.store(true, Ordering::Relaxed);
+        drainer.join().ok();
+        let st = esperar_hijo(&mut child, master, 20);
+        limpiar(master, slave);
+        let out = out.lock().unwrap().clone();
+
+        assert!(visto_checkpoint, "ESC no dejó checkpoint: {}", String::from_utf8_lossy(&out));
+        assert!(
+            st.is_some(),
+            "el menú vivo no cerró tras la pausa: {}",
+            String::from_utf8_lossy(&out[out.len().saturating_sub(4000)..])
+        );
+        assert_eq!(st.unwrap().code(), Some(0), "salir del menú vivo es un 0 limpio");
+
+        // La promesa (RF-6): el checkpoint existe y es FRESICO — escrito en
+        // los primeros 60 s desde el arranque de la pasada, no al cerrar.
+        let modificado = std::fs::metadata(&estado).unwrap().modified().unwrap();
+        let age = modificado
+            .duration_since(std::time::SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let ahora = std::time::SystemTime::now()
+            .duration_since(std::time::SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        assert!(
+            ahora - age <= 60 + 45,
+            "checkpoint stale ({} s): la promesa es ≤60 s",
+            ahora - age
+        );
+        // Y el sidecar del plan quirúrgico NO puede quedar rezagado: una
+        // pasada continua lo retira al construir su plan.
+        assert!(
+            !log.join("DISK1.ranges").exists(),
+            "el sidecar de tramos quedó rezagado tras un cierre limpio"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
