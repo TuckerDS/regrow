@@ -489,13 +489,16 @@ pub fn launch_lines(state: &AppState, ctx: &Ctx, o: &CommonOpts, a: Action) -> V
 
 /// Pipeline idéntico al bucle 0.7.0: oferta de reanudación → rango → apertura
 /// en modo escritura → pasada (`run_pass`) → relectura del checkpoint.
-/// `None` = se declinó o bloqueó ANTES de correr el motor (el menú vuelve atrás,
-/// como el `continue` de 0.7.0).
+/// El ajuste del panel (`ajuste`, sembrado desde la CLI) se materializa aquí:
+/// lo declarado en él ES lo que recibe el motor, no solo lo que muestra el
+/// panel de lanzamiento. `None` = se declinó o bloqueó ANTES de correr el motor
+/// (el menú vuelve atrás, como el `continue` de 0.7.0).
 fn run_pipeline(
     io: &mut dyn KeyIO,
     view: &mut dyn View,
     o: &mut CommonOpts,
     ctx: &mut Ctx,
+    ajuste: &super::app::Ajuste,
     action: Action,
     ssd_wear_ok: bool,
 ) -> Option<PasadaVista> {
@@ -562,15 +565,22 @@ fn run_pipeline(
             }
         }
     }
-    // Rango: el del checkpoint si se reanuda; si no, el fijado por
-    // --start/--end o preguntado (número o Mb con 'M').
+    // Rango: el del checkpoint si se reanuda; si no, el fijado por el panel de
+    // ajuste o por `--start/--end`, o preguntado (número o Mb con 'M').
+    // Aquí es donde el ajuste declarado en el panel se convierte en las
+    // opciones que ve el motor (opts_efectivos): lo que el panel muestra ES lo
+    // que la pasada aplica, con los mismos topes con que fue editado.
+    let opciones = opts_efectivos(o, ajuste);
     let total64 = ctx.total as u64;
     let (start, end) = match resume_from {
         Some(p) => (p.start as u64, p.end as u64),
         None => {
-            if o.start != 0 || o.end.is_some() {
-                let e = o.end.map(|e| (e as u64).min(total64)).unwrap_or(total64);
-                (o.start as u64, e)
+            if opciones.start != 0 || opciones.end.is_some() {
+                let e = opciones
+                    .end
+                    .map(|e| (e as u64).min(total64))
+                    .unwrap_or(total64);
+                (opciones.start as u64, e)
             } else {
                 let start = ask_sector(io, "primer sector (vacío = 0, Mb con 'M'): ", 0, total64)?;
                 let end = ask_sector(
@@ -601,10 +611,10 @@ fn run_pipeline(
     let oo = if prev.is_some() {
         CommonOpts {
             merge: true,
-            ..o.clone()
+            ..opciones.clone()
         }
     } else {
-        o.clone()
+        opciones
     };
     // La pasada corre en el renderer: texto plano = aquí mismo; interfaz viva =
     // hilo del motor + panel de ejecución (con su checkpoint garantizado por el
@@ -2043,7 +2053,8 @@ fn launch_action(
             state.next(Key::Esc);
         }
         _ => {
-            let vista = match run_pipeline(io, view, o, ctx, a, o.ssd_wear_ok) {
+            let wear = o.ssd_wear_ok;
+            let vista = match run_pipeline(io, view, o, ctx, &state.ajuste, a, wear) {
                 Some(v) => v,
                 None => {
                     // declinado o interrumpido antes de ejecutar: volver al menú,
@@ -2699,6 +2710,28 @@ mod tests {
         assert_eq!(d.retries, 3);
         assert_eq!(d.start, 0);
         assert_eq!(d.end, None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lo_que_el_panel_de_ajuste_declara_es_lo_que_el_motor_recibe() {
+        // «Lo que ves es lo que se aplica» no puede quedarse en el cartel:
+        // una ventana editada EN EL PANEL (no por CLI) tiene que recortar la
+        // pasada. El log del motor es la prueba: su `L` cae en el último
+        // sector del tramo declarado, no al final del disco.
+        let dir = temp_dir("ajuste_motor");
+        let img = dir.join("a.img");
+        fs::write(&img, vec![0xA5u8; 16 * 512]).unwrap();
+        let o = opts(img.clone(), &dir, 79);
+        // 9 experto · 6 ajuste · «7 4 8» ventana 4..8 · Esc aplicar y volver ·
+        // 1 grupo pasadas · 1 solo escanear · Enter ejecutar (el rango ya está
+        // fijado por el panel: no se pregunta) · cierre · 0 salir.
+        let code = run_cursor(std::io::Cursor::new(b"9\n6\n7 4 8\nesc\n1\n1\n\n0\n"), &o);
+        assert_eq!(code, ExitCode::SUCCESS);
+        let log = fs::read_to_string(o.log_dir.join("DISK79.LOG")).expect("el motor escribió su log");
+        assert!(log.contains("\n7=L1\n") || log.contains("\r\n7=L1\r\n"), "{log}");
+        assert!(!log.contains("15=L1"), "el barrido llegó al final del disco: {log}");
+        assert_eq!(fs::read(&img).unwrap(), vec![0xA5u8; 16 * 512], "scan jamás escribe");
         let _ = fs::remove_dir_all(&dir);
     }
 
