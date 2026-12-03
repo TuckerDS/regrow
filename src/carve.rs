@@ -6,6 +6,8 @@
 
 /// Firma de tallado: cabecera (con alternativas y offset), pie opcional,
 /// tope de tamaño y alineación opcional.
+use crate::textos;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Signature {
     pub name: String,
@@ -45,12 +47,12 @@ pub fn parse_sigs(text: &str) -> (Vec<Signature>, Vec<String>) {
         match parse_sig(&parts) {
             Ok(s) => {
                 if !usados.insert(s.name.to_lowercase()) {
-                    avisos.push(format!("línea {}: firma duplicada «{}», ignorada", n + 1, s.name));
+                    avisos.push(textos::tf("carve_dup_sig", &[&(n + 1), &(s.name)]));
                 } else {
                     sigs.push(s);
                 }
             }
-            Err(e) => avisos.push(format!("línea {}: {e} — registro ignorado", n + 1)),
+            Err(e) => avisos.push(textos::tf("carve_line_bad", &[&(n + 1), &(e)])),
         }
     }
     (sigs, avisos)
@@ -63,7 +65,7 @@ pub fn baseline_sigs() -> Vec<Signature> {
 
 fn parse_sig(parts: &[&str]) -> Result<Signature, String> {
     if parts.len() < 2 {
-        return Err(format!("faltan campos: «{}» (mínimo: nombre y cabecera)", parts.join(" ")));
+        return Err(textos::tf("carve_missing_fields", &[&(parts.join(" "))]));
     }
     let name = parts[0].to_string();
     let mut heads: Option<(Vec<Vec<u8>>, Option<u64>)> = None;
@@ -80,7 +82,7 @@ fn parse_sig(parts: &[&str]) -> Result<Signature, String> {
             if align.is_some() {
                 return Err(format!("align duplicado: {p}"));
             }
-            let n: u64 = al.parse().map_err(|_| format!("align inválido: {p}"))?;
+            let n: u64 = al.parse().map_err(|_| textos::tf("carve_align_bad", &[&(p)]))?;
             if n == 0 || n > 4096 || n.count_ones() != 1 {
                 return Err(format!("align debe ser potencia de 2 entre 1 y 4096: {p}"));
             }
@@ -96,7 +98,7 @@ fn parse_sig(parts: &[&str]) -> Result<Signature, String> {
             }
         }
     }
-    let (heads, head_offset) = heads.ok_or("falta cabecera")?;
+    let (heads, head_offset) = heads.ok_or(textos::t("carve_no_header"))?;
     let (tails, tail_offset) = tails.unwrap_or_default();
     Ok(Signature {
         name,
@@ -115,14 +117,14 @@ fn parse_hex_spec(spec: &str) -> Result<(Vec<Vec<u8>>, Option<u64>), String> {
     let (body, off) = match spec.rsplit_once('@') {
         Some((b, o)) => (
             b,
-            Some(o.parse::<u64>().map_err(|_| format!("offset inválido en {spec}"))?),
+            Some(o.parse::<u64>().map_err(|_| textos::tf("carve_offset_bad", &[&(spec)]))?),
         ),
         None => (spec, None),
     };
     let mut alts: Vec<Vec<u8>> = Vec::new();
     for a in body.split('|') {
         if a.is_empty() || a.len() % 2 != 0 || !a.bytes().all(|c| c.is_ascii_hexdigit()) {
-            return Err(format!("hex inválido: {spec}"));
+            return Err(textos::tf("carve_hex_bad", &[&(spec)]));
         }
         let mut bytes = Vec::with_capacity(a.len() / 2);
         for i in (0..a.len()).step_by(2) {
@@ -145,10 +147,10 @@ fn parse_size(s: &str) -> Result<u64, String> {
     } else {
         (low.as_str(), 1)
     };
-    let v: u64 = num.parse().map_err(|_| format!("tamaño inválido: {s}"))?;
-    let total = v.checked_mul(mult).ok_or(format!("tamaño desbordado: {s}"))?;
+    let v: u64 = num.parse().map_err(|_| textos::tf("carve_size_bad", &[&(s)]))?;
+    let total = v.checked_mul(mult).ok_or(textos::tf("carve_size_overflow", &[&(s)]))?;
     if total == 0 {
-        return Err(format!("max debe ser > 0: {s}"));
+        return Err(textos::tf("carve_max_bad", &[&(s)]));
     }
     Ok(total)
 }
@@ -301,7 +303,7 @@ where
         let want = (bend - bstart) + overlap.min(to - bend);
         match read(bstart, want as usize) {
             Ok(data) => (i, Ok(auto.scan_chunk(&data, bstart, bend))),
-            Err(e) => (i, Err(format!("sector {bstart}: {e}"))),
+            Err(e) => (i, Err(textos::tf("carve_sector_err", &[&(bstart), &(e)]))),
         }
     };
     let per_worker: std::sync::Mutex<Vec<ChunkResult>> = std::sync::Mutex::new(Vec::new());
@@ -602,7 +604,7 @@ mod tests {
         assert_eq!(sigs.len(), 1, "solo la primera es válida: {sigs:?}");
         assert_eq!(sigs[0].name, "jpeg");
         assert_eq!(avisos.len(), 5);
-        assert!(avisos.iter().all(|a| a.starts_with("línea ")), "{avisos:?}");
+        assert!(avisos.iter().all(|a| a.starts_with("line ")), "{avisos:?}");
     }
 
     #[test]
@@ -618,7 +620,7 @@ mod tests {
     fn offset_alternativas_align_y_duplicada() {
         let (sigs, avisos) = parse_sigs("raw 0000ff|ff0000@512 99@8 max=1GiB align=512\nraw ffd8ff\n");
         assert_eq!(avisos.len(), 1, "{avisos:?}");
-        assert!(avisos[0].contains("duplicada"));
+        assert!(avisos[0].contains("duplicate"));
         let s = &sigs[0];
         assert_eq!(s.head_offset, 512);
         assert_eq!(s.heads, vec![vec![0x00, 0x00, 0xff], vec![0xff, 0x00, 0x00]]);

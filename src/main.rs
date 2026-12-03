@@ -2561,11 +2561,13 @@ pub(crate) fn process_run(
     let mut opts = build_opts(o, mode, start, end, src.media(), plan.is_some());
     // Panel honesto (RF-6): garantía efectivamente aplicada en este destino
     // (resultado de la sonda de laboratorio), nada más que eso.
-    let dur_panel = format!(
-        "sync {} · compare {} · {}",
-        opts.sync.word(),
-        if opts.compare { "on" } else { "off" },
-        src.durability_note(),
+    let dur_panel = textos::tf(
+        "dur_panel",
+        &[
+            &(opts.sync.word()),
+            &(if opts.compare { "on" } else { "off" }),
+            &(src.durability_note()),
+        ],
     );
 
     // Red de seguridad: una pasada quirúrgica interrumpida NO se reanuda como

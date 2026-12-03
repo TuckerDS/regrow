@@ -93,8 +93,8 @@ pub trait SectorSource: Send {
 
     /// Garantía de durabilidad REALMENTE aplicada en este destino (panel
     /// honesto, RF-6).
-    fn durability_note(&self) -> &'static str {
-        "sin escrituras"
+    fn durability_note(&self) -> String {
+        textos::t("dur_none")
     }
 
     /// Lectura bulk de `count` sectores contiguos en `buf` (longitud
@@ -193,7 +193,7 @@ fn read_exact_at(file: &File, buf: &mut [u8], off: u64) -> io::Result<()> {
             Ok(0) => {
                 return Err(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
-                    "fin de medio en lectura por offset",
+                    textos::t("src_eof_offset"),
                 ))
             }
             Ok(n) => {
@@ -246,7 +246,7 @@ impl FileImage {
         if lba >= self.sectors {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
-                format!("LBA {} fuera de rango ({} sectores)", lba, self.sectors),
+                textos::tf("src_lba_out", &[&(lba), &(self.sectors)]),
             ));
         }
         Ok(())
@@ -277,7 +277,7 @@ impl SectorSource for FileImage {
         if lba as u64 + count as u64 > self.sectors || buf.len() < need {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
-                format!("chunk LBA {}×{} fuera de rango", lba, count),
+                textos::tf("src_chunk_out", &[&(lba), &(count)]),
             ));
         }
         self.file.seek(SeekFrom::Start(lba * SECTOR_SIZE as u64))?;
@@ -330,11 +330,11 @@ impl SectorSource for FileImage {
         Ok(())
     }
 
-    fn durability_note(&self) -> &'static str {
+    fn durability_note(&self) -> String {
         if cfg!(target_os = "macos") {
-            "fichero: fsync; cierre F_FULLFSYNC"
+            textos::t("dur_file_fullsync")
         } else {
-            "fichero: fsync"
+            textos::t("dur_file")
         }
     }
 }
@@ -353,7 +353,7 @@ impl ChunkReader for ImageReader {
         if count * SECTOR_SIZE != buf.len() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "lectura por offset fuera del múltiplo de sector",
+                textos::t("src_offset_unaligned"),
             ));
         }
         if lba >= self.sectors || lba + count as u64 > self.sectors {
@@ -403,7 +403,7 @@ fn read_chunk_at(
     if buf.len() < need {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            format!("búfer de {} B corto para {count} sectores", buf.len()),
+            textos::tf("src_short_buffer", &[&(buf.len()), &(count)]),
         ));
     }
     if !staged {
@@ -450,13 +450,13 @@ impl ChunkReader for RawReader {
         if count * SECTOR_SIZE != buf.len() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "lectura por offset fuera del múltiplo de sector",
+                textos::t("src_offset_unaligned"),
             ));
         }
         if lba >= self.sectors || lba + count as u64 > self.sectors {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
-                format!("chunk LBA {}×{} fuera del medio", lba, count),
+                textos::tf("src_chunk_out_media", &[&(lba), &(count)]),
             ));
         }
         read_chunk_at(
@@ -660,10 +660,7 @@ fn linux_open_err(path: &Path, write: bool, e: std::io::Error) -> std::io::Error
     if write && e.raw_os_error() == Some(16) {
         return std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
-            format!(
-                "{} está en uso (montado o retenido en exclusivo por el sistema): regrow jamás escribe sobre un dispositivo así — desmóntalo o trabaja sobre una imagen",
-                path.display()
-            ),
+            textos::tf("src_in_use", &[&(path.display())]),
         );
     }
     e
@@ -703,11 +700,7 @@ impl RawDisk {
             if let Some(mp) = mounted_overlap(path) {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
-                    format!(
-                        "{} participa en el montaje {}: regrow no escribe sobre un disco montado (desmóntalo primero o trabaja sobre una imagen)",
-                        path.display(),
-                        mp
-                    ),
+                    textos::tf("src_mounted", &[&(path.display()), &(mp)]),
                 ));
             }
         }
@@ -784,7 +777,7 @@ impl RawDisk {
         if bytes == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                format!("{} tiene tamaño 0 (¿no es un disco crudo?)", path.display()),
+                textos::tf("src_zero_size", &[&(path.display())]),
             ));
         }
         if bytes < SECTOR_SIZE as u64 {
@@ -792,11 +785,7 @@ impl RawDisk {
             // nodos sintéticos/puentes devuelven capacidades absurdas).
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                format!(
-                    "{} reporta solo {} B (< 1 sector de 512 B): tamaño no fiable",
-                    path.display(),
-                    bytes
-                ),
+                textos::tf("src_small_size", &[&(path.display()), &(bytes)]),
             ));
         }
 
@@ -807,11 +796,7 @@ impl RawDisk {
         if !(phys == 512 || phys == 1024 || phys == 2048 || phys == 4096) {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
-                format!(
-                    "{} usa bloques físicos de {} B (no soportado: se aceptan 512/1024/2048/4096)",
-                    path.display(),
-                    phys
-                ),
+                textos::tf("src_phys_block", &[&(path.display()), &(phys)]),
             ));
         }
 
@@ -826,10 +811,7 @@ impl RawDisk {
             {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
-                    format!(
-                        "{} está protegido contra escritura (bloqueo físico del medio): no se puede escribir en él",
-                        path.display()
-                    ),
+                    textos::tf("src_write_protected", &[&(path.display())]),
                 ));
             }
         }
@@ -883,7 +865,7 @@ impl RawDisk {
             if n == 0 {
                 return Err(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
-                    "probe: lectura corta en el bloque 0",
+                    textos::t("src_probe_short"),
                 ));
             }
             got += n;
@@ -952,8 +934,8 @@ impl SectorSource for RawDisk {
         Ok(())
     }
 
-    fn durability_note(&self) -> &'static str {
-        "nodo crudo: fsync (caché del medio n/a)"
+    fn durability_note(&self) -> String {
+        textos::t("dur_raw")
     }
 
     fn phys_block(&self) -> usize {
@@ -983,7 +965,7 @@ impl SectorSource for RawDisk {
         if lba >= self.sectors {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
-                format!("LBA {} fuera de rango ({} sectores)", lba, self.sectors),
+                textos::tf("src_lba_out", &[&(lba), &(self.sectors)]),
             ));
         }
         if self.phys == SECTOR_SIZE {
@@ -1009,7 +991,7 @@ impl SectorSource for RawDisk {
         if lba >= self.sectors {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
-                format!("LBA {} fuera de rango ({} sectores)", lba, self.sectors),
+                textos::tf("src_lba_out", &[&(lba), &(self.sectors)]),
             ));
         }
         if self.phys == SECTOR_SIZE {
@@ -1047,7 +1029,7 @@ impl SectorSource for RawDisk {
         if lba >= self.sectors || lba as u64 + count as u64 > self.sectors || buf.len() < need {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
-                format!("chunk LBA {}×{} fuera de rango", lba, count),
+                textos::tf("src_chunk_out", &[&(lba), &(count)]),
             ));
         }
         read_chunk_at(
@@ -1072,7 +1054,7 @@ impl SectorSource for RawDisk {
         if lba >= self.sectors || lba as u64 + count as u64 > self.sectors || buf.len() < need {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
-                format!("chunk LBA {}×{} fuera del medio", lba, count),
+                textos::tf("src_chunk_out_media", &[&(lba), &(count)]),
             ));
         }
         if !self.bulk_stage {
@@ -1585,15 +1567,11 @@ fn device_size(file: &File, path: &Path) -> io::Result<u64> {
     }
     let causa = match ioctl_err {
         Some(e) => format!("ioctl: {e}"),
-        None => "el ioctl devolvió tamaño 0 (medio sin tamaño reportado)".to_string(),
+        None => textos::t("src_ioctl_zero"),
     };
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
-        format!(
-            "no se pudo determinar el tamaño de {} ({})",
-            path.display(),
-            causa
-        ),
+        textos::tf("src_size_unknown", &[&(path.display()), &(causa)]),
     ))
 }
 
@@ -1852,11 +1830,7 @@ fn device_size(file: &File, path: &Path) -> io::Result<u64> {
     }
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
-        format!(
-            "no se pudo determinar el tamaño de {}: {}",
-            path.display(),
-            io::Error::last_os_error()
-        ),
+        textos::tf("src_size_unknown2", &[&(path.display()), &(io::Error::last_os_error())]),
     ))
 }
 

@@ -33,6 +33,7 @@ use std::time::{Duration, Instant};
 use crate::backup::SectorBackup;
 use crate::log::{Flag, Record};
 use crate::source::{ChunkReader, MediaKind, SectorSource, SECTOR_SIZE};
+use crate::textos;
 
 pub const DEFAULT_DELAY_MS: u64 = 200; // umbral moderno de retardo (histórico: 500 ms)
 pub const PROGRESS_FLUSH_SECS: u64 = 60; // guardado forzado del checkpoint por tiempo
@@ -143,13 +144,9 @@ pub fn resolve_jobs(media: MediaKind, flag: Option<usize>) -> Result<usize, Stri
     match flag {
         None => Ok(if media == MediaKind::Ssd { 2 } else { 1 }),
         Some(1) => Ok(1),
-        Some(0) => Err("--jobs 0 no tiene sentido (usa 1 para forzar mono-hilo)".into()),
-        Some(n) if media == MediaKind::Hdd => Err(format!(
-            "--jobs {n} no aplica a un disco mecánico: varias hebras solo disputarían el cabezal (usa --jobs 1)"
-        )),
-        Some(n) if media != MediaKind::Ssd => Err(format!(
-            "--jobs {n} exige medio sólido DETECTADO (SSD/NVMe); con el medio sin confirmar regrow no lo asume (usa --jobs 1)"
-        )),
+        Some(0) => Err(textos::t("eng_jobs_zero")),
+        Some(n) if media == MediaKind::Hdd => Err(textos::tf("eng_jobs_hdd", &[&(n)])),
+        Some(n) if media != MediaKind::Ssd => Err(textos::tf("eng_jobs_unconfirmed", &[&(n)])),
         Some(n) => Ok(n.min(MAX_JOBS)),
     }
 }
@@ -2188,7 +2185,7 @@ impl Drop for ReportGuard {
         if !self.reported {
             let _ = self.tx.send(WorkerMsg::Died {
                 id: self.id,
-                msg: "la hebra terminó sin reporte (fallo interno)".to_string(),
+                msg: textos::t("eng_thread_no_report"),
             });
             self.reported = true;
         }
@@ -2244,7 +2241,7 @@ pub fn scan_parallel(
                     stats: EngineStats::default(),
                     aborted: true,
                     last_sector: opts.start,
-                    error: Some(format!("no se pudo abrir la fuente: {e}")),
+                    error: Some(textos::tf("eng_source_open", &[&(e)])),
                 };
             }
         };
@@ -2469,13 +2466,13 @@ pub fn scan_parallel(
         if let Some(m) = open_errs[i].take() {
             aborted = true;
             if error.is_none() {
-                error = Some(format!("la hebra {}/{n} no pudo abrir su fuente: {m}", i + 1));
+                error = Some(textos::tf("eng_thread_open", &[&(i + 1), &(n), &(m)]));
             }
         }
         if let Some(m) = died[i].take() {
             aborted = true;
             if error.is_none() {
-                error = Some(format!("la hebra {}/{n} no terminó: {m}", i + 1));
+                error = Some(textos::tf("eng_thread_died", &[&(i + 1), &(n), &(m)]));
             }
         }
     }

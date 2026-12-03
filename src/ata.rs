@@ -18,6 +18,9 @@
 use std::io;
 #[allow(unused_imports)]
 use std::time::Duration;
+// El runtime SG_IO (y sus errores) solo existe en Linux.
+#[cfg(target_os = "linux")]
+use crate::textos;
 
 /// Opcodes SAT: ATA PASS-THROUGH(16) y (12).
 #[allow(dead_code)] // los constructores que los emplean corren en todos los
@@ -275,7 +278,7 @@ fn sg_exec(
         if matches!(e.raw_os_error(), Some(25) | Some(22)) {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
-                format!("el nodo no acepta comandos SCSI directos: {e}"),
+                textos::tf("ata_no_sg", &[&(e)]),
             ));
         }
         return Err(e);
@@ -303,7 +306,7 @@ fn sg_exec(
         if expects_data && hdr.resid != 0 {
             return Err(io::Error::new(
                 io::ErrorKind::Other,
-                "la transferencia PIO-in quedó incompleta",
+                textos::t("ata_pio_incomplete"),
             ));
         }
         return Ok(SgOutcome { out_ard: ard });
@@ -324,7 +327,7 @@ fn sg_exec(
     if sense_key == 0x05 || matches!(asc, Some(0x06)) {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
-            "la ponta no soporta este comando ATA directo",
+            textos::t("ata_bridge_unsupported"),
         ));
     }
     // Timeout: el SG del bloque señala host_status ≠ 0 con SCSI status 0
@@ -335,28 +338,16 @@ fn sg_exec(
     if hdr.status == 0 && host_did != 0 {
         return Err(io::Error::new(
             io::ErrorKind::TimedOut,
-            format!(
-                "el comando ATA no completó (host=0x{host_did:02x} driver=0x{:02x}); si este medio tarda legítimamente, sube --timeout (ahora {} s)",
-                hdr.driver_status,
-                timeout.as_secs()
-            ),
+            textos::tf("ata_not_completed", &[&format!("{02x}", host_did), &format!("{02x}", hdr.driver_status), &(timeout.as_secs())]),
         ));
     }
     Err(io::Error::new(
         io::ErrorKind::Other,
-        format!(
-            "comando ATA falló: scsi_status={} host={} driver={} sense_key={:02x}{}{}",
-            hdr.status,
-            hdr.host_status,
-            hdr.driver_status,
-            sense_key,
-            ard.map(|a| format!(" ata_error=0x{:02x}", a.error))
+        textos::tf("ata_failed", &[&(hdr.status), &(hdr.host_status), &(hdr.driver_status), &format!("{02x}", sense_key), &(ard.map(|a| format!(" ata_error=0x{:02x}", a.error))
                 .or_else(|| fix_err.map(|e| format!(" ata_error=0x{e:02x}")))
-                .unwrap_or_default(),
-            ard.map(|a| format!(" ata_status=0x{:02x}", a.status))
+                .unwrap_or_default()), &(ard.map(|a| format!(" ata_status=0x{:02x}", a.status))
                 .or_else(|| fix_status.map(|e| format!(" ata_status=0x{e:02x}")))
-                .unwrap_or_default(),
-        ),
+                .unwrap_or_default())]),
     ))
 }
 /// Orden ATA sin transferencia de datos (READ VERIFY, FLUSH CACHE).
@@ -384,7 +375,7 @@ pub fn sg_ata_cmd_regs(fd: i32, cdb: &[u8; 16], timeout: Duration) -> io::Result
         .out_ard
         .ok_or_else(|| io::Error::new(
             io::ErrorKind::Unsupported,
-            "el nodo no devolvió los registros ATA (falta el ATA Return Descriptor)",
+            textos::t("ata_no_return_desc"),
         ))
 }
 
