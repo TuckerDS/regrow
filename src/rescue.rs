@@ -28,6 +28,7 @@ use std::time::{Duration, Instant};
 
 use crate::mapfile::{MapFile, MapStatus};
 use crate::source::{FileImage, SectorSource, SECTOR_SIZE};
+use crate::textos;
 
 pub const RESCUE_BLOCK_DEFAULT: usize = 128; // sectores (64 KiB por bloque)
 pub const RESCUE_RETRIES_DEFAULT: u8 = 3;
@@ -49,12 +50,12 @@ pub enum Phase {
 }
 
 impl Phase {
-    pub fn label(self) -> &'static str {
+    pub fn label(self) -> String {
         match self {
-            Phase::Direct => "directa",
-            Phase::Split => "división",
-            Phase::Scrape => "rascado",
-            Phase::Reverse => "inversa",
+            Phase::Direct => textos::t("phase_direct"),
+            Phase::Split => textos::t("phase_split"),
+            Phase::Scrape => textos::t("phase_scrape"),
+            Phase::Reverse => textos::t("phase_reverse"),
         }
     }
 }
@@ -185,9 +186,7 @@ pub fn prepare_image(path: &Path, sectors: u64) -> io::Result<FileImage> {
         if len != want {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                format!(
-                    "la imagen existente tiene {len} bytes y se requieren {want} (no se toca una imagen de otro tamaño: usa otra ruta o bórra a conciencia)"
-                ),
+                crate::textos::tf("rescue_image_size", &[&(len), &(want)]),
             ));
         }
         FileImage::open_rw(path)
@@ -413,10 +412,7 @@ fn try_block(
         if scratch[..n * SECTOR_SIZE] != buf[..n * SECTOR_SIZE] {
             return Err(TryErr::Fatal(io::Error::new(
                 io::ErrorKind::Other,
-                format!(
-                    "el destino no devolvió lo que se le escribió (sectores {lba}..{})",
-                    lba + n as u64
-                ),
+                crate::textos::tf("rescue_write_mismatch", &[&(lba), &(lba + n as u64)]),
             )));
         }
     }
@@ -515,7 +511,7 @@ pub fn run_rescue(
     let rate_abort = || {
         io::Error::new(
             io::ErrorKind::Other,
-            "tasa máxima de errores superada — rescate detenido con el mapfile guardado (sube --max-error-rate u omítelo para seguir insistiendo)",
+            textos::t("rescue_rate_abort"),
         )
     };
     // Presupuesto de lectura de la fase directa según --min-read-rate.
@@ -541,7 +537,7 @@ pub fn run_rescue(
             commit_map(dst, map, map_path)?;
             return Err(io::Error::new(
                 io::ErrorKind::Interrupted,
-                "rescate interrumpido — mapfile guardado",
+                textos::t("rescue_interrupted"),
             ));
         }
         *ops += 1;
@@ -560,7 +556,7 @@ pub fn run_rescue(
                     if let Some(t0) = si.temperature_c {
                         let mut t = t0;
                         if t > max {
-                            eprintln!("aviso: {t} °C (umbral {max} °C) — enfriando antes de seguir…");
+                            eprintln!("{}", crate::textos::tf("rescue_cooling", &[&(t), &(max)]));
                             let tc = Instant::now();
                             while t > max.saturating_sub(2) {
                                 thread::sleep(Duration::from_secs(10));
@@ -568,9 +564,7 @@ pub fn run_rescue(
                                     commit_map(dst, map, map_path)?;
                                     return Err(io::Error::new(
                                         io::ErrorKind::TimedOut,
-                                        format!(
-                                            "el disco sigue a {t} °C tras 10 min — rescate detenido (mapfile guardado)"
-                                        ),
+                                        crate::textos::tf("rescue_still_hot", &[&(t)]),
                                     ));
                                 }
                                 if let Ok(si2) = crate::smart::query(dev) {
@@ -579,7 +573,7 @@ pub fn run_rescue(
                                     }
                                 }
                             }
-                            println!("temperatura recuperada: {t} °C — reanudando");
+                            println!("{}", crate::textos::tf("rescue_temp_recovered", &[&(t)]));
                         }
                     }
                 }
@@ -613,11 +607,7 @@ pub fn run_rescue(
                 Err(TryErr::Slow(dur)) => {
                     slow_deferred += 1;
                     if let Some(bud) = budget {
-                        eprintln!(
-                            "aviso: bloque de {n} sectores en {pos} leído en {} ms (umbral {} ms): diferido a las fases lentas",
-                            dur.as_millis(),
-                            bud.as_millis()
-                        );
+                        eprintln!("{}", crate::textos::tf("rescue_slow_block", &[&(n), &(pos), &(dur.as_millis()), &(bud.as_millis())]));
                     }
                 }
                 Err(TryErr::Read(_, dur)) => {
@@ -655,9 +645,7 @@ pub fn run_rescue(
                     pos += leap as u64;
                     adaptive_leaps += 1;
                     if leap >= 8 * opts.block.max(1) {
-                        eprintln!(
-                            "salto adaptativo: {leap} sectores pendientes se dejan para las fases lentas (el cabezal deja de martillar el clúster)"
-                        );
+                        eprintln!("{}", crate::textos::tf("rescue_adaptive_leap", &[&(leap)]));
                     }
                 }
             }
@@ -744,12 +732,7 @@ pub fn run_rescue(
     let spans: Vec<(u64, u64)> = map.pending_ranges(opts.start, opts.end, &[MapStatus::Failed]);
     let candidates: u64 = spans.iter().map(|(_, len)| *len).sum();
     if candidates > 0 {
-        eprintln!(
-            "rascado: {} sectores pendientes se intentan uno a uno ({} tentativa{} cada uno)",
-            candidates,
-            opts.retries.max(1),
-            if opts.retries.max(1) > 1 { "s" } else { "" }
-        );
+        eprintln!("{}", crate::textos::tf("rescue_scrape_start", &[&(candidates), &(opts.retries.max(1)), &(if opts.retries.max(1) > 1 { "s" } else { "" })]));
     }
     for (a, len) in spans {
         for lba in a..a + len {
@@ -1033,7 +1016,7 @@ mod tests {
         o.max_error_rate = Some(20_000); // el primer bloque fallido (32 KiB) ya lo cruza
         let e = run_rescue(&mut src, &mut img, &mut map, &o, &map_path, |_| {})
             .expect_err("debe abortar al cruzar la tasa");
-        assert!(e.to_string().contains("tasa máxima de errores"), "{e}");
+        assert!(e.to_string().contains("maximum error rate"), "{e}");
         let loaded = MapFile::load(&map_path).expect("el mapfile debe quedar guardado");
         assert_eq!(loaded.stats().0, 64, "lo sano ya copiado queda Good");
         assert_eq!(loaded.stats().1, 64, "el bloque fallido queda Failed");
@@ -1188,7 +1171,7 @@ mod tests {
         let img_path = dir.join("d.raw");
         fs::write(&img_path, vec![0u8; 4096]).unwrap();
         let err = prepare_image(&img_path, 1024).unwrap_err();
-        assert!(err.to_string().contains("no se toca"), "{err}");
+        assert!(err.to_string().contains("is not touched"), "{err}");
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1326,7 +1309,7 @@ mod tests {
         o.verify_dest = true;
         let e = run_rescue(&mut src, &mut dst, &mut map, &o, &map_path, |_| {}).unwrap_err();
         assert!(
-            e.to_string().contains("no devolvió lo que se le escribió"),
+            e.to_string().contains("did not return what was written"),
             "mensaje inesperado: {e}"
         );
         assert!(map_path.exists(), "el mapa debe quedar guardado en el abort");

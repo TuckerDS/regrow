@@ -24,6 +24,7 @@ use std::time::Duration;
 
 use crate::engine::{HealthMonitor, MonitorAction, PollInfo};
 use crate::source::MediaKind;
+use crate::textos;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SmartInfo {
@@ -45,13 +46,7 @@ impl SmartInfo {
     /// Resumen compacto para avisos del monitor.
     pub fn deltas_note(&self) -> String {
         let f = |v: Option<u64>| v.map(|x| x.to_string()).unwrap_or_else(|| "?".into());
-        format!(
-            "reasignados={} pendientes={} noCorregibles={} crc={}",
-            f(self.reallocated),
-            f(self.pending),
-            f(self.uncorrectable),
-            f(self.crc_errors)
-        )
+        crate::textos::tf("smart_delta_summary", &[&(f(self.reallocated)), &(f(self.pending)), &(f(self.uncorrectable)), &(f(self.crc_errors))])
     }
 }
 
@@ -192,35 +187,27 @@ pub fn query(path: &Path) -> std::io::Result<SmartInfo> {
 pub fn smart_lines(info: &SmartInfo, device: &str) -> Vec<String> {
     let mut v = Vec::new();
     if !info.available {
-        v.push(format!("{device}: SMART no disponible (instala smartmontools/smartctl)"));
+        v.push(crate::textos::tf("smart_unavailable", &[&(device)]));
         return v;
     }
-    v.push(format!(
-        "{device}: SMART {}",
-        if info.smart_enabled { "habilitado" } else { "deshabilitado" }
-    ));
+    v.push(crate::textos::tf("smart_header", &[&(device), &(if info.smart_enabled { textos::t("smart_on") } else { textos::t("smart_off") })]));
     if let Some(m) = &info.model {
-        v.push(format!("  modelo: {m}"));
+        v.push(crate::textos::tf("smart_model", &[&(m)]));
     }
     let f = |x: Option<u64>| x.map(|n| n.to_string()).unwrap_or_else(|| "?".into());
-    v.push(format!("  sectores reasignados: {}", f(info.reallocated)));
-    v.push(format!("  sectores pendientes de reasignación: {}", f(info.pending)));
-    v.push(format!("  sectores no corregibles: {}", f(info.uncorrectable)));
-    v.push(format!("  errores CRC de transporte: {}", f(info.crc_errors)));
-    v.push(format!("  temperatura: {}", f(info.temperature_c)));
+    v.push(crate::textos::tf("smart_realloc", &[&(f(info.reallocated))]));
+    v.push(crate::textos::tf("smart_pending", &[&(f(info.pending))]));
+    v.push(crate::textos::tf("smart_uncorrectable", &[&(f(info.uncorrectable))]));
+    v.push(crate::textos::tf("smart_crc", &[&(f(info.crc_errors))]));
+    v.push(crate::textos::tf("smart_temp", &[&(f(info.temperature_c))]));
     if let Some(r) = &info.rotation_rate {
-        v.push(format!("  rotación: {r}"));
+        v.push(crate::textos::tf("smart_rotation", &[&(r)]));
     }
     if info.percentage_used.is_some()
         || info.media_errors.is_some()
         || info.wear_leveling.is_some()
     {
-        v.push(format!(
-            "  desgaste: usado={} %  mediaErrors={}  wearLeveling={}",
-            f(info.percentage_used),
-            f(info.media_errors),
-            f(info.wear_leveling)
-        ));
+        v.push(crate::textos::tf("smart_wear", &[&(f(info.percentage_used)), &(f(info.media_errors)), &(f(info.wear_leveling))]));
     }
     v
 }
@@ -246,14 +233,14 @@ pub fn media_hint(info: &SmartInfo) -> MediaKind {
 /// en ambas. `Some("sin cambios")` si son comparables e idénticos; None si no
 /// hay ningún par comparable.
 pub fn delta_note(before: &SmartInfo, after: &SmartInfo) -> Option<String> {
-    let pairs: [(&str, Option<u64>, Option<u64>); 7] = [
-        ("reasignados", before.reallocated, after.reallocated),
-        ("pendientes", before.pending, after.pending),
-        ("noCorregibles", before.uncorrectable, after.uncorrectable),
-        ("crc", before.crc_errors, after.crc_errors),
-        ("usado%", before.percentage_used, after.percentage_used),
-        ("mediaErrors", before.media_errors, after.media_errors),
-        ("wear", before.wear_leveling, after.wear_leveling),
+    let pairs: [(std::borrow::Cow<'static, str>, Option<u64>, Option<u64>); 7] = [
+        (textos::text_for(textos::lang(), "dl_realloc"), before.reallocated, after.reallocated),
+        (textos::text_for(textos::lang(), "dl_pending"), before.pending, after.pending),
+        (textos::text_for(textos::lang(), "dl_uncorrectable"), before.uncorrectable, after.uncorrectable),
+        (textos::text_for(textos::lang(), "dl_crc"), before.crc_errors, after.crc_errors),
+        (textos::text_for(textos::lang(), "dl_used"), before.percentage_used, after.percentage_used),
+        (textos::text_for(textos::lang(), "dl_media_errors"), before.media_errors, after.media_errors),
+        (textos::text_for(textos::lang(), "dl_wear"), before.wear_leveling, after.wear_leveling),
     ];
     let mut parts = Vec::new();
     let mut comparable = 0usize;
@@ -263,7 +250,7 @@ pub fn delta_note(before: &SmartInfo, after: &SmartInfo) -> Option<String> {
             if b != a {
                 let d = a as i64 - b as i64;
                 let sign = if d > 0 { '+' } else { '-' };
-                parts.push(format!("{name} {b}→{a} ({sign}{})", d.abs()));
+                parts.push(crate::textos::tf("smart_delta_item", &[&(name), &(b), &(a), &(sign), &(d.abs())]));
             }
         }
     }
@@ -271,7 +258,7 @@ pub fn delta_note(before: &SmartInfo, after: &SmartInfo) -> Option<String> {
         return None;
     }
     if parts.is_empty() {
-        return Some("sin cambios".to_string());
+        return Some(textos::t("smart_no_change"));
     }
     Some(parts.join(", "))
 }
@@ -314,12 +301,7 @@ impl HealthMonitor for TemperatureGuard {
                 if temp <= self.max_c {
                     return MonitorAction::Continue;
                 }
-                println!(
-                    "\naviso: {} °C (umbral {} °C) — pausando hasta enfriar… [{}]",
-                    temp,
-                    self.max_c,
-                    note
-                );
+                println!("{}", crate::textos::tf("temp_pause", &[&(temp), &(self.max_c), &(note)]));
                 let t0 = std::time::Instant::now();
                 loop {
                     thread::sleep(Duration::from_secs(self.poll_secs));
@@ -328,7 +310,7 @@ impl HealthMonitor for TemperatureGuard {
                             self.last = Some(si2.clone());
                             if let Some(t) = si2.temperature_c {
                                 if t <= self.max_c.saturating_sub(self.hysteresis) {
-                                    println!("recuperada temperatura: {t} °C — reanudando");
+                                    println!("{}", crate::textos::tf("temp_recovered", &[&(t)]));
                                     return MonitorAction::Continue;
                                 }
                             }
@@ -336,11 +318,7 @@ impl HealthMonitor for TemperatureGuard {
                         Err(_) => return MonitorAction::Continue, // fallo de sondeo: no bloquear
                     }
                     if t0.elapsed() > self.max_wait {
-                        println!(
-                            "\nabortando: temperatura por encima de {} °C durante más de {} min",
-                            self.max_c,
-                            self.max_wait.as_secs() / 60
-                        );
+                        println!("{}", crate::textos::tf("temp_abort", &[&(self.max_c), &(self.max_wait.as_secs() / 60)]));
                         return MonitorAction::Abort;
                     }
                 }
@@ -467,40 +445,32 @@ pub fn selftest_abort(dev: &Path) -> std::io::Result<bool> {
 /// Imprime el registro de self-tests con lectura humana del último.
 pub fn print_selftests(entries: &[SelfTestEntry], device: &str) {
     if entries.is_empty() {
-        println!("{device}: sin self-tests registrados (arranca uno con `regrow selftest short|long`)");
+        println!("{}", crate::textos::tf("selftest_none", &[&(device)]));
         return;
     }
-    println!("{device}: registro de self-tests (más reciente primero)");
+    println!("{}", crate::textos::tf("selftest_log_header", &[&(device)]));
     for e in entries {
         let rem = e
             .remaining_pct
-            .map(|p| format!(" {p}% restante"))
+            .map(|p| crate::textos::tf("selftest_remaining", &[&(p)]))
             .unwrap_or_default();
         let lba = e
             .first_error_lba
-            .map(|l| format!("  primer error en sector {l}"))
+            .map(|l| crate::textos::tf("selftest_first_err", &[&(l)]))
             .unwrap_or_default();
-        println!(
-            "  #{}  {} — {}{}  (horas de vida: {}){}",
-            e.num,
-            e.desc,
-            e.status,
-            rem,
-            e.lifetime_h.map(|h| h.to_string()).unwrap_or_else(|| "?".into()),
-            lba
-        );
+        println!("{}", crate::textos::tf("selftest_row", &[&(e.num), &(e.desc), &(e.status), &(rem), &(e.lifetime_h.map(|h| h.to_string()).unwrap_or_else(|| "?".into())), &(lba)]));
     }
     let last = &entries[0];
     let msg = if last.status.starts_with("Completed") {
-        "la última prueba terminó sin errores"
+        textos::t("selftest_ok")
     } else if last.status.contains("%") || last.remaining_pct.map(|p| p > 0).unwrap_or(false) {
-        "hay una prueba en curso"
+        textos::t("selftest_in_progress")
     } else if last.status.starts_with("Aborted") || last.status.starts_with("Interrupted") {
-        "la última prueba fue interrumpida"
+        textos::t("selftest_aborted_note")
     } else {
-        "la última prueba detectó fallos"
+        textos::t("selftest_failed_note")
     };
-    println!("  lectura: {msg}");
+    println!("{}", crate::textos::tf("selftest_reading", &[&(msg)]));
 }
 
 #[cfg(test)]
@@ -567,7 +537,7 @@ mod tests {
         };
         assert_eq!(
             si.deltas_note(),
-            "reasignados=5 pendientes=? noCorregibles=? crc=?"
+            "reallocated=5 pending=? uncorrectable=? crc=?"
         );
     }
 
@@ -618,9 +588,9 @@ mod tests {
         };
         assert_eq!(
             delta_note(&before, &after).as_deref(),
-            Some("reasignados 133→135 (+2), pendientes 12→0 (-12)")
+            Some("reallocated 133→135 (+2), pending 12→0 (-12)")
         );
-        assert_eq!(delta_note(&before, &before).as_deref(), Some("sin cambios"));
+        assert_eq!(delta_note(&before, &before).as_deref(), Some("no change"));
         let vacio = SmartInfo {
             available: true,
             ..Default::default()
@@ -647,21 +617,21 @@ mod tests {
         assert_eq!(
             smart_lines(&info, "disk1"),
             vec![
-                "disk1: SMART habilitado".to_string(),
-                "  modelo: WDC WD5000BMCS-55MU0".to_string(),
-                "  sectores reasignados: 5".to_string(),
-                "  sectores pendientes de reasignación: 0".to_string(),
-                "  sectores no corregibles: 0".to_string(),
-                "  errores CRC de transporte: 10".to_string(),
-                "  temperatura: 36".to_string(),
-                "  rotación: 7200.0 rpm".to_string(),
+                "disk1: SMART enabled".to_string(),
+                "  model: WDC WD5000BMCS-55MU0".to_string(),
+                "  reallocated sectors: 5".to_string(),
+                "  sectors pending reallocation: 0".to_string(),
+                "  uncorrectable sectors: 0".to_string(),
+                "  transport CRC errors: 10".to_string(),
+                "  temperature: 36".to_string(),
+                "  rotation: 7200.0 rpm".to_string(),
             ]
         );
         // Sin SMART: la frase de siempre, en una sola fila.
         assert_eq!(
             smart_lines(&SmartInfo::default(), "/dev/disk2"),
             vec![
-                "/dev/disk2: SMART no disponible (instala smartmontools/smartctl)".to_string()
+                "/dev/disk2: SMART not available (install smartmontools/smartctl)".to_string()
             ]
         );
         // SSD con desgaste: la fila de desgaste aparece una vez, con `?` donde
@@ -673,10 +643,10 @@ mod tests {
             ..Default::default()
         };
         let l = smart_lines(&ssd, "disk0");
-        assert_eq!(l[0], "disk0: SMART deshabilitado");
-        assert!(l.iter().any(|x| x == "  desgaste: usado=7 %  mediaErrors=?  wearLeveling=?"), "{l:?}");
-        assert!(!l.iter().any(|x| x.contains("rotación")), "{l:?}");
-        assert!(l.iter().any(|x| x == "  temperatura: ?"), "{l:?}");
+        assert_eq!(l[0], "disk0: SMART disabled");
+        assert!(l.iter().any(|x| x == "  wear: used=7 %  mediaErrors=?  wearLeveling=?"), "{l:?}");
+        assert!(!l.iter().any(|x| x.contains("rotation")), "{l:?}");
+        assert!(l.iter().any(|x| x == "  temperature: ?"), "{l:?}");
     }
 
     #[test]

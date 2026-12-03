@@ -35,6 +35,8 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use crate::textos;
+
 pub const SECTOR_SIZE: usize = 512;
 
 /// Tipo de medio físico . Conservador: solo `Ssd`/`Hdd` con
@@ -47,11 +49,11 @@ pub enum MediaKind {
 }
 
 impl MediaKind {
-    pub fn label(self) -> &'static str {
+    pub fn label(self) -> String {
         match self {
-            MediaKind::Hdd => "HDD mecánico",
-            MediaKind::Ssd => "SSD/NVMe sólido",
-            MediaKind::Unknown => "medio desconocido",
+            MediaKind::Hdd => textos::t("media_hdd"),
+            MediaKind::Ssd => textos::t("media_ssd"),
+            MediaKind::Unknown => textos::t("media_unknown"),
         }
     }
 }

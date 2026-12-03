@@ -12,6 +12,7 @@ use std::io;
 use std::path::Path;
 
 use crate::engine::{EngineStats, RunMode};
+use crate::textos;
 
 /// Estado serializable de una pasada en curso (o interrumpida).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -110,22 +111,22 @@ impl Checkpoint {
             }
             let (k, v) = match line.split_once('=') {
                 Some(p) => p,
-                None => return Err(io::Error::other("checkpoint mal formado")),
+                None => return Err(io::Error::other(textos::t("st_bad_checkpoint"))),
             };
             match k {
-                "mode" => mode = Some(parse_mode(v).ok_or_else(|| io::Error::other("modo inválido"))?),
+                "mode" => mode = Some(parse_mode(v).ok_or_else(|| io::Error::other(textos::t("st_bad_mode")))?),
                 _ => {
                     let n = v
                         .parse::<u64>()
-                        .map_err(|_| io::Error::other("checkpoint mal formado"))?;
+                        .map_err(|_| io::Error::other(textos::t("st_bad_checkpoint")))?;
                     kv.insert(k.to_string(), n);
                 }
             }
         }
         let get = |k: &str| -> io::Result<u64> {
-            kv.get(k).copied().ok_or_else(|| io::Error::other(format!("campo ausente: {k}")))
+            kv.get(k).copied().ok_or_else(|| io::Error::other(crate::textos::tf("st_missing_field", &[&(k)])))
         };
-        let mode = mode.ok_or_else(|| io::Error::other("campo ausente: mode"))?;
+        let mode = mode.ok_or_else(|| io::Error::other(textos::tf("st_missing_field", &[&"mode"])))?;
         Ok(Checkpoint {
             mode,
             unit: get("unit")? as u32,
@@ -257,7 +258,7 @@ impl RangePlan {
 
     pub fn load(path: &Path) -> io::Result<RangePlan> {
         let text = fs::read_to_string(path)?;
-        let bad = || io::Error::other("plan de tramos mal formado");
+        let bad = || io::Error::other(textos::t("st_ranges_bad"));
         let num = |s: &str| s.parse::<u32>().map_err(|_| bad());
         let mut mode: Option<RunMode> = None;
         let mut unit: Option<u32> = None;
@@ -273,7 +274,7 @@ impl RangePlan {
             if let Some((k, v)) = line.split_once('=') {
                 match k {
                     "mode" => {
-                        mode = Some(parse_mode(v).ok_or_else(|| io::Error::other("modo inválido"))?);
+                        mode = Some(parse_mode(v).ok_or_else(|| io::Error::other(textos::t("st_bad_mode")))?);
                     }
                     "unit" => unit = Some(num(v)?),
                     "window" => {
@@ -289,13 +290,13 @@ impl RangePlan {
                 ranges.push((num(a)?, num(b)?));
             }
         }
-        let mode = mode.ok_or_else(|| io::Error::other("campo ausente: mode"))?;
-        let unit = unit.ok_or_else(|| io::Error::other("campo ausente: unit"))?;
-        let (window_start, window_end) = window.ok_or_else(|| io::Error::other("campo ausente: window"))?;
+        let mode = mode.ok_or_else(|| io::Error::other(textos::tf("st_missing_field", &[&"mode"])))?;
+        let unit = unit.ok_or_else(|| io::Error::other(textos::tf("st_missing_field", &[&"unit"])))?;
+        let (window_start, window_end) = window.ok_or_else(|| io::Error::other(textos::tf("st_missing_field", &[&"window"])))?;
         if ranges.iter().any(|&(a, b)| a >= b)
             || ranges.windows(2).any(|w| w[0].1 > w[1].0 || w[0].1 > w[1].1)
         {
-            return Err(io::Error::other("plan de tramos corrupto (vacíos, solapados o desordenados)"));
+            return Err(io::Error::other(textos::t("st_ranges_corrupt")));
         }
         Ok(RangePlan {
             mode,
@@ -344,14 +345,7 @@ pub fn resume_plan(cp: &Checkpoint, mode: RunMode, total_sectors: u64) -> Option
 
 /// Una línea legible del estado interrumpido (menú y panel de estadísticas).
 pub fn resume_note(cp: &Checkpoint) -> String {
-    format!(
-        "{} interrumpida: {} sectores completados, reanuda en el sector {} (rango {}..{})",
-        crate::mode_word(cp.mode),
-        cp.stats.scanned,
-        cp.last_sector.saturating_add(1),
-        cp.start,
-        cp.end,
-    )
+    crate::textos::tf("resume_note", &[&(crate::mode_word(cp.mode)), &(cp.stats.scanned), &(cp.last_sector.saturating_add(1)), &(cp.start), &(cp.end)])
 }
 
 /// Checkpoint pendiente de una unidad. `Ok(None)` si no hay archivo o el
@@ -450,7 +444,7 @@ mod tests {
         let p = state_path(&dir, 1);
         fs::write(&p, "regrow.state.v1\r\nmode=scan\r\nunit=1\r\n").unwrap();
         let e = Checkpoint::load(&p).unwrap_err();
-        assert!(e.to_string().contains("ausente"));
+        assert!(e.to_string().contains("missing field"));
         fs::remove_dir_all(&dir).ok();
     }
 
@@ -502,12 +496,11 @@ mod tests {
         assert_eq!((p.start, p.end), (500, 600));
         // El disco es ahora más pequeño que el progreso: nada que reanudar.
         assert_eq!(resume_plan(&cp, RunMode::Scan, 500), None);
-        // Nota legible usada por el menú y el panel de estadísticas.
-        // Transición en curso: el idioma vive en el catálogo; el cuerpo de
-        // resume_note se traduce en la migración de los módulos.
+        // Nota legible usada por el menú y el panel de estadísticas: ya vive
+        // en el catálogo bilingüe (el proceso de tests ve inglés).
         assert_eq!(
             resume_note(&cp),
-            "SCAN interrumpida: 500 sectores completados, reanuda en el sector 500 (rango 0..1000)"
+            "SCAN interrupted: 500 sectors completed, resume at sector 500 (range 0..1000)"
         );
     }
 
@@ -534,7 +527,7 @@ mod tests {
         // Archivo dañado: load_pending reporta Err (el menú avisa), list_pending
         // lo ignora (el panel no puede fallar por un estado corrupto).
         fs::write(state_path(&dir, 5), "regrow.state.v1\r\nmode=scan\r\n").unwrap();
-        assert!(load_pending(&dir, 5).unwrap_err().to_string().contains("ausente"));
+        assert!(load_pending(&dir, 5).unwrap_err().to_string().contains("missing field"));
         assert_eq!(list_pending(&dir).len(), 2);
         fs::remove_dir_all(&dir).ok();
     }
