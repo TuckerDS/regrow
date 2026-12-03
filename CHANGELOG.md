@@ -71,6 +71,14 @@ y el versionado sigue [Semantic Versioning](https://semver.org/lang/es/).
   queda marcado con ▶ y es el objetivo activo que muestra la barra del menú.
   La variante degradada y la de campo conservan su selector plano de siempre
   con re-pregunta.
+- Las salidas breves de los visores (SMART, selftest, estadísticas, mapas,
+  forense) quedan a la vista: la interfaz permanece en pantalla normal hasta
+  que el operador pulsa Enter para volver al menú (antes subía de inmediato y
+  tapaba lo impreso).
+- Los visores ligero del menú (smart, selftest, speedtest, mapas, forense)
+  conocen el objetivo elegido en el menú: al abrirse el contexto se espeja en
+  las opciones de la CLI equivalente (antes respondían «el objetivo falta»
+  cuando el objetivo no vino de argumentos).
 
 ## [0.7.0] - 2026-12-02
 

@@ -318,6 +318,75 @@ fn arranque_desnudo_abre_el_menu_vivo() {
 }
 
 #[test]
+#[ignore = "smoke PTY (campo A2): el visor deja su salida visible hasta una tecla"]
+fn el_visor_deja_su_salida_visible() {
+    // La sesión A2 de campo (2026-12-03) lo destapó: MEDIO→SMART imprimía su
+    // rechazo honesto y el menú re-entraba en la alt-screen al instante,
+    // tapando la salida — parecía no haber pasado nada. El visor debe QUEDARSE
+    // en plano con su texto visible hasta que el operador pulse Enter.
+    let dir = dir_de("visor");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("img.raw"), vec![0u8; 64 * 1024]).unwrap();
+    let img = dir.join("img.raw");
+    unsafe {
+        let (master, slave) = abrir_pty(120, 40);
+        // Objetivo elegido en el bootstrap vivo (r + ruta), NO por argumentos:
+        // así viaja el bug de campo A2 — el visor CLI-equivalentes leía el
+        // objetivo de `o` y este solo vivía en el ctx («the image or
+        // --raw/--dev is missing»).
+        let mut child = lanzar(master, slave, &[], &[]);
+        let mut out: Vec<u8> = Vec::new();
+        let t0 = Instant::now();
+        std::thread::sleep(Duration::from_millis(900));
+        drain(master, &mut out);
+        teclear(master, b"r");
+        std::thread::sleep(Duration::from_millis(500));
+        drain(master, &mut out);
+        teclear(master, format!("{}\r", img.to_string_lossy()).as_bytes());
+        std::thread::sleep(Duration::from_millis(700));
+        drain(master, &mut out);
+        // Ruta al visor MEDIO · SMART en modo experto: 9 → 5 → 1.
+        teclear(master, b"9");
+        std::thread::sleep(Duration::from_millis(500));
+        drain(master, &mut out);
+        teclear(master, b"5");
+        std::thread::sleep(Duration::from_millis(500));
+        drain(master, &mut out);
+        teclear(master, b"1");
+        let mut visto_pista = false;
+        while t0.elapsed() < Duration::from_secs(10) {
+            drain(master, &mut out);
+            if encontrar(&out, b"return to the menu").is_some()
+                || encontrar(&out, b"volver al men").is_some()
+            {
+                visto_pista = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(
+            visto_pista,
+            "el visor debía dejar su salida a la vista con pista de regreso: {}",
+            String::from_utf8_lossy(&out)
+        );
+        assert!(
+            encontrar(&out, b"is missing").is_none(),
+            "el visor debe conocer el objetivo elegido en el menú: {}",
+            String::from_utf8_lossy(&out)
+        );
+        teclear(master, b"\r"); // Enter: el operador devuelve el menú cuando quiere
+        std::thread::sleep(Duration::from_millis(500));
+        drain(master, &mut out);
+        teclear(master, b"q");
+        let st = esperar_hijo(&mut child, master, 10);
+        limpiar(master, slave);
+        assert_eq!(st.map(|s| s.code()), Some(Some(0)), "salida limpia tras el visor");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 #[ignore = "smoke PTY (T27): ESC en plena pasada deja checkpoint en <60 s"]
 fn esc_en_plena_pasada_deja_checkpoint() {
     let dir = dir_de("esc");

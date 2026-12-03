@@ -169,6 +169,16 @@ fn ask(io: &mut dyn KeyIO, prompt: &str) -> Option<String> {
     io.ask_line(prompt)
 }
 
+/// (campo A2 2026-12-03) Salidas breves de visores: quedan a la vista en la
+/// pantalla normal hasta que el operador pulse Enter. Si la interfaz viva
+/// sube demasiado pronto, tapa la salida y parece que no pasó nada.
+/// Llamar SIEMPRE dentro de una sección `with_plain`.
+fn pause_view(io: &mut dyn KeyIO) {
+    println!();
+    println!("{}", textos::t("rt_viewer_pause"));
+    let _ = io.ask_line("");
+}
+
 fn ask_sector(io: &mut dyn KeyIO, prompt: &str, default: u64, total: u64) -> Option<u64> {
     match ask(io, prompt) {
         None => None,
@@ -217,6 +227,23 @@ pub fn open_ctx(o: &mut CommonOpts, target: &Objective) -> Result<Ctx, ExitCode>
             if let Some(n) = model::raw_unit_number(p) {
                 o.id = n;
             }
+        }
+    }
+    // `o` espeja SIEMPRE el objetivo activo: los visores ligero (smart,
+    // selftest, speedtest, maps, fs) viajan por el mismo camino que la CLI,
+    // y la CLI lee el objetivo de las opciones. Sin este espejo, un objetivo
+    // elegido en el menú resultaba invisible para ellos (campo A2 2026-12-03:
+    // «the image or --raw/--dev is missing»).
+    match target {
+        Objective::Raw(p) => {
+            o.image = None;
+            o.raw = model::raw_unit_number(p);
+            o.dev = Some(p.clone());
+        }
+        Objective::Image(p) => {
+            o.image = Some(p.clone());
+            o.raw = None;
+            o.dev = None;
         }
     }
     let (display, src) = match target.open(false) {
@@ -2084,7 +2111,10 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                 }
             }
             Screen::ViewerFs => {
-                view.with_plain(&mut |_v| run_fs_viewer(io, &o));
+                view.with_plain(&mut |_v| {
+                    run_fs_viewer(io, &o);
+                    pause_view(io);
+                });
                 state.next(Key::Esc);
             }
             Screen::ViewerMaps(item) => {
@@ -2106,6 +2136,7 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                         Transition::EjecutarLigero(super::app::Action::Surfmap) => {
                             view.with_plain(&mut |_v| {
                                 let _ = run_maps_view(io, &o, super::app::MapasItem::Surfmap);
+                                pause_view(io);
                             });
                             state.next(Key::Esc);
                         }
@@ -2117,6 +2148,7 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                     // mismos verbos y la misma gramática de `regrow maps`.
                     view.with_plain(&mut |_v| {
                         let _ = run_maps_view(io, &o, item);
+                        pause_view(io);
                     });
                     state.next(Key::Esc);
                 }
@@ -2128,6 +2160,7 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                     // normal como toda salida del motor.
                     view.with_plain(&mut |_v| {
                         let _ = run_smart_view(&o);
+                        pause_view(io);
                     });
                     state.next(Key::Esc);
                 }
@@ -2137,6 +2170,7 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                     // registro ya actualizado.
                     view.with_plain(&mut |_v| {
                         let _ = run_selftest_view(&o, None);
+                        pause_view(io);
                     });
                     let lines = vec![
                         textos::t("st_selftest_keys"),
@@ -2280,6 +2314,7 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                 view.with_plain(&mut |_v| {
                     println!("{}", objective_bar(&ctx));
                     statistics(io, &o);
+                    pause_view(io);
                 });
                 state.next(Key::Esc);
             }
@@ -2287,6 +2322,7 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                 view.with_plain(&mut |_v| {
                     println!("{}", objective_bar(&ctx));
                     statistics(io, &o);
+                    pause_view(io);
                 });
                 state.next(Key::Esc);
             }
