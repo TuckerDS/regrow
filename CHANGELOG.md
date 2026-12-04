@@ -6,6 +6,8 @@ y el versionado sigue [Semantic Versioning](https://semver.org/lang/es/).
 
 ## [Unreleased]
 
+## [0.8.1] - 2026-12-04
+
 ### Fixed
 
 - Windows: escribir el sello `Created=` del log de registros ya no puede
