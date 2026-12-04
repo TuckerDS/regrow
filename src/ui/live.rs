@@ -17,7 +17,9 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use crossterm::cursor::MoveTo;
-use crossterm::event::{DisableMouseCapture, EnableMouseCapture};
+// T40: el modo ratón se pide desde el guard (solo pulsaciones 1000 + SGR
+// 1006); jamás el EnableMouseCapture completo de crossterm (1002/1003/1015).
+use crate::ui::guard::{mouse_press_off, mouse_press_on};
 use crossterm::terminal::{
     Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen,
 };
@@ -59,7 +61,7 @@ pub fn degradado() -> bool {
 /// restos, con el aviso de RF-2; la sesión queda con la semántica de terminal
 /// de 0.7.0 (línea canonical, Ctrl+C con checkpoint intacto).
 pub(crate) fn bajar_a_plano_hot() {
-    let _ = execute!(io::stdout(), DisableMouseCapture);
+    let _ = mouse_press_off(&mut io::stdout());
     let _ = execute!(io::stdout(), LeaveAlternateScreen);
     let _ = vigia::raw_off();
     let _ = io::stdout().flush();
@@ -76,7 +78,7 @@ pub(crate) fn subir_a_vivo() {
     let _ = vigia::raw_on();
     let _ = execute!(io::stdout(), EnterAlternateScreen);
     // espejo del guard::enter: la sesión viva captura el ratón de nuevo
-    let _ = execute!(io::stdout(), EnableMouseCapture);
+    let _ = mouse_press_on(&mut io::stdout());
     PLANO.store(false, Ordering::SeqCst);
     DEGRADADO.store(false, Ordering::SeqCst);
 }
@@ -357,7 +359,7 @@ impl View for ScreenPainter {
     /// en la línea canonical del prompt — contaminación visible y del input.
     fn with_plain(&mut self, f: &mut dyn FnMut(&mut dyn View)) {
         // orden del guard (RF-7): soltar ratón → salir de alt-screen → salir de raw
-        let _ = execute!(io::stdout(), DisableMouseCapture);
+        let _ = mouse_press_off(&mut io::stdout());
         let _ = execute!(io::stdout(), LeaveAlternateScreen);
         let _ = vigia::raw_off();
         PLANO.store(true, Ordering::SeqCst);
@@ -389,7 +391,7 @@ impl View for ScreenPainter {
         }
         let vista = runpanel::run_pass(job, objetivo, rango);
         // bajar para las notas: mismo ritual que with_plain (ratón primero)
-        let _ = execute!(io::stdout(), DisableMouseCapture);
+        let _ = mouse_press_off(&mut io::stdout());
         let _ = execute!(io::stdout(), LeaveAlternateScreen);
         let _ = vigia::raw_off();
         // T31 (RF-13): escritura TOLERANTE a la escritura fallida — con la

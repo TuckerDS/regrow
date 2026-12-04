@@ -24,10 +24,8 @@ pub type Hook = Box<dyn Fn(&panic::PanicHookInfo<'_>) + Send + Sync + 'static>;
 /// El orden importa: soltar ratón → salir de pantalla alternativa → salir de raw.
 pub fn restaurar_si_activo() -> bool {
     if GUARD_ACTIVO.swap(false, Ordering::SeqCst) {
-        use crate::ui::guard::crossterm_io::{
-            disable_raw_mode, DisableMouseCapture, EnterOrLeave,
-        };
-        let _ = DisableMouseCapture::off();
+        use crate::ui::guard::crossterm_io::{disable_raw_mode, EnterOrLeave};
+        let _ = mouse_press_off(&mut std::io::stdout());
         let _ = EnterOrLeave::leave();
         // el cursor también vuelve: algunos terminales no lo re-visualizan
         // solos al salir de la pantalla alternativa
@@ -49,13 +47,11 @@ impl TermGuard {
     /// terminal), queda inactivo y todo lo demás degrada con honestidad.
     /// El ratón es conveniencia: su fallo NO invalida el guard.
     pub fn enter() -> Self {
-        use crate::ui::guard::crossterm_io::{
-            enable_raw_mode, disable_raw_mode, DisableMouseCapture, EnterOrLeave,
-        };
+        use crate::ui::guard::crossterm_io::{enable_raw_mode, disable_raw_mode, EnterOrLeave};
         let alt_ok = EnterOrLeave::enter().is_ok();
         let raw_ok = enable_raw_mode().is_ok();
         if alt_ok && raw_ok {
-            let _ = crossterm_io::EnableMouseCapture::on(); // conveniencia, puede fallar
+            let _ = mouse_press_on(&mut std::io::stdout()); // conveniencia, puede fallar
             GUARD_ACTIVO.store(true, Ordering::SeqCst);
             TermGuard { activo: true }
         } else {
@@ -66,7 +62,7 @@ impl TermGuard {
             if raw_ok {
                 let _ = disable_raw_mode();
             }
-            let _ = DisableMouseCapture::off();
+            let _ = mouse_press_off(&mut std::io::stdout());
             TermGuard { activo: false }
         }
     }
@@ -81,6 +77,22 @@ impl Drop for TermGuard {
             restaurar_si_activo();
         }
     }
+}
+
+/// Modo de ratón de la capa viva (T40): pedir SOLO pulsaciones/solturas
+/// (DECSET 1000) con reporte SGR (1006). Jamás 1002 (arrastre) ni 1003
+/// (any-motion): con tracking de movimiento la terminal inunda la cola de
+/// entrada con secuencias que crossterm no llega a parsear y acaban
+/// cayendo en los prompts vivos como teclas (campo C 2026-12-04: «moverlo
+/// genera códigos», el `^[[M35;47;22M` literal en un `Statistics [1-6]:`).
+pub fn mouse_press_on<W: std::io::Write>(w: &mut W) -> std::io::Result<()> {
+    // Solo pulsaciones/solturas (1000) con reporte SGR (1006). crossterm
+    // además pediría 1002/1003/1015 — vetados por T40.
+    w.write_all(b"\x1b[?1000h\x1b[?1006h")
+}
+
+pub fn mouse_press_off<W: std::io::Write>(w: &mut W) -> std::io::Result<()> {
+    w.write_all(b"\x1b[?1000l\x1b[?1006l")
 }
 
 /// Construye el hook encadenado: restaurar primero, imprimir después (RF-7).
@@ -115,20 +127,6 @@ mod crossterm_io {
         pub fn leave() -> std::io::Result<()> {
             use crossterm::{execute, terminal::LeaveAlternateScreen};
             execute!(std::io::stdout(), LeaveAlternateScreen)
-        }
-    }
-    pub struct EnableMouseCapture;
-    impl EnableMouseCapture {
-        pub fn on() -> std::io::Result<()> {
-            use crossterm::{event::EnableMouseCapture, execute};
-            execute!(std::io::stdout(), EnableMouseCapture)
-        }
-    }
-    pub struct DisableMouseCapture;
-    impl DisableMouseCapture {
-        pub fn off() -> std::io::Result<()> {
-            use crossterm::{event::DisableMouseCapture, execute};
-            execute!(std::io::stdout(), DisableMouseCapture)
         }
     }
     pub struct ShowCursor;
@@ -200,5 +198,26 @@ mod tests {
         let _ = panic::catch_unwind(AssertUnwindSafe(|| panic!("panic de prueba 2")));
         assert_eq!(RESTAURACIONES.load(Ordering::SeqCst), before3);
         panic::set_hook(old);
+    }
+
+    /// T40 rojo→verde: el modo de ratón que pedimos jamás puede incluir
+    /// tracking de arrastre (1002) ni de movimiento (1003). Rojo demostrado:
+    /// el `EnableMouseCapture` de crossterm 0.29 emite `?1002h`/`?1003h`.
+    #[test]
+    fn el_raton_vivo_pide_solo_pulsaciones() {
+        let mut buf: Vec<u8> = Vec::new();
+        mouse_press_on(&mut buf).expect("encender el modo ratón");
+        let encendido = String::from_utf8_lossy(&buf).to_string();
+        assert!(encendido.contains("?1000h"), "debe pedir pulsaciones: {encendido}");
+        assert!(encendido.contains("?1006h"), "debe pedir reporte SGR: {encendido}");
+        assert!(!encendido.contains("1002"), "prohibido el arrastre: {encendido}");
+        assert!(!encendido.contains("1003"), "prohibido el movimiento: {encendido}");
+
+        let mut off: Vec<u8> = Vec::new();
+        mouse_press_off(&mut off).expect("apagar el modo ratón");
+        let apagado = String::from_utf8_lossy(&off).to_string();
+        assert!(apagado.contains("?1000l"), "debe soltar pulsaciones: {apagado}");
+        assert!(!apagado.contains("1002"), "prohibido el arrastre: {apagado}");
+        assert!(!apagado.contains("1003"), "prohibido el movimiento: {apagado}");
     }
 }

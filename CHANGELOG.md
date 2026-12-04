@@ -61,6 +61,11 @@ y el versionado sigue [Semantic Versioning](https://semver.org/lang/es/).
 
 ### Fixed
 
+- La interfaz viva solo pide pulsaciones de ratón (secuencias de terminal
+  1000 + reporte SGR 1006): jamás arrastre (1002) ni movimiento (1003). Los
+  reportes de movimiento dejan de inundar la cola de entrada — no salpican
+  los prompts en vivo ni se escapan a la shell al salir, donde bash los leía
+  como comandos. El click ≡ tecla sigue funcionando igual.
 - La interfaz viva sobrevive a la terminal caída: si la ventana o la sesión
   SSH muere mientras el programa sigue vivo (el fd del terminal queda
   «leyente» para siempre), la interfaz ya no se queda girando sobre él ni
