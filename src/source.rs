@@ -212,6 +212,10 @@ fn read_exact_at(file: &File, buf: &mut [u8], off: u64) -> io::Result<()> {
 pub struct FileImage {
     file: File,
     sectors: u64,
+    /// true desde la primera escritura: el flush final solo tiene sentido con
+    /// datos pendientes (un fsync sobre un handle que no escribió es legal en
+    /// Unix pero Windows lo rechaza con Access denied).
+    dirty: bool,
 }
 
 impl FileImage {
@@ -221,6 +225,7 @@ impl FileImage {
         Ok(Self {
             file,
             sectors: len / SECTOR_SIZE as u64,
+            dirty: false,
         })
     }
 
@@ -231,6 +236,7 @@ impl FileImage {
         Ok(Self {
             file,
             sectors: len / SECTOR_SIZE as u64,
+            dirty: false,
         })
     }
 
@@ -239,7 +245,11 @@ impl FileImage {
     pub fn create(path: &Path, sectors: u64) -> io::Result<Self> {
         let file = std::fs::OpenOptions::new().read(true).write(true).create(true).open(path)?;
         file.set_len(sectors * SECTOR_SIZE as u64)?;
-        Ok(Self { file, sectors })
+        Ok(Self {
+            file,
+            sectors,
+            dirty: false,
+        })
     }
 
     fn check(&self, lba: u64) -> io::Result<()> {
@@ -267,6 +277,7 @@ impl SectorSource for FileImage {
 
     fn write_sector(&mut self, lba: u64, buf: &[u8; SECTOR_SIZE]) -> io::Result<()> {
         self.check(lba)?;
+        self.dirty = true;
         self.file.seek(SeekFrom::Start(lba * SECTOR_SIZE as u64))?;
         self.file.write_all(buf)
     }
@@ -293,6 +304,7 @@ impl SectorSource for FileImage {
                 "chunk fuera de la imagen",
             ));
         }
+        self.dirty = true;
         self.file.seek(SeekFrom::Start(lba * SECTOR_SIZE as u64))?;
         self.file.write_all(&buf[..need])
     }
@@ -309,6 +321,14 @@ impl SectorSource for FileImage {
     }
 
     fn sync_to_media(&mut self, full: bool) -> io::Result<()> {
+        // Regresión CI Windows 2026-12-04: sin escrituras no hay nada que
+        // descargar, y FlushFileBuffers sobre un handle que no escribió falla
+        // con Access denied (en Unix el fsync de lectura es inocuo). El cierre
+        // de una pasada limpia ya no puede matar la pasada entera.
+        if !self.dirty {
+            return Ok(());
+        }
+        self.dirty = false;
         self.file.sync_all()?;
         // Fuera de macOS no existe equivalente a F_FULLFSYNC: fsync ya es la
         // máxima garantía POSIX disponible y `full` no añade nada que bajar.
@@ -912,6 +932,13 @@ impl SectorSource for RawDisk {
     }
 
     fn sync_to_media(&mut self, full: bool) -> io::Result<()> {
+        // Regresión CI Windows 2026-12-04 (misma que FileImage): sin
+        // escrituras no hay flush pendiente, y FlushFileBuffers sobre un
+        // handle abierto sin escritura (p. ej. un scan sobre el nodo en solo
+        // lectura) responde Access denied en Windows.
+        if !self.wrote {
+            return Ok(());
+        }
         self.file.sync_all()?;
         // Fuera de macOS no hay F_FULLFSYNC que pedir: fsync es la garantía
         // máxima disponible en el nodo crudo y `full` no añade nada que bajar.
@@ -1972,6 +1999,28 @@ mod tests {
     /// `write_chunk` (el camino del clonado): ida y vuelta por el trait dinámico,
     /// con guardas de rango. El default del trait (sector a sector) se prueba
     /// con un backend que solo implementa read/write_sector.
+    /// Regresión (CI Windows 2026-12-04): el cierre de una pasada que no
+    /// escribió nada no debe exigir flush — FlushFileBuffers sobre un handle
+    /// que no escribió abortaba la pasada entera en Windows.
+    #[test]
+    fn sync_final_sin_escrituras_es_inocuo() {
+        let dir = std::env::temp_dir().join(format!("regrow_sync_ro_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("img.raw");
+        std::fs::write(&p, vec![0x5Au8; 2 * SECTOR_SIZE]).unwrap();
+        let mut ro = FileImage::open_ro(&p).unwrap();
+        ro.read_sector(0, &mut [0u8; SECTOR_SIZE]).unwrap();
+        ro.sync_to_media(true).unwrap(); // scan limpio: sin dirty no se exige flush
+        let mut rw = FileImage::open_rw(&p).unwrap();
+        rw.sync_to_media(true).unwrap(); // abierto para escribir pero sin escribir: inocuo
+        let buf = [0x11u8; SECTOR_SIZE];
+        rw.write_sector(1, &buf).unwrap();
+        rw.sync_to_media(true).unwrap(); // con escritura, el flush sí ocurre y responde bien
+        drop(rw);
+        assert_eq!(&std::fs::read(&p).unwrap()[SECTOR_SIZE..2 * SECTOR_SIZE], &buf[..]);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     #[test]
     fn write_chunk_round_trip_y_guardas() {
         let dir = std::env::temp_dir().join(format!("regrow_wch_{}", std::process::id()));
