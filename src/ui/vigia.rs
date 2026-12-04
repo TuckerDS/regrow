@@ -289,7 +289,21 @@ pub fn raw_on() -> io::Result<()> {
         Ok(())
     }
     #[cfg(not(unix))]
-    crossterm::terminal::enable_raw_mode()
+    {
+        // Honestidad sin TTY (RF-13), hallazgo CI Windows 2026-12-04:
+        // crossterm declara el raw mode activo incluso con stdin redirigido
+        // (en Unix termios lo rechaza solo). El guard no debe creérselo.
+        extern "C" {
+            fn _isatty(fd: i32) -> i32;
+        }
+        if unsafe { _isatty(0) } == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "sin terminal: raw mode no aplica",
+            ));
+        }
+        crossterm::terminal::enable_raw_mode()
+    }
 }
 
 /// Vuelta al termios ORIGINAL del terminal REAL (RF-7 / secciones planas).
