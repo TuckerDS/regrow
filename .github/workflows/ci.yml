@@ -4,7 +4,9 @@
 # campo sin dependencias) sobre los dos sistemas que no podemos cubrir
 # desde el portátil: Linux y Windows. macOS se valida localmente (el
 # desarrollo corre en macOS). En Windows la suite corre en serie y sin
-# capturar la salida mientras se localiza un abort del proceso de tests.
+# capturar la salida: un abort del proceso de tests (fast-fail del CRT,
+# 0xc0000409) quedó demostrado así — en paralelo no nombra nunca a la
+# prueba culpable.
 
 name: CI
 
