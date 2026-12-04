@@ -556,7 +556,7 @@ pub fn run_rescue(
                     if let Some(t0) = si.temperature_c {
                         let mut t = t0;
                         if t > max {
-                            eprintln!("{}", crate::textos::tf("rescue_cooling", &[&(t), &(max)]));
+                            eprintln_safe!("{}", crate::textos::tf("rescue_cooling", &[&(t), &(max)]));
                             let tc = Instant::now();
                             while t > max.saturating_sub(2) {
                                 thread::sleep(Duration::from_secs(10));
@@ -573,7 +573,7 @@ pub fn run_rescue(
                                     }
                                 }
                             }
-                            println!("{}", crate::textos::tf("rescue_temp_recovered", &[&(t)]));
+                            println_safe!("{}", crate::textos::tf("rescue_temp_recovered", &[&(t)]));
                         }
                     }
                 }
@@ -607,7 +607,7 @@ pub fn run_rescue(
                 Err(TryErr::Slow(dur)) => {
                     slow_deferred += 1;
                     if let Some(bud) = budget {
-                        eprintln!("{}", crate::textos::tf("rescue_slow_block", &[&(n), &(pos), &(dur.as_millis()), &(bud.as_millis())]));
+                        eprintln_safe!("{}", crate::textos::tf("rescue_slow_block", &[&(n), &(pos), &(dur.as_millis()), &(bud.as_millis())]));
                     }
                 }
                 Err(TryErr::Read(_, dur)) => {
@@ -645,7 +645,7 @@ pub fn run_rescue(
                     pos += leap as u64;
                     adaptive_leaps += 1;
                     if leap >= 8 * opts.block.max(1) {
-                        eprintln!("{}", crate::textos::tf("rescue_adaptive_leap", &[&(leap)]));
+                        eprintln_safe!("{}", crate::textos::tf("rescue_adaptive_leap", &[&(leap)]));
                     }
                 }
             }
@@ -732,7 +732,7 @@ pub fn run_rescue(
     let spans: Vec<(u64, u64)> = map.pending_ranges(opts.start, opts.end, &[MapStatus::Failed]);
     let candidates: u64 = spans.iter().map(|(_, len)| *len).sum();
     if candidates > 0 {
-        eprintln!("{}", crate::textos::tf("rescue_scrape_start", &[&(candidates), &(opts.retries.max(1)), &(if opts.retries.max(1) > 1 { "s" } else { "" })]));
+        eprintln_safe!("{}", crate::textos::tf("rescue_scrape_start", &[&(candidates), &(opts.retries.max(1)), &(if opts.retries.max(1) > 1 { "s" } else { "" })]));
     }
     for (a, len) in spans {
         for lba in a..a + len {

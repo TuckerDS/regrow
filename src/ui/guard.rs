@@ -99,10 +99,12 @@ pub fn install_panic_hook() {
 /// Facade mínima sobre crossterm para mantener el resto del módulo testeable.
 mod crossterm_io {
     pub fn enable_raw_mode() -> std::io::Result<()> {
-        crossterm::terminal::enable_raw_mode()
+        // T31 (RF-13): con el relevo montado, el raw mode tiene que actuar
+        // sobre el terminal real, no sobre el conducto de fd 0.
+        super::super::vigia::raw_on()
     }
     pub fn disable_raw_mode() -> std::io::Result<()> {
-        crossterm::terminal::disable_raw_mode()
+        super::super::vigia::raw_off()
     }
     pub struct EnterOrLeave;
     impl EnterOrLeave {

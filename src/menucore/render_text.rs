@@ -144,7 +144,7 @@ impl KeyIO for TextIO {
         self.ask_line(prompt).map(|l| key_from_line(&l))
     }
     fn ask_line(&mut self, prompt: &str) -> Option<String> {
-        print!("{}", prompt_gap(prompt));
+        print_safe!("{}", prompt_gap(prompt));
         let _ = io::stdout().flush();
         let mut line = String::new();
         match self.reader.read_line(&mut line) {
@@ -163,9 +163,9 @@ pub struct TextRenderer;
 
 impl View for TextRenderer {
     fn show_screen(&mut self, title: &str, lines: &[String]) {
-        println!();
+        println_safe!();
         for l in lines {
-            println!("{l}");
+            println_safe!("{l}");
         }
         let _ = title; // el texto plano ya trae su título en la primera fila
     }
@@ -186,8 +186,8 @@ fn ask(io: &mut dyn KeyIO, prompt: &str) -> Option<String> {
 /// sube demasiado pronto, tapa la salida y parece que no pasó nada.
 /// Llamar SIEMPRE dentro de una sección `with_plain`.
 fn pause_view(io: &mut dyn KeyIO) {
-    println!();
-    println!("{}", textos::t("rt_viewer_pause"));
+    println_safe!();
+    println_safe!("{}", textos::t("rt_viewer_pause"));
     let _ = io.ask_line("");
 }
 
@@ -198,7 +198,7 @@ fn ask_sector(io: &mut dyn KeyIO, prompt: &str, default: u64, total: u64) -> Opt
         Some(l) => match parse_sector(&l, total) {
             Some(v) => Some(v),
             None => {
-                println!("{}", textos::tf("rt_bad_value", &[&(l)]));
+                println_safe!("{}", textos::tf("rt_bad_value", &[&(l)]));
                 None
             }
         },
@@ -261,35 +261,35 @@ pub fn open_ctx(o: &mut CommonOpts, target: &Objective) -> Result<Ctx, ExitCode>
     let (display, src) = match target.open(false) {
         Ok(v) => v,
         Err(e) => {
-            eprintln!("{}", textos::tf("rt_open_err", &[&(e)]));
+            eprintln_safe!("{}", textos::tf("rt_open_err", &[&(e)]));
             return Err(ExitCode::from(1));
         }
     };
     let media = src.media();
-    println!("{}", textos::tf("rt_unit_opened", &[&(display), &(src.sector_count()), &(media.label())]));
+    println_safe!("{}", textos::tf("rt_unit_opened", &[&(display), &(src.sector_count()), &(media.label())]));
     if matches!(target, Objective::Raw(_)) {
-        println!("{}", textos::t("rt_warn_raw"));
+        println_safe!("{}", textos::t("rt_warn_raw"));
     } else {
-        println!("{}", textos::t("rt_warn_image"));
+        println_safe!("{}", textos::t("rt_warn_image"));
     }
     let total = src.sector_count().min(u32::MAX as u64) as u32;
     if total == 0 {
-        eprintln!("{}", textos::t("rt_zero_sectors"));
+        eprintln_safe!("{}", textos::t("rt_zero_sectors"));
         return Err(ExitCode::from(1));
     }
     let dev_path = target.raw_path();
     let pending = match load_pending(&o.log_dir, o.id) {
         Ok(cp) => cp,
         Err(e) => {
-            eprintln!("{}", textos::tf("rt_state_read_warn", &[&(state_path(&o.log_dir, o.id).display()), &(e)]));
+            eprintln_safe!("{}", textos::tf("rt_state_read_warn", &[&(state_path(&o.log_dir, o.id).display()), &(e)]));
             None
         }
     };
     if let Some(cp) = &pending {
         if resume_plan(cp, cp.mode, total as u64).is_some() {
-            println!("{}", textos::tf("rt_has_pass", &[&(resume_note(cp))]));
+            println_safe!("{}", textos::tf("rt_has_pass", &[&(resume_note(cp))]));
         } else {
-            println!("{}", textos::tf("rt_cp_no_pending", &[&(resume_note(cp))]));
+            println_safe!("{}", textos::tf("rt_cp_no_pending", &[&(resume_note(cp))]));
         }
     }
     Ok(Ctx {
@@ -322,13 +322,13 @@ fn process_run_menu(
 pub fn print_native_disks() -> Vec<NativeDisk> {
     let disks = list_native_disks();
     if disks.is_empty() {
-        println!("{}", textos::t("rt_no_native"));
-        println!("{}", textos::t("rt_unit_hint"));
+        println_safe!("{}", textos::t("rt_no_native"));
+        println_safe!("{}", textos::t("rt_unit_hint"));
         return disks;
     }
-    println!("{}", textos::t("rt_native_list"));
+    println_safe!("{}", textos::t("rt_native_list"));
     for (i, d) in disks.iter().enumerate() {
-        println!(
+        println_safe!(
             "  [{}] {:>14}  {:>12}  {}",
             i + 1,
             d.label,
@@ -337,7 +337,7 @@ pub fn print_native_disks() -> Vec<NativeDisk> {
         );
     }
     // Salir del selector desnudo es una tecla, no un error (campo A1).
-    println!("{}", textos::t("rt_unit_hint"));
+    println_safe!("{}", textos::t("rt_unit_hint"));
     disks
 }
 
@@ -578,7 +578,7 @@ fn run_pipeline(
         match load_pending(&o.log_dir, unit) {
             Ok(Some(cp)) => Some(cp),
             _ => {
-                println!("{}", textos::t("rt_no_checkpoint"));
+                println_safe!("{}", textos::t("rt_no_checkpoint"));
                 return None;
             }
         }
@@ -588,21 +588,21 @@ fn run_pipeline(
     let mode = match mode_of_action(action, cp.as_ref()) {
         Some(m) => m,
         None => {
-            println!("{}", textos::t("rt_cli_only"));
+            println_safe!("{}", textos::t("rt_cli_only"));
             return None;
         }
     };
     // Puertas y advertencias del modo (paridad 0.7.0).
     if mode == RunMode::Regenerate {
         if ctx.media == MediaKind::Ssd && !o.ssd_wear_ok {
-            println!("{}", textos::t("rt_ssd_blocked"));
-            println!("{}", textos::t("rt_ssd_relaunch"));
+            println_safe!("{}", textos::t("rt_ssd_blocked"));
+            println_safe!("{}", textos::t("rt_ssd_relaunch"));
             return None;
         }
         if ctx.media == MediaKind::Ssd {
-            println!("{}", textos::t("rt_ssd_warnok"));
+            println_safe!("{}", textos::t("rt_ssd_warnok"));
         } else if ctx.media == MediaKind::Unknown {
-            println!("{}", textos::t("rt_ssd_unknown"));
+            println_safe!("{}", textos::t("rt_ssd_unknown"));
         }
         match ask(io, &textos::t("rt_continue_q")) {
             Some(l) if l.trim().eq_ignore_ascii_case("y") => {}
@@ -637,8 +637,8 @@ fn run_pipeline(
                 })
                 .unwrap_or(false);
             if coincide {
-                println!("{}", textos::tf("rt_resuming_window", &[&(resume_note(&cp))]));
-                println!("{}", textos::tf("rt_ranges_in", &[&(rp.display())]));
+                println_safe!("{}", textos::tf("rt_resuming_window", &[&(resume_note(&cp))]));
+                println_safe!("{}", textos::tf("rt_ranges_in", &[&(rp.display())]));
                 prev = Some(cp.clone());
                 reanudar_tramos = true;
                 match resume_plan(&cp, mode, w.end as u64) {
@@ -646,15 +646,15 @@ fn run_pipeline(
                     // recortan desde su último sector completado.
                     Some(p) => resume_from = Some(p),
                     None => {
-                        println!("{}", textos::tf("rt_window_done", &[&(crate::state::state_path(&o.log_dir, o.id).display())]));
+                        println_safe!("{}", textos::tf("rt_window_done", &[&(crate::state::state_path(&o.log_dir, o.id).display())]));
                         ventana_agotada = true;
                     }
                 }
             } else {
-                println!("{}", textos::tf("rt_new_overwrites", &[&(resume_note(&cp)), &(crate::state::state_path(&o.log_dir, o.id).display())]));
+                println_safe!("{}", textos::tf("rt_new_overwrites", &[&(resume_note(&cp)), &(crate::state::state_path(&o.log_dir, o.id).display())]));
             }
         } else if let Some(plan) = resume_plan(&cp, mode, ctx.total as u64) {
-            println!("{}", textos::tf("rt_pass_label", &[&(resume_note(&cp))]));
+            println_safe!("{}", textos::tf("rt_pass_label", &[&(resume_note(&cp))]));
             let reanudar = if action == Action::Reanudar {
                 true // el usuario ya eligió reanudar
             } else {
@@ -667,7 +667,7 @@ fn run_pipeline(
                 resume_from = Some(plan);
                 prev = Some(cp.clone());
             } else {
-                println!("{}", textos::t("rt_fresh_start"));
+                println_safe!("{}", textos::t("rt_fresh_start"));
             }
         }
     }
@@ -713,14 +713,14 @@ fn run_pipeline(
         }
     };
     if start >= end {
-        println!("{}", textos::tf("rt_range_empty", &[&(start), &(end), &(ctx.total)]));
+        println_safe!("{}", textos::tf("rt_range_empty", &[&(start), &(end), &(ctx.total)]));
         return None;
     }
     let write_mode = mode != RunMode::Scan;
     let (display, src) = match ctx.target.open(write_mode) {
         Ok(v) => v,
         Err(e) => {
-            eprintln!("{}", textos::tf("rt_open_err", &[&(e)]));
+            eprintln_safe!("{}", textos::tf("rt_open_err", &[&(e)]));
             return None;
         }
     };
@@ -744,15 +744,15 @@ fn run_pipeline(
             let maestro = match crate::mapfile::MapFile::load(&w.maestro) {
                 Ok(m) => m,
                 Err(e) => {
-                    eprintln!("{}", textos::tf("rt_master_read_err", &[&(w.maestro.display()), &(e)]));
+                    eprintln_safe!("{}", textos::tf("rt_master_read_err", &[&(w.maestro.display()), &(e)]));
                     return None;
                 }
             };
             if let Err(e) = escribir_artefacto_ventana(&maestro, w) {
-                eprintln!("{}", textos::tf("rt_derived_write_err", &[&(w.artefacto.display()), &(e)]));
+                eprintln_safe!("{}", textos::tf("rt_derived_write_err", &[&(w.artefacto.display()), &(e)]));
                 return None;
             }
-            println!("{}", textos::tf("rt_derived_written", &[&(w.artefacto.display())]));
+            println_safe!("{}", textos::tf("rt_derived_written", &[&(w.artefacto.display())]));
             match crate::build_surgical_plan(&oo, mode, src.sector_count(), (start as u32, end as u32)) {
                 Ok(p) => p,
                 Err(_) => return None,
@@ -762,7 +762,7 @@ fn run_pipeline(
     };
     let plan = match plan {
         Some(p) if p.ranges.is_empty() => {
-            println!("{}", textos::t("rt_nothing_pending"));
+            println_safe!("{}", textos::t("rt_nothing_pending"));
             crate::state::Checkpoint::remove(&crate::state::state_path(&o.log_dir, o.id));
             crate::state::RangePlan::remove(&crate::state::ranges_path(&o.log_dir, o.id));
             return None;
@@ -801,7 +801,7 @@ fn run_pipeline(
         (run_start, run_end),
     );
     if vista.code != ExitCode::SUCCESS {
-        println!("{}", textos::t("rt_pass_ended_err"));
+        println_safe!("{}", textos::t("rt_pass_ended_err"));
     }
     // El checkpoint cambia con cada pasada (se borra al completar y se
     // actualiza al abortar): se relee para la próxima oferta.
@@ -871,23 +871,23 @@ pub fn run_fs_viewer(io: &mut dyn KeyIO, o: &CommonOpts) {
     let mut vis = match crate::fsops::FsViewer::open(&args) {
         Ok(v) => v,
         Err((msg, _)) => {
-            println!("{msg}");
-            println!("{}", textos::t("rt_fs_part_hint"));
+            println_safe!("{msg}");
+            println_safe!("{}", textos::t("rt_fs_part_hint"));
             return;
         }
     };
-    println!("{}", textos::tf("rt_fs_readonly", &[&(vis.label)]));
+    println_safe!("{}", textos::tf("rt_fs_readonly", &[&(vis.label)]));
     let mut cur = vis.root;
     let mut pila: Vec<usize> = Vec::new();
     let mut sel: Option<usize> = None;
     loop {
         for l in vis.listing(cur) {
-            println!("{l}");
+            println_safe!("{l}");
         }
         if let Some(s) = sel {
-            println!("{}", textos::tf("rt_fs_selected", &[&(vis.walk.entries[s].name)]));
+            println_safe!("{}", textos::tf("rt_fs_selected", &[&(vis.walk.entries[s].name)]));
         }
-        println!("{}", textos::t("rt_fs_keys"));
+        println_safe!("{}", textos::t("rt_fs_keys"));
         let key = match io.read_key(&textos::t("rt_key_q")) {
             Some(k) => k,
             None => return,
@@ -899,7 +899,7 @@ pub fn run_fs_viewer(io: &mut dyn KeyIO, o: &CommonOpts) {
                 let kids = vis.kids(cur);
                 match kids.get((n - 1) as usize) {
                     Some(&k) => sel = Some(k),
-                    None => println!("{}", textos::tf("rt_fs_no_entry", &[&(n)])),
+                    None => println_safe!("{}", textos::tf("rt_fs_no_entry", &[&(n)])),
                 }
             }
             Key::Char('d') => match sel {
@@ -908,24 +908,24 @@ pub fn run_fs_viewer(io: &mut dyn KeyIO, o: &CommonOpts) {
                     cur = s;
                     sel = None;
                 }
-                Some(s) => println!("{}", textos::tf("rt_fs_not_dir", &[&(vis.walk.entries[s].name)])),
-                None => println!("{}", textos::t("rt_fs_pick_first")),
+                Some(s) => println_safe!("{}", textos::tf("rt_fs_not_dir", &[&(vis.walk.entries[s].name)])),
+                None => println_safe!("{}", textos::t("rt_fs_pick_first")),
             },
             Key::Char('u') => match pila.pop() {
                 Some(p) => {
                     cur = p;
                     sel = None;
                 }
-                None => println!("{}", textos::t("rt_fs_at_root")),
+                None => println_safe!("{}", textos::t("rt_fs_at_root")),
             },
             Key::Char('v') => {
                 let target = sel.unwrap_or(cur);
                 let nombre = vis.walk.entries[target].name.clone();
                 let sectores = vis.walk.entries[target].sectors;
                 let bytes = vis.read_entry(target, 4);
-                println!("{}", textos::tf("rt_fs_hex_title", &[&(nombre), &(bytes.len() / 512), &(sectores)]));
+                println_safe!("{}", textos::tf("rt_fs_hex_title", &[&(nombre), &(bytes.len() / 512), &(sectores)]));
                 for l in crate::fsops::hex_dump_lines(&bytes) {
-                    println!("{l}");
+                    println_safe!("{l}");
                 }
             }
             _ => {}
@@ -982,11 +982,11 @@ pub fn run_speedtest_view(o: &mut CommonOpts, seek: bool) -> ExitCode {
 
 fn run_recover_view(io: &mut dyn KeyIO, o: &CommonOpts, modo: RecoverMode) {
     let Some(p) = &o.image else {
-        println!("{}", textos::t("rt_rec_need_image"));
+        println_safe!("{}", textos::t("rt_rec_need_image"));
         return;
     };
     let Some(m) = &o.map_path else {
-        println!("{}", textos::t("rt_rec_need_map"));
+        println_safe!("{}", textos::t("rt_rec_need_map"));
         return;
     };
     let Some(out) = ask(io, &textos::t("rt_rec_out_q")) else {
@@ -1038,7 +1038,7 @@ pub fn surfmap_cells(line: &str) -> Option<usize> {
 /// import y surfmap. El menú solo pregunta rutas; jamás reimplementa formatos.
 pub fn run_maps_view(io: &mut dyn KeyIO, o: &CommonOpts, item: super::app::MapasItem) -> ExitCode {
     let Some(map) = &o.map_path else {
-        println!("{}", textos::t("rt_maps_need_map"));
+        println_safe!("{}", textos::t("rt_maps_need_map"));
         return ExitCode::from(2);
     };
     let map_s = map.to_string_lossy().into_owned();
@@ -1049,7 +1049,7 @@ pub fn run_maps_view(io: &mut dyn KeyIO, o: &CommonOpts, item: super::app::Mapas
                 crate::mapops::cli_maps(&["diff".into(), map_s, p.trim().to_string()])
             }
             _ => {
-                println!("{}", textos::t("rt_diff_need_map"));
+                println_safe!("{}", textos::t("rt_diff_need_map"));
                 ExitCode::from(2)
             }
         },
@@ -1061,7 +1061,7 @@ pub fn run_maps_view(io: &mut dyn KeyIO, o: &CommonOpts, item: super::app::Mapas
                 crate::mapops::cli_maps(&["export".into(), map_s, p.trim().to_string()])
             }
             _ => {
-                println!("{}", textos::t("rt_export_need_file"));
+                println_safe!("{}", textos::t("rt_export_need_file"));
                 ExitCode::from(2)
             }
         },
@@ -1079,12 +1079,12 @@ pub fn run_maps_view(io: &mut dyn KeyIO, o: &CommonOpts, item: super::app::Mapas
                 crate::mapops::cli_maps(&["import".into(), texto, "--out".into(), destino])
             }
             _ => {
-                println!("{}", textos::t("rt_import_need_text"));
+                println_safe!("{}", textos::t("rt_import_need_text"));
                 ExitCode::from(2)
             }
         },
         super::app::MapasItem::Annotate => {
-            println!("{}", textos::t("rt_annotate_cli"));
+            println_safe!("{}", textos::t("rt_annotate_cli"));
             ExitCode::from(2)
         }
         super::app::MapasItem::Surfmap => {
@@ -1095,7 +1095,7 @@ pub fn run_maps_view(io: &mut dyn KeyIO, o: &CommonOpts, item: super::app::Mapas
             let m = match crate::mapfile::MapFile::load(map) {
                 Ok(m) => m,
                 Err(e) => {
-                    println!("{}", textos::tf("rt_map_read_err", &[&(e)]));
+                    println_safe!("{}", textos::tf("rt_map_read_err", &[&(e)]));
                     return ExitCode::from(1);
                 }
             };
@@ -1103,7 +1103,7 @@ pub fn run_maps_view(io: &mut dyn KeyIO, o: &CommonOpts, item: super::app::Mapas
                 Some(l) => match surfmap_cells(&l) {
                     Some(c) => c,
                     None => {
-                        println!("{}", textos::t("rt_surf_res_bad"));
+                        println_safe!("{}", textos::t("rt_surf_res_bad"));
                         crate::surfmap::SURFMAP_DEFAULT_CELLS
                     }
                 },
@@ -1120,17 +1120,17 @@ pub fn run_maps_view(io: &mut dyn KeyIO, o: &CommonOpts, item: super::app::Mapas
             let html = match crate::surfmap::render_mapfile(&m, cells, 0, m.sector_count) {
                 Ok(h) => h,
                 Err(e) => {
-                    println!("{e}");
+                    println_safe!("{e}");
                     return ExitCode::from(1);
                 }
             };
             match std::fs::write(&out, html.as_bytes()) {
                 Ok(()) => {
-                    println!("{}", textos::tf("rt_surf_written", &[&(out.display())]));
+                    println_safe!("{}", textos::tf("rt_surf_written", &[&(out.display())]));
                     ExitCode::SUCCESS
                 }
                 Err(e) => {
-                    println!("{}", textos::tf("write_err", &[&(out.display()), &(e)]));
+                    println_safe!("{}", textos::tf("write_err", &[&(out.display()), &(e)]));
                     ExitCode::from(1)
                 }
             }
@@ -1249,60 +1249,60 @@ pub fn statistics(io: &mut dyn KeyIO, o: &CommonOpts) {
     let entries = match drive_map(&o.log_dir) {
         Ok(v) => v,
         Err(e) => {
-            eprintln!("{}", textos::tf("maps_cant_read", &[&(o.log_dir.display()), &(e)]));
+            eprintln_safe!("{}", textos::tf("maps_cant_read", &[&(o.log_dir.display()), &(e)]));
             return;
         }
     };
     if entries.is_empty() {
-        println!("{}", textos::tf("st_empty", &[&(o.log_dir.display())]));
+        println_safe!("{}", textos::tf("st_empty", &[&(o.log_dir.display())]));
         return;
     }
     for e in &entries {
-        println!();
-        println!("{}", textos::tf("st_unit_title", &[&(e.unit)]));
+        println_safe!();
+        println_safe!("{}", textos::tf("st_unit_title", &[&(e.unit)]));
         // El log registro solo anomalías + bordes S/L. Con L la pasada está
         // cerrada y el span es exacto; sin L (pasada interrumpida) solo se
         // conoce el arranque y las anomalías registradas hasta la pausa.
         if let Some((s, en, closed)) = crate::log::scan_extent(&e.log) {
             if closed {
-                println!("{}", textos::tf("st_scanned", &[&(en - s), &(s), &(en)]));
+                println_safe!("{}", textos::tf("st_scanned", &[&(en - s), &(s), &(en)]));
             } else {
-                println!("{}", textos::tf("st_interrupted", &[&(s), &(en - 1)]));
+                println_safe!("{}", textos::tf("st_interrupted", &[&(s), &(en - 1)]));
             }
-            println!("{}", textos::t("st_legend"));
+            println_safe!("{}", textos::t("st_legend"));
             for chunk in render_map(s, en, &e.log.records).chunks(104) {
-                println!("|{}|", chunk.iter().collect::<String>());
+                println_safe!("|{}|", chunk.iter().collect::<String>());
             }
         }
         let ps = PanelStats::from_records(&e.log.records);
-        println!("{}", textos::tf("st_bad_persistent", &[&(ps.remain_bad)]));
-        println!("{}", textos::tf("st_recovered", &[&(ps.ever_recovered)]));
+        println_safe!("{}", textos::tf("st_bad_persistent", &[&(ps.remain_bad)]));
+        println_safe!("{}", textos::tf("st_recovered", &[&(ps.ever_recovered)]));
         let lento = ps.delays + ps.slow1 + ps.slow2 + ps.slow3;
         if lento > 0 {
-            println!("{}", textos::tf("st_slow", &[&(lento), &(ps.slow1), &(ps.slow2), &(ps.slow3), &(ps.delays)]));
+            println_safe!("{}", textos::tf("st_slow", &[&(lento), &(ps.slow1), &(ps.slow2), &(ps.slow3), &(ps.delays)]));
         }
         if let Some(when) = crate::log::log_created(&e.log.raw_footer) {
-            println!("{}", textos::tf("st_last_pass", &[&(when)]));
+            println_safe!("{}", textos::tf("st_last_pass", &[&(when)]));
         }
     }
     // los checkpoints pendientes también se ven aquí, para que
     // el usuario sepa en qué unidad hay una pasada interrumpida que reanudar.
     let pend = list_pending(&o.log_dir);
     if !pend.is_empty() {
-        println!();
-        println!("{}", textos::t("st_interrupted_head"));
+        println_safe!();
+        println_safe!("{}", textos::t("st_interrupted_head"));
         for (unit, cp) in &pend {
-            println!("{}", textos::tf("st_unit_cp", &[&(unit), &(resume_note(cp))]));
+            println_safe!("{}", textos::tf("st_unit_cp", &[&(unit), &(resume_note(cp))]));
         }
     }
     loop {
-        println!();
-        println!("{}", textos::t("st_opt1"));
-        println!("{}", textos::t("st_opt2"));
-        println!("{}", textos::t("st_opt3"));
-        println!("{}", textos::t("st_opt4"));
-        println!("{}", textos::t("st_opt5"));
-        println!("{}", textos::t("st_opt6"));
+        println_safe!();
+        println_safe!("{}", textos::t("st_opt1"));
+        println_safe!("{}", textos::t("st_opt2"));
+        println_safe!("{}", textos::t("st_opt3"));
+        println_safe!("{}", textos::t("st_opt4"));
+        println_safe!("{}", textos::t("st_opt5"));
+        println_safe!("{}", textos::t("st_opt6"));
         let choice = match ask(io, &textos::t("st_prompt")) {
             Some(c) => c,
             None => return,
@@ -1323,7 +1323,7 @@ pub fn statistics(io: &mut dyn KeyIO, o: &CommonOpts) {
                 if ok {
                     for e in &entries {
                         if let Err(err) = fs::remove_file(&e.path) {
-                            eprintln!("{}", textos::tf("st_del_err", &[&(e.path.display()), &(err)]));
+                            eprintln_safe!("{}", textos::tf("st_del_err", &[&(e.path.display()), &(err)]));
                         }
                     }
                     // Un checkpoint sin su log parcial no tiene sentido: la
@@ -1331,12 +1331,12 @@ pub fn statistics(io: &mut dyn KeyIO, o: &CommonOpts) {
                     for (unit, _) in list_pending(&o.log_dir) {
                         Checkpoint::remove(&state_path(&o.log_dir, unit));
                     }
-                    println!("{}", textos::t("st_deleted"));
+                    println_safe!("{}", textos::t("st_deleted"));
                     return;
                 }
             }
             "6" => return,
-            _ => println!("{}", textos::t("st_bad_choice")),
+            _ => println_safe!("{}", textos::t("st_bad_choice")),
         }
     }
 }
@@ -1346,13 +1346,13 @@ fn list_flag(entries: &[MapEntry], flags: &[Flag]) {
         let mut n = 0usize;
         for r in &e.log.records {
             if flags.contains(&r.flag) {
-                println!("{}", textos::tf("st_unit_row", &[&(e.unit), &(r.render_line())]));
+                println_safe!("{}", textos::tf("st_unit_row", &[&(e.unit), &(r.render_line())]));
                 n += 1;
             }
         }
         if n == 0 {
             let letters: String = flags.iter().map(|f| f.char()).collect();
-            println!("{}", textos::tf("st_unit_none", &[&(e.unit), &(letters)]));
+            println_safe!("{}", textos::tf("st_unit_none", &[&(e.unit), &(letters)]));
         }
     }
 }
@@ -1977,7 +1977,7 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                                     state.objetivo = state.objetivos.len() - 1;
                                     break;
                                 }
-                                None => println!("{}", textos::tf("rt_bad_unit", &[&(line)])),
+                                None => println_safe!("{}", textos::tf("rt_bad_unit", &[&(line)])),
                             }
                         }
                         None => return ExitCode::SUCCESS,
@@ -2022,7 +2022,7 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                                 break;
                             }
                             None => {
-                                eprintln!("{}", textos::tf("rt_bad_unit", &[&(line)]));
+                                eprintln_safe!("{}", textos::tf("rt_bad_unit", &[&(line)]));
                             }
                         }
                     }
@@ -2084,7 +2084,7 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                                     Some(t) => {
                                         view.with_plain(&mut |_v| try_change_target(&mut o, &mut ctx, t.clone()))
                                     }
-                                    None => println!("{}", textos::tf("rt_bad_unit", &[&(line)])),
+                                    None => println_safe!("{}", textos::tf("rt_bad_unit", &[&(line)])),
                                 }
                             }
                         }
@@ -2117,7 +2117,7 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                     return ExitCode::SUCCESS;
                 }
                 if tr == Transition::Nada && key != Key::Enter && key != Key::Resize {
-                    println!("{}", textos::t("rt_bad_option"));
+                    println_safe!("{}", textos::t("rt_bad_option"));
                 }
             }
             Screen::Group(g) => {
@@ -2133,7 +2133,7 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                     return ExitCode::SUCCESS;
                 }
                 if tr == Transition::Nada && key != Key::Enter && key != Key::Resize {
-                    println!("{}", textos::t("rt_bad_option"));
+                    println_safe!("{}", textos::t("rt_bad_option"));
                 }
             }
             Screen::Launch(a) => {
@@ -2160,7 +2160,7 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                             Transition::Ejecutar(a2) => view.with_plain(&mut |v| {
                                 launch_action(io, v, &mut o, &mut ctx, &mut state, a2, &mut ultimo)
                             }),
-                            _ => println!("{}", textos::t("rt_no_confirm")),
+                            _ => println_safe!("{}", textos::t("rt_no_confirm")),
                         }
                     }
                     Transition::PedirSobreescritura(_) => {
@@ -2203,7 +2203,7 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                     }
                 }
                 if tr == Transition::Nada && key != Key::Enter && key != Key::Resize {
-                    println!("{}", textos::t("rt_bad_option"));
+                    println_safe!("{}", textos::t("rt_bad_option"));
                 }
             }
             Screen::Ajuste => {
@@ -2508,7 +2508,7 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
             }
             Screen::Estado => {
                 view.with_plain(&mut |_v| {
-                    println!("{}", objective_bar(&ctx));
+                    println_safe!("{}", objective_bar(&ctx));
                     statistics(io, &o);
                     pause_view(io);
                 });
@@ -2516,7 +2516,7 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
             }
             Screen::DriveMap => {
                 view.with_plain(&mut |_v| {
-                    println!("{}", objective_bar(&ctx));
+                    println_safe!("{}", objective_bar(&ctx));
                     statistics(io, &o);
                     pause_view(io);
                 });
@@ -2619,7 +2619,7 @@ fn launch_action(
             // afirmar que no queda nada pendiente.
             let maestro_con_islas = maestro_pendiente(state.ventana.as_ref());
             if maestro_con_islas {
-                println!("{}", textos::t("rt_master_still"));
+                println_safe!("{}", textos::t("rt_master_still"));
             }
             state.fin_pasada(ctx.pending.is_some() || maestro_con_islas);
         }
@@ -2643,7 +2643,7 @@ pub fn maestro_pendiente(ventana: Option<&VentanaIslotes>) -> bool {
 fn try_change_target(o: &mut CommonOpts, ctx: &mut Ctx, t: Objective) {
     match open_ctx(o, &t) {
         Ok(new) => *ctx = new,
-        Err(_) => println!("{}", textos::t("rt_target_kept")),
+        Err(_) => println_safe!("{}", textos::t("rt_target_kept")),
     }
 }
 

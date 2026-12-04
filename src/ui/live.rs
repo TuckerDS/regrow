@@ -14,13 +14,21 @@ use std::io::{self, Write};
 use std::process::ExitCode;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::Duration;
 
 use crossterm::cursor::MoveTo;
 use crossterm::event::{DisableMouseCapture, EnableMouseCapture};
 use crossterm::terminal::{
-    disable_raw_mode, enable_raw_mode, Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen,
+    Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen,
 };
 use crossterm::{execute, queue};
+
+use crate::ui::vigia::{self, Bomba};
+
+/// Cadencia de la espera viva con la vigía (T31, RF-13): el paso de bombeo
+/// del lazo de lectura. Una tecla despierta el poll del fd al instante; la
+/// cadencia solo acota cuánto espera antes de decir «quieto, sigo esperando».
+const LECTURA_CADENCIA: Duration = Duration::from_millis(100);
 
 use crate::menucore::app::{from_mouse, PasadaVista, FrameLayout, Key, MouseTap};
 use crate::menucore::render_text::{key_from_line, prompt_gap, KeyIO, View};
@@ -53,19 +61,19 @@ pub fn degradado() -> bool {
 pub(crate) fn bajar_a_plano_hot() {
     let _ = execute!(io::stdout(), DisableMouseCapture);
     let _ = execute!(io::stdout(), LeaveAlternateScreen);
-    let _ = disable_raw_mode();
+    let _ = vigia::raw_off();
     let _ = io::stdout().flush();
     PLANO.store(true, Ordering::SeqCst);
     DEGRADADO.store(true, Ordering::SeqCst);
     if !AVISO_DEGRADADO.swap(true, Ordering::SeqCst) {
-        println!("{}", crate::textos::t("degrade_notice"));
+        let _ = writeln!(io::stdout(), "{}", crate::textos::t("degrade_notice"));
     }
 }
 
 /// T35 (RF-12): recuperación al volver el tamaño mínimo — subir a la pantalla
 /// viva (espejo del guard::enter). Quien llama repinta acto seguido.
 pub(crate) fn subir_a_vivo() {
-    let _ = enable_raw_mode();
+    let _ = vigia::raw_on();
     let _ = execute!(io::stdout(), EnterAlternateScreen);
     // espejo del guard::enter: la sesión viva captura el ratón de nuevo
     let _ = execute!(io::stdout(), EnableMouseCapture);
@@ -83,6 +91,9 @@ pub fn plano() -> bool {
 }
 
 pub fn run(o: &CommonOpts) -> ExitCode {
+    // T31 (RF-13): el relevo antes que nada — crossterm jamás debe ver el fd
+    // real; así una terminal caída no puede dejarlo girando sobre él.
+    vigia::instalar();
     let mut s = Live::new();
     crate::menucore::render_text::run_with(&mut s.keys, &mut s.screen, o)
 }
@@ -124,9 +135,12 @@ impl KeyReader {
         }
         self.draw_prompt(prompt, "")?;
         loop {
-            let ev = match crossterm::event::read() {
-                Ok(ev) => ev,
-                Err(_) => return None, // terminal cerrada: como EOF en texto
+            let ev = match vigia::siguiente(LECTURA_CADENCIA) {
+                Bomba::Evento(ev) => ev,
+                Bomba::Vivo => continue,
+                // T31 (RF-13): terminal caída — igual que EOF en texto; la
+                // detección es propia, jamás un read ciego sobre el fd muerto.
+                Bomba::Muerta => return None,
             };
             if matches!(ev, crossterm::event::Event::Resize { .. }) {
                 // T35 (RF-12): el resize no es una tecla del operador: viaja
@@ -167,9 +181,10 @@ impl KeyReader {
         let mut buf = String::new();
         loop {
             self.draw_prompt(prompt, &buf)?;
-            let ev = match crossterm::event::read() {
-                Ok(ev) => ev,
-                Err(_) => return None,
+            let ev = match vigia::siguiente(LECTURA_CADENCIA) {
+                Bomba::Evento(ev) => ev,
+                Bomba::Vivo => continue,
+                Bomba::Muerta => return None, // terminal caída: como EOF (RF-13)
             };
             if matches!(ev, crossterm::event::Event::Resize { .. }) {
                 // T35 (RF-12): la fila del prompt se redibuja al nuevo tamaño;
@@ -204,7 +219,7 @@ impl KeyReader {
 
     /// Dibuja el prompt en la fila reservada bajo el frame.
     fn draw_prompt(&mut self, prompt: &str, buf: &str) -> Option<()> {
-        let (_, h) = crossterm::terminal::size().ok()?;
+        let (_, h) = vigia::size().ok()?;
         let mut out = io::stdout();
         queue!(out, MoveTo(0, h.saturating_sub(1)), Clear(ClearType::UntilNewLine)).ok()?;
         queue!(out, crossterm::style::Print(format!("{}{}", prompt_gap(prompt), buf))).ok()?;
@@ -220,17 +235,15 @@ impl KeyReader {
     /// por los bytes con crossterm y cocía Enter de regalo — la pregunta del
     /// sector se colgaba esperando una tecla que ya había sido tragada.
     fn read_line_plain(&mut self, prompt: &str) -> Option<String> {
-        print!("{}", prompt_gap(prompt));
+        let _ = write!(io::stdout(), "{}", prompt_gap(prompt));
         let _ = io::stdout().flush();
         let mut buf = String::new();
         loop {
             use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
-            if !crossterm::event::poll(std::time::Duration::from_millis(250)).unwrap_or(false) {
-                continue;
-            }
-            let ev = match crossterm::event::read() {
-                Ok(ev) => ev,
-                Err(_) => return None, // terminal cerrada: como EOF en texto
+            let ev = match vigia::siguiente(Duration::from_millis(250)) {
+                Bomba::Evento(ev) => ev,
+                Bomba::Vivo => continue,
+                Bomba::Muerta => return None, // terminal caída: como EOF (RF-13)
             };
             if let Event::Key(k) = ev {
                 if k.kind != KeyEventKind::Press {
@@ -294,7 +307,7 @@ impl View for ScreenPainter {
         {
             panic!("REGROW-PANIC-SMOKE");
         }
-        let (w, h) = crossterm::terminal::size().unwrap_or((80, 24));
+        let (w, h) = vigia::size().unwrap_or((80, 24));
         // T35 (RF-12): la puerta viva medida EN CALIENTE en cada trazo. Bajo
         // el mínimo: bajada limpia y líneas planas sin frame (semántica 0.7.0,
         // avisada por RF-2); si el tamaño vuelve, se recupera el panel vivo.
@@ -304,7 +317,7 @@ impl View for ScreenPainter {
             }
             *self.layout.borrow_mut() = FrameLayout { body: lines.to_vec(), body_top: 0 };
             for l in lines {
-                println!("{l}");
+                let _ = writeln!(io::stdout(), "{l}");
             }
             return;
         }
@@ -346,7 +359,7 @@ impl View for ScreenPainter {
         // orden del guard (RF-7): soltar ratón → salir de alt-screen → salir de raw
         let _ = execute!(io::stdout(), DisableMouseCapture);
         let _ = execute!(io::stdout(), LeaveAlternateScreen);
-        let _ = disable_raw_mode();
+        let _ = vigia::raw_off();
         PLANO.store(true, Ordering::SeqCst);
         f(self);
         let _ = io::stdout().flush();
@@ -378,9 +391,13 @@ impl View for ScreenPainter {
         // bajar para las notas: mismo ritual que with_plain (ratón primero)
         let _ = execute!(io::stdout(), DisableMouseCapture);
         let _ = execute!(io::stdout(), LeaveAlternateScreen);
-        let _ = disable_raw_mode();
+        let _ = vigia::raw_off();
+        // T31 (RF-13): escritura TOLERANTE a la escritura fallida — con la
+        // terminal caída el fd 1 murió con ella y un `println!` normal
+        // entraría en pánico (exit 101); aquí la nota simplemente no llega,
+        // que es lo honesto: el registro completo ya vive en el log.
         for l in &vista.notas {
-            println!("{l}");
+            let _ = writeln!(io::stdout(), "{l}");
         }
         let _ = io::stdout().flush();
         // Si quien llama está dentro de una sección plana, ESA sección es la que
@@ -403,8 +420,8 @@ impl View for ScreenPainter {
         }
         self.show_screen(title, lines);
         loop {
-            match crossterm::event::read() {
-                Ok(ev) => {
+            match vigia::siguiente(LECTURA_CADENCIA) {
+                Bomba::Evento(ev) => {
                     if matches!(ev, crossterm::event::Event::Resize { .. }) {
                         // T35 (RF-12): el cierre queda bloqueado esperando la
                         // tecla; un resize lo repinta (bajada o recuperación
@@ -416,8 +433,9 @@ impl View for ScreenPainter {
                         return Some(k);
                     }
                 }
-                // terminal cerrada: como EOF en texto
-                Err(_) => return None,
+                Bomba::Vivo => continue,
+                // T31 (RF-13): terminal caída — como EOF en texto
+                Bomba::Muerta => return None,
             }
         }
     }

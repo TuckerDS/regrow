@@ -141,7 +141,7 @@ fn extract_run(ctx: &RunCtx, interrupt: &dyn Fn() -> bool) -> ExitCode {
                 if ctx.carve == crate::carve::CarveMode::Off {
                     return rec_err(textos::tf("rec_no_fs", &[&(ntfs_err), &(fat_err)]));
                 }
-                eprintln!("{}", textos::tf("rec_degrade", &[&(ntfs_err), &(fat_err)]));
+                eprintln_safe!("{}", textos::tf("rec_degrade", &[&(ntfs_err), &(fat_err)]));
                 sin_fs = true;
                 false
             }
@@ -163,10 +163,10 @@ fn extract_run(ctx: &RunCtx, interrupt: &dyn Fn() -> bool) -> ExitCode {
                 };
                 let (s, warns) = crate::carve::parse_sigs(&text);
                 for w in warns {
-                    eprintln!("{}", textos::tf("rec_bad_sig", &[&(w)]));
+                    eprintln_safe!("{}", textos::tf("rec_bad_sig", &[&(w)]));
                 }
                 if s.is_empty() {
-                    eprintln!("{}", textos::t("rec_no_sigs"));
+                    eprintln_safe!("{}", textos::t("rec_no_sigs"));
                 }
                 s
             }
@@ -191,7 +191,7 @@ fn extract_run(ctx: &RunCtx, interrupt: &dyn Fn() -> bool) -> ExitCode {
         let _ = d.sync_all();
     }
     if aborted {
-        eprintln!("{}", textos::t("rec_clean"));
+        eprintln_safe!("{}", textos::t("rec_clean"));
     }
     ExitCode::SUCCESS
 }
@@ -328,9 +328,9 @@ fn extract_guided(
             ..Default::default()
         });
     }
-    println!("{}", textos::tf("rec_inv_ntfs", &[&(w.entries.len()), &(dirs), &(extraidos), &(completos), &(huecos), &(pospuestos)]));
+    println_safe!("{}", textos::tf("rec_inv_ntfs", &[&(w.entries.len()), &(dirs), &(extraidos), &(completos), &(huecos), &(pospuestos)]));
     if w.truncated {
-        eprintln!("{}", textos::tf("rec_truncated", &[&(w.entries.len())]));
+        eprintln_safe!("{}", textos::tf("rec_truncated", &[&(w.entries.len())]));
     }
     Ok(aborted)
 }
@@ -509,9 +509,9 @@ fn extract_fat(
             ..Default::default()
         });
     }
-    println!("{}", textos::tf("rec_inv_fat32", &[&(w.entries.len()), &(dirs), &(extraidos), &(completos), &(huecos), &(pospuestos), &(w.chain_warnings)]));
+    println_safe!("{}", textos::tf("rec_inv_fat32", &[&(w.entries.len()), &(dirs), &(extraidos), &(completos), &(huecos), &(pospuestos), &(w.chain_warnings)]));
     if w.truncated {
-        eprintln!("{}", textos::tf("rec_truncated", &[&(w.entries.len())]));
+        eprintln_safe!("{}", textos::tf("rec_truncated", &[&(w.entries.len())]));
     }
     Ok(aborted)
 }
@@ -656,7 +656,7 @@ fn extract_carved(
         for &(rs, rl) in ranges {
             if rs >= map.sector_count || rl == 0 {
                 avisos += 1;
-                eprintln!("{}", textos::tf("rec_range_out", &[&(rs), &(rs.saturating_add(rl))]));
+                eprintln_safe!("{}", textos::tf("rec_range_out", &[&(rs), &(rs.saturating_add(rl))]));
                 continue;
             }
             let from = rs.saturating_mul(512);
@@ -677,7 +677,7 @@ fn extract_carved(
                 Ok(hits) => tallados.extend(crate::carve::resolve_objects(sigs, &hits, to)),
                 Err(e) => {
                     avisos += 1;
-                    eprintln!("{}", textos::tf("rec_range_unscan", &[&(rs), &(rs + rl), &(e)]));
+                    eprintln_safe!("{}", textos::tf("rec_range_unscan", &[&(rs), &(rs + rl), &(e)]));
                 }
             }
         }
@@ -827,7 +827,7 @@ fn extract_carved(
             completos += 1;
         }
     }
-    println!("{}", textos::tf("rec_carve_done", &[&(ok), &(completos), &(avisos)]));
+    println_safe!("{}", textos::tf("rec_carve_done", &[&(ok), &(completos), &(avisos)]));
     Ok(())
 }
 
@@ -1198,12 +1198,12 @@ fn parse_region(s: &str) -> Result<Vec<(u64, u64)>, String> {
 }
 
 fn usage_recover() -> ExitCode {
-    eprintln!("{}", textos::t("rec_usage"));
+    eprintln_safe!("{}", textos::t("rec_usage"));
     ExitCode::from(2)
 }
 
 fn rec_err(msg: String) -> ExitCode {
-    eprintln!("{msg}");
+    eprintln_safe!("{msg}");
     ExitCode::from(2)
 }
 

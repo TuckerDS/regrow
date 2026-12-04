@@ -1276,7 +1276,7 @@ impl SectorSource for PartitionView<'_> {
 }
 
 fn fs_err(msg: String) -> ExitCode {
-    eprintln!("{msg}");
+    eprintln_safe!("{msg}");
     ExitCode::from(2)
 }
 
@@ -1890,7 +1890,7 @@ pub fn write_report_runs(w: &MftWalk, layout: &NtfsBpb, map: &MapFile, out: &mut
 // --------------------------------------------------------------------- CLI -----
 
 fn fs_usage() -> ExitCode {
-    eprintln!("{}", textos::t("fs_usage"));
+    eprintln_safe!("{}", textos::t("fs_usage"));
     ExitCode::from(2)
 }
 
@@ -2174,14 +2174,14 @@ fn cmd_status(a: &FsArgs) -> ExitCode {
     match fs_report_lines(&label, &mut *src, map.as_ref(), a.partition) {
         Ok(lines) => {
             for line in lines {
-                println!("{line}");
+                println_safe!("{line}");
             }
             ExitCode::SUCCESS
         }
         Err((lines, e)) => {
             // Como antes: lo ya dicho sale por stdout y el error por stderr.
             for line in lines {
-                println!("{line}");
+                println_safe!("{line}");
             }
             fs_err(e)
         }
@@ -2198,7 +2198,7 @@ pub(crate) fn ntfs_layout_for(src: &mut dyn SectorSource) -> Result<NtfsBpb, Str
     }
     locate_mft_by_scan(src)
         .map(|(l, note)| {
-            eprintln!("{}", textos::tf("fs_bpb_warn", &[&(note)]));
+            eprintln_safe!("{}", textos::tf("fs_bpb_warn", &[&(note)]));
             l
         })
         .ok_or_else(|| textos::t("fs_bpb_no_mft"))
@@ -2316,7 +2316,7 @@ fn cmd_ls(a: &FsArgs) -> ExitCode {
     let Some(root) = root_index(&w) else {
         return fs_err(textos::t("fs_no_root_dir"));
     };
-    println!("{}", textos::tf("fs_mft_line", &[&(label), &(w.mft_start), &(w.mft_sectors), &(w.records_scanned), &(w.records_bad)]));
+    println_safe!("{}", textos::tf("fs_mft_line", &[&(label), &(w.mft_start), &(w.mft_sectors), &(w.records_scanned), &(w.records_bad)]));
     let Some(target) = resolve_path(&w, &ch, root, &a.path) else {
         return fs_err(textos::tf("fs_path_not_found", &[&(a.path)]));
     };
@@ -2331,7 +2331,7 @@ fn cmd_ls(a: &FsArgs) -> ExitCode {
             return;
         }
         let e = &w.entries[idx];
-        println!(
+        println_safe!(
             "{}{}{:<44} {:<10}{}{}{}",
             "  ".repeat(depth),
             if e.is_directory { "[d] " } else { "    " },
@@ -2350,7 +2350,7 @@ fn cmd_ls(a: &FsArgs) -> ExitCode {
     let mut seen = std::collections::HashSet::new();
     print_tree(&w, &ch, target, 0, &mut seen);
     if w.truncated {
-        eprintln!("{}", textos::tf("rec_truncated", &[&(w.entries.len())]));
+        eprintln_safe!("{}", textos::tf("rec_truncated", &[&(w.entries.len())]));
     }
     ExitCode::SUCCESS
 }
@@ -2564,7 +2564,7 @@ fn cmd_report(a: &FsArgs) -> ExitCode {
                     if buf.flush().is_err() {
                         return fs_err(textos::t("fs_report_close_err"));
                     }
-                    eprintln!("{}", textos::tf("fs_report_done", &[&(p.display()), &(w.records_scanned), &(w.entries.len())]));
+                    eprintln_safe!("{}", textos::tf("fs_report_done", &[&(p.display()), &(w.records_scanned), &(w.entries.len())]));
                     ExitCode::SUCCESS
                 }
                 Err(e) => fs_err(textos::tf("fs_report_write_err", &[&(e)])),

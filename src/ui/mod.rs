@@ -13,6 +13,7 @@ pub mod keys;
 pub mod layout;
 pub mod live;
 pub mod runpanel;
+pub mod vigia;
 
 /// Dimensiones mínimas para la interfaz viva (RNF-4).
 pub const MIN_ANCHO: u16 = 80;
@@ -64,7 +65,7 @@ pub fn menu_entry(o: &crate::CommonOpts) -> ExitCode {
     });
     if !terminal_capaz(stdin_tty, stdout_tty, term.as_deref(), size) {
         // aviso de una línea y semántica 0.7.0 (RF-2 / RNF-4)
-        println!("{}", crate::textos::t("degrade_notice"));
+        println_safe!("{}", crate::textos::t("degrade_notice"));
         return crate::menucore::render_text::run(o);
     }
     let _guard = guard::TermGuard::enter();

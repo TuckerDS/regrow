@@ -17,7 +17,9 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
+
+use super::vigia::{self, Bomba};
 
 use crate::engine::{Cell, EngineStats, GRID_CELLS};
 use crate::textos;
@@ -378,6 +380,9 @@ pub fn run_pass(
     // T35 (RF-12): en modo plano (bajo el mínimo vivo) el bloque completo se
     // imprime al cambiar de vista o de tamaño; después solo la fila de avance.
     let mut prev_plano: Option<(u8, u16, u16)> = None;
+    // T31 (RF-13): la vigía avisó de la caída: la pasada ya está abortada por
+    // la puerta de ESC; solo aguardamos al motor sin pintar sobre el vacío.
+    let mut terminal_muerta = false;
     loop {
         // 1) drenar todo lo que la pasada haya dicho (nunca al revés: el
         //     render no puede hacer esperar al motor)
@@ -392,7 +397,7 @@ pub fn run_pass(
         }
         // 2) pintar la pantalla que corresponda, con las medidas REALES del
         //    cuerpo del frame (el frame se limita a ANCHO_MAX columnas)
-        let (w, h) = crossterm::terminal::size().unwrap_or((80, 24));
+        let (w, h) = vigia::size().unwrap_or((80, 24));
         let cuerpo = layout::filas_cuerpo(h);
         let usable = (w as usize).clamp(24, layout::ANCHO_MAX).saturating_sub(3);
         let el = t0.elapsed();
@@ -410,10 +415,38 @@ pub fn run_pass(
                 stats_lines(&est, cuerpo, usable, rango),
             ),
         };
-        pinta_o_degrada((&titulo, &lines), w, h, &vista, &est, rango, &mut prev_plano);
-        // 3) teclas y cadencia: poll con timeout ⇒ refresco ≤ PANEL_REFRESCO_MS
-        if event::poll(cadencia).unwrap_or(false) {
-            if let Ok(Event::Key(k)) = event::read() {
+        if !terminal_muerta {
+            pinta_o_degrada((&titulo, &lines), w, h, &vista, &est, rango, &mut prev_plano);
+        }
+        // 3) teclas y cadencia: la vigía (T31, RF-13) espera con cadencia
+        //    acotada y mide el fd real por su cuenta: terminal caído ⇒ la
+        //    pasada se aborta por la misma puerta que ESC (checkpoint), y
+        //    jamás un read ciego gira sobre un fd muerto.
+        if terminal_muerta {
+            // caída ya abortada por la puerta de ESC: solo aguardamos al
+            // motor con la cadencia de costumbre, sin pintar al vacío
+            std::thread::sleep(cadencia);
+        } else {
+            let k = match vigia::siguiente(cadencia) {
+                Bomba::Evento(Event::Key(k)) => Some(k),
+                // mouse/resize: el panel los ignora — el tamaño se remide
+                // en cada vuelta y el avance se repinta solo
+                Bomba::Evento(_) => None,
+                Bomba::Vivo => None, // tick de cadencia: refresco a su tiempo
+                Bomba::Muerta => {
+                    terminal_muerta = true;
+                    detener(
+                        &mut est,
+                        &mut vista,
+                        &mut post,
+                        &pause,
+                        &cancel,
+                        PostPasada::Abortada,
+                    );
+                    None
+                }
+            };
+            if let Some(k) = k {
                 if k.kind != KeyEventKind::Press {
                     continue;
                 }
@@ -569,9 +602,11 @@ fn pinta_o_degrada(
     }
     let llave = (vista_tag(vista), w, h);
     if *prev_plano != Some(llave) {
-        println!("{titulo}");
+        // T31 (RF-13): escritura tolerante — con la terminal caída el fd 1
+        // murió con ella; jamás un pánico de `println!` sobre un fd muerto.
+        let _ = writeln!(std::io::stdout(), "{titulo}");
         for l in lines {
-            println!("{l}");
+            let _ = writeln!(std::io::stdout(), "{l}");
         }
         *prev_plano = Some(llave);
     } else if matches!(vista, Vista::Ejecucion) {

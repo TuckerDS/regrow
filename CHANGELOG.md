@@ -61,6 +61,18 @@ y el versionado sigue [Semantic Versioning](https://semver.org/lang/es/).
 
 ### Fixed
 
+- La interfaz viva sobrevive a la terminal caída: si la ventana o la sesión
+  SSH muere mientras el programa sigue vivo (el fd del terminal queda
+  «leyente» para siempre), la interfaz ya no se queda girando sobre él ni
+  quemando CPU — lo detecta por su cuenta con una espera acotada y sale
+  limpio, con el checkpoint de la pasada intacto igual que con ESC o Ctrl+C.
+  En plena pasada, la caída aborta por la misma puerta; en el menú, la salida
+  es inmediata. La detección y el reenvío de teclas viajan por un relevo con
+  pseudo-terminal propio; el fd del usuario jamás se mueve de fd 0 mientras
+  dura la sesión.
+- Las notas del motor y del panel durante una pasada ya no pueden entrar en
+  pánico si la terminal muere a mitad (escriben tolerando el fallo: el
+  registro completo vive en el log de todos modos).
 - El arranque sin argumentos equivale por fin a `regrow menu`: consulta la
   capacidad de la terminal y en una terminal capable abre la interfaz viva
   (antes degradaba siempre a texto). El selector de unidad re-pregunta si la

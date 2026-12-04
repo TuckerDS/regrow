@@ -19,7 +19,7 @@ use std::io::Write;
 pub const ESC: u8 = 0x1b;
 
 #[cfg(unix)]
-mod ffi {
+pub(crate) mod ffi {
     use std::os::raw::{c_int, c_void};
 
     /// Búfer opaco para struct termios: 256 B cubre con holgura el término
@@ -80,6 +80,18 @@ pub const fn _ior(group: u8, nr: u8, size: u64) -> u64 {
 pub const TIOCGWINSZ: u64 = _io(b'T', 0x13);
 #[cfg(all(unix, not(target_os = "linux")))]
 pub const TIOCGWINSZ: u64 = _ior(b't', 104, 8); // sizeof(winsize) = 4×u16
+
+/// BSD/Darwin `_IOW(group, nr, size)`: IOC_IN=2<<30, grupo<<8, tamaño<<16.
+pub const fn _iow(group: u8, nr: u8, size: u64) -> u64 {
+    (2u64 << 30) | (size << 16) | (group as u64) << 8 | nr as u64
+}
+
+/// Petición TIOCSWINSZ (espejo del tamaño al slave del relevo, T31). Linux
+/// `_IO('T', 0x14)`; BSD/Darwin `_IOW('t', 105, struct winsize)`.
+#[cfg(target_os = "linux")]
+pub const TIOCSWINSZ: u64 = _io(b'T', 0x14);
+#[cfg(all(unix, not(target_os = "linux")))]
+pub const TIOCSWINSZ: u64 = _iow(b't', 105, 8);
 
 /// Ancho real de la terminal en columnas; 0 si no se puede averiguar.
 pub fn term_cols() -> usize {

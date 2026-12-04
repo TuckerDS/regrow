@@ -215,7 +215,7 @@ pub fn smart_lines(info: &SmartInfo, device: &str) -> Vec<String> {
 /// Imprime el estado SMART completo (subcomando `smart`).
 pub fn print_status(info: &SmartInfo, device: &str) {
     for line in smart_lines(info, device) {
-        println!("{line}");
+        println_safe!("{line}");
     }
 }
 
@@ -301,7 +301,7 @@ impl HealthMonitor for TemperatureGuard {
                 if temp <= self.max_c {
                     return MonitorAction::Continue;
                 }
-                println!("{}", crate::textos::tf("temp_pause", &[&(temp), &(self.max_c), &(note)]));
+                println_safe!("{}", crate::textos::tf("temp_pause", &[&(temp), &(self.max_c), &(note)]));
                 let t0 = std::time::Instant::now();
                 loop {
                     thread::sleep(Duration::from_secs(self.poll_secs));
@@ -310,7 +310,7 @@ impl HealthMonitor for TemperatureGuard {
                             self.last = Some(si2.clone());
                             if let Some(t) = si2.temperature_c {
                                 if t <= self.max_c.saturating_sub(self.hysteresis) {
-                                    println!("{}", crate::textos::tf("temp_recovered", &[&(t)]));
+                                    println_safe!("{}", crate::textos::tf("temp_recovered", &[&(t)]));
                                     return MonitorAction::Continue;
                                 }
                             }
@@ -318,7 +318,7 @@ impl HealthMonitor for TemperatureGuard {
                         Err(_) => return MonitorAction::Continue, // fallo de sondeo: no bloquear
                     }
                     if t0.elapsed() > self.max_wait {
-                        println!("{}", crate::textos::tf("temp_abort", &[&(self.max_c), &(self.max_wait.as_secs() / 60)]));
+                        println_safe!("{}", crate::textos::tf("temp_abort", &[&(self.max_c), &(self.max_wait.as_secs() / 60)]));
                         return MonitorAction::Abort;
                     }
                 }
@@ -445,10 +445,10 @@ pub fn selftest_abort(dev: &Path) -> std::io::Result<bool> {
 /// Imprime el registro de self-tests con lectura humana del último.
 pub fn print_selftests(entries: &[SelfTestEntry], device: &str) {
     if entries.is_empty() {
-        println!("{}", crate::textos::tf("selftest_none", &[&(device)]));
+        println_safe!("{}", crate::textos::tf("selftest_none", &[&(device)]));
         return;
     }
-    println!("{}", crate::textos::tf("selftest_log_header", &[&(device)]));
+    println_safe!("{}", crate::textos::tf("selftest_log_header", &[&(device)]));
     for e in entries {
         let rem = e
             .remaining_pct
@@ -458,7 +458,7 @@ pub fn print_selftests(entries: &[SelfTestEntry], device: &str) {
             .first_error_lba
             .map(|l| crate::textos::tf("selftest_first_err", &[&(l)]))
             .unwrap_or_default();
-        println!("{}", crate::textos::tf("selftest_row", &[&(e.num), &(e.desc), &(e.status), &(rem), &(e.lifetime_h.map(|h| h.to_string()).unwrap_or_else(|| "?".into())), &(lba)]));
+        println_safe!("{}", crate::textos::tf("selftest_row", &[&(e.num), &(e.desc), &(e.status), &(rem), &(e.lifetime_h.map(|h| h.to_string()).unwrap_or_else(|| "?".into())), &(lba)]));
     }
     let last = &entries[0];
     let msg = if last.status.starts_with("Completed") {
@@ -470,7 +470,7 @@ pub fn print_selftests(entries: &[SelfTestEntry], device: &str) {
     } else {
         textos::t("selftest_failed_note")
     };
-    println!("{}", crate::textos::tf("selftest_reading", &[&(msg)]));
+    println_safe!("{}", crate::textos::tf("selftest_reading", &[&(msg)]));
 }
 
 #[cfg(test)]

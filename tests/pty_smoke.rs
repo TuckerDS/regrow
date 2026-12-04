@@ -18,6 +18,9 @@
 //!   5. resize en caliente (T35, RF-12) ⇒ repinta sin tecla, degrada a plano
 //!      SIN restos bajo el mínimo y recupera el panel vivo al agrandar
 //!      (el defecto que destapó el campo A7 2026-12-04).
+//!   6. terminal caída (T31, RF-13) ⇒ el binario sale limpio en segundos;
+//!      jamás clavado en `read()` sobre el fd muerto (los huérfanos que
+//!      quemaron horas de CPU el 3 y el 4 dic).
 //!
 //! Son `#[ignore]`: necesitan pseudo-terminal y binario de debug. Se
 //! ejecutan a propósito con `cargo test --test pty_smoke -- --ignored`.
@@ -729,6 +732,169 @@ fn el_resize_en_caliente_redibuja() {
         assert_eq!(st.unwrap().code(), Some(0), "salir del menú vivo es un 0 limpio");
         // el engine no sufrió el trayecto: ESC dejó su checkpoint en disco
         assert!(log.join("DISK1.state").exists(), "la pasada abortada debió dejar checkpoint");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+#[ignore = "smoke PTY (T31): terminal caída ⇒ salida limpia, sin bucle ocupado"]
+fn la_terminal_cerrada_saca_del_menu_sin_bucle_ocupado() {
+    // El huérfano del 4 dic (PID 65857, 7 h 35 de CPU al 99,8 %) y los del
+    // 3 dic probaron el defecto desde fuera: cerrada la parte master del
+    // PTY, crossterm `read()` no devuelve evento NI error aprovechable y el
+    // lazo vivo gira al 100 % para siempre. RF-13 promete lo contrario:
+    // espera acotada con detección propia del fd y salida limpia (0).
+    let dir = dir_de("muerta");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("img.raw"), vec![0x55u8; 512]).unwrap();
+    let img = dir.join("img.raw");
+    let log = dir.join("glog");
+
+    unsafe {
+        let (master, slave) = abrir_pty(100, 30);
+        let mut child = lanzar(
+            master,
+            slave,
+            &["menu", img.to_str().unwrap(), "--log-dir", log.to_str().unwrap()],
+            &[],
+        );
+        let mut out: Vec<u8> = Vec::new();
+        let t0 = Instant::now();
+        while t0.elapsed() < Duration::from_secs(8) {
+            drain(master, &mut out);
+            if encontrar(&out, b"\x1b[?1049h").is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(
+            encontrar(&out, b"\x1b[?1049h").is_some(),
+            "el smoke exige el menú vivo bloqueado esperando tecla"
+        );
+        // el estado exacto del huérfano: LAUNCH bloqueado esperando Enter tras
+        // un resize en caliente (Event::Resize ya consumido por la sesión)
+        teclear(master, b"3");
+        std::thread::sleep(Duration::from_millis(600));
+        redimensionar(slave, child.id() as c_int, 90, 28);
+        std::thread::sleep(Duration::from_millis(400));
+
+        // La terminal cae como en el harness que quedó huérfano: el master se
+        // despeja primero (orden numérico de los fds al morir un proceso) y
+        // después el slave. En este orden el kernel NO inyecta un EIO
+        // aprovechable: el slave huérfano devuelve lecturas vacías y
+        // crossterm `read()` entra en bucle ocupado. (Con el orden inverso el
+        // EIO sí llega y la salida es limpia — el caso fácil.)
+        close(master);
+        close(slave);
+
+        let mut st = None;
+        let t1 = Instant::now();
+        while t1.elapsed() < Duration::from_secs(12) {
+            st = child.try_wait().expect("try_wait");
+            if st.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        if st.is_none() {
+            // fase roja: no dejar un zombie girando (el defecto en su propio acto)
+            child.kill().ok();
+        }
+        let st = st.expect(
+            "RF-13: con la terminal caída regrow debe salir por sí solo, no clavarse en read()",
+        );
+        assert_eq!(st.code(), Some(0), "salir con la terminal caída es un 0 limpio");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+#[ignore = "smoke PTY (T31): el par se desarma al morir un tenedor ⇒ sin bucle ocupado"]
+fn la_caida_al_desarmar_el_pty_no_deja_el_binario_girando() {
+    // El modo de muerte del huérfano real (4 dic): los últimos tenedores del
+    // par PTY no cierran de forma ordenada por el dueño, sino que MURIEN con
+    // sus fds abiertos (el harness del smoke que reventó). El kernel despeja
+    // entonces el slave con lecturas vacías infinitas (POLLIN+POLLHUP,
+    // read⇒0), que es exactamente el caso en el que crossterm 0.29 `try_read`
+    // entra en bucle cerrado (Ok(0) sin break) y jamás nos devuelve el Err.
+    // Aquí un `sleep` testigo retiene el par y se muere; regrow debe salir
+    // solo por su propia detección del fd (RF-13), no quedar clavado.
+    let dir = dir_de("desarme");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("img.raw"), vec![0x55u8; 512]).unwrap();
+    let img = dir.join("img.raw");
+    let log = dir.join("glog");
+
+    unsafe {
+        let (master, slave) = abrir_pty(100, 30);
+        let mut child = lanzar(
+            master,
+            slave,
+            &["menu", img.to_str().unwrap(), "--log-dir", log.to_str().unwrap()],
+            &[],
+        );
+        // testigo: retiene el par en fds propios y muere a los 3 s,
+        // despejándolo en pleno desarme (master primero, orden numérico)
+        let mut testigo = Command::new("/bin/sleep")
+            .arg("3")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .pre_exec(move || {
+                if dup2(master, 10) < 0 || dup2(slave, 11) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                close(master);
+                close(slave);
+                Ok(())
+            })
+            .spawn()
+            .expect("el testigo del par");
+
+        let mut out: Vec<u8> = Vec::new();
+        let t0 = Instant::now();
+        while t0.elapsed() < Duration::from_secs(1) {
+            drain(master, &mut out);
+            if encontrar(&out, b"\x1b[?1049h").is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(
+            encontrar(&out, b"\x1b[?1049h").is_some(),
+            "el smoke exige el menú vivo arrancado"
+        );
+        // la coreografía exacta del huérfano: LAUNCH bloqueado + resize
+        teclear(master, b"3");
+        std::thread::sleep(Duration::from_millis(400));
+        redimensionar(slave, child.id() as c_int, 90, 28);
+        std::thread::sleep(Duration::from_millis(300));
+
+        // el padre suelta sus copias: a partir de aquí la vida del par depende
+        // solo del testigo, que se muere sin cerrar nada
+        close(master);
+        close(slave);
+
+        let mut st = None;
+        let t1 = Instant::now();
+        while t1.elapsed() < Duration::from_secs(15) {
+            st = child.try_wait().expect("try_wait");
+            if st.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        if st.is_none() {
+            child.kill().ok(); // fase roja: el defecto no puede quedarse girando
+        }
+        testigo.kill().ok();
+        testigo.wait().ok();
+        let st = st.expect(
+            "RF-13: desarmado el par por la muerte de un tenedor, regrow debe salir solo",
+        );
+        assert_eq!(st.code(), Some(0), "la salida por terminal caída es un 0 limpio");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

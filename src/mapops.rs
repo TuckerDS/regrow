@@ -563,7 +563,7 @@ pub fn min_domain_from_text(text: &str) -> Option<u64> {
 // ----------------------------------------------------------------- CLI -------
 
 fn maps_usage() -> ExitCode {
-    eprintln!("{}", textos::t("maps_usage"));
+    eprintln_safe!("{}", textos::t("maps_usage"));
     ExitCode::from(2)
 }
 
@@ -577,7 +577,7 @@ fn take_out(args: &[String], i: &mut usize) -> Option<PathBuf> {
 }
 
 fn err(msg: String) -> ExitCode {
-    eprintln!("error: {msg}");
+    eprintln_safe!("error: {msg}");
     ExitCode::from(2)
 }
 

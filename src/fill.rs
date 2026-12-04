@@ -277,7 +277,7 @@ pub fn run_fill(
                     Err(ChunkErr::Donor(e)) => {
                         // El donante no lee este bloque: queda pendiente.
                         donor_errors += n as u64;
-                        eprintln!("{}", crate::textos::tf("fill_donor_unreadable", &[&(pos), &(e)]));
+                        eprintln_safe!("{}", crate::textos::tf("fill_donor_unreadable", &[&(pos), &(e)]));
                     }
                     Err(ChunkErr::Fatal(e)) => {
                         // Respaldo o escritura fallida: abortar con el mapa
