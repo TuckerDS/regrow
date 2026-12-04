@@ -2122,6 +2122,11 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
     // Motivo visible del último rechazo en el panel de ajuste: se pinta
     // dentro del frame (un redraw jamás debe borrar un rechazo sin decirlo).
     let mut nota_ajuste: Option<String> = None;
+    // Lo mismo para el tropiezo en ISLOTES (campo D): la lista se repinta en
+    // cada tecleo, así que el aviso viaja con ella en lugar de imprimirse suelto
+    // — y descuenta su fila, para que la página no se corte por encima de lo que
+    // cabe cuando hay un aviso en pantalla.
+    let mut nota_islotes: Option<String> = None;
 
     loop {
         // La ventana derivada de los islotes marcados vive solo el trayecto
@@ -2129,6 +2134,9 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
         // descarta: una ventana no puede sobrevolar hasta otra pasada.
         if !matches!(state.screen, Screen::IslotesVentana | Screen::Launch(_)) {
             state.ventana = None;
+        }
+        if state.screen != Screen::Islotes {
+            nota_islotes = None;
         }
         match state.screen {
             Screen::Objetivo => {
@@ -2479,7 +2487,9 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                         // Enter enmarca la ventana del lanzamiento que sigue;
                         // Esc la descarta antes de que se escriba un solo byte.
                         state.ventana = (key == Key::Enter).then_some(v);
-                        state.next(key);
+                        if matches!(state.next(key), Transition::Salir) {
+                            return ExitCode::SUCCESS;
+                        }
                     }
                     Some(Err(e)) => {
                         view.show_screen(
@@ -2489,7 +2499,9 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                         match io.read_key(&textos::t("esc_back_q")) {
                             Some(k) => {
                                 state.ventana = None;
-                                state.next(k);
+                                if matches!(state.next(k), Transition::Salir) {
+                                    return ExitCode::SUCCESS;
+                                }
                             }
                             None => return ExitCode::SUCCESS,
                         }
@@ -2506,7 +2518,9 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                         match io.read_key(&textos::t("esc_back_q")) {
                             Some(k) => {
                                 state.ventana = None;
-                                state.next(k);
+                                if matches!(state.next(k), Transition::Salir) {
+                                    return ExitCode::SUCCESS;
+                                }
                             }
                             None => return ExitCode::SUCCESS,
                         }
@@ -2559,6 +2573,9 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                         if let Some(m) = &heredado {
                             acompañantes.push(textos::tf("rt_map_adopted", &[&(m.display())]));
                         }
+                        if let Some(nn) = &nota_islotes {
+                            acompañantes.push(nn.clone());
+                        }
                         let acompañan: Vec<&str> =
                             acompañantes.iter().map(|s| s.as_str()).collect();
                         state.ajustar_islotes(view.filas_para(&acompañan).unwrap_or(0));
@@ -2567,6 +2584,9 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                             lines.push(textos::tf("rt_map_adopted", &[&(m.display())]));
                         }
                         lines.extend(islotes_lines(&state, &islas));
+                        if let Some(nn) = &nota_islotes {
+                            lines.push(nn.clone());
+                        }
                         view.show_screen(&textos::t("scr_islotes"), &lines);
                         let key = match io.read_key(&textos::t("rt_isl_q")) {
                             Some(k) => k,
@@ -2576,14 +2596,30 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                         // fila numérica y permite escribir 147; el Enter lo
                         // cierra y la Esc lo abandona volviendo, sin Enter.
                         // El click ya trae el número completo (paridad RF-3).
-                        match key {
+                        let tecleo = match key {
                             Key::Num(n) if n >= 1 && !io.tras_clic() && n <= 9 => {
                                 match io.read_number_from(&textos::t("rt_isl_num_q"), n) {
-                                    Some(m) => state.next(Key::Num(m)),
-                                    None => state.next(Key::Esc),
+                                    Some(m) => Key::Num(m),
+                                    None => Key::Esc,
                                 }
                             }
-                            k => state.next(k),
+                            k => k,
+                        };
+                        // «q» es salida desde TODAS las pantallas (flujo §4): una
+                        // sección que la descarta repinta y vuelve a esperar, que es
+                        // lo que hacía «q» en ISLOTES (campo D).
+                        if matches!(state.next(tecleo), Transition::Salir) {
+                            return ExitCode::SUCCESS;
+                        }
+                        // Campo D: el tropiezo se cuece en el frame siguiente (T41)
+                        // y, si fue un número, dice qué filas existen en lugar del
+                        // «invalid option» genérico.
+                        nota_islotes = match (state.take_aviso_bad(), tecleo) {
+                            (true, Key::Num(n)) => {
+                                Some(textos::tf("isl_bad_num", &[&(n), &(state.islotes.len())]))
+                            }
+                            (true, _) => Some(textos::t("rt_bad_option")),
+                            (false, _) => None,
                         };
                     }
                     Some(Err(e)) => {
@@ -2597,7 +2633,9 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                         );
                         match io.read_key(&textos::t("esc_back_q")) {
                             Some(k) => {
-                                state.next(k);
+                                if matches!(state.next(k), Transition::Salir) {
+                                    return ExitCode::SUCCESS;
+                                }
                             }
                             None => return ExitCode::SUCCESS,
                         }
@@ -2609,7 +2647,9 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                         view.show_screen(&textos::t("scr_islotes"), &lines);
                         match io.read_key(&textos::t("esc_back_q")) {
                             Some(k) => {
-                                state.next(k);
+                                if matches!(state.next(k), Transition::Salir) {
+                                    return ExitCode::SUCCESS;
+                                }
                             }
                             None => return ExitCode::SUCCESS,
                         }
@@ -3695,6 +3735,99 @@ mod tests {
             None,
             "un disco crudo no tiene convención de nombre: nada que heredar"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Campo D (2026-12-04, con el mapa real de 972 islotes): teclear «4000»
+    /// en ISLOTES no marcaba nada y la pantalla NO decía por qué — la máquina
+    /// avisaba (aviso_bad) pero esta pantalla no consumía el aviso. Rojo aquí.
+    #[test]
+    fn un_numero_fuera_de_lista_en_islotes_lo_dice_y_no_mueve_la_pagina() {
+        struct VistaFrame {
+            frames: Vec<Vec<String>>,
+        }
+        impl View for VistaFrame {
+            fn show_screen(&mut self, _t: &str, l: &[String]) {
+                self.frames.push(l.to_vec());
+            }
+            fn with_plain(&mut self, f: &mut dyn FnMut(&mut dyn View)) {
+                f(self)
+            }
+            fn nota(&mut self, text: &str) {
+                if let Some(ult) = self.frames.last_mut() {
+                    ult.push(text.to_string());
+                }
+            }
+        }
+        let dir = temp_dir("islotes-fuera");
+        let image = dir.join("img.raw");
+        fs::write(&image, vec![0u8; 512]).unwrap();
+        let mut o = opts(image.clone(), &dir, 1);
+        o.map_path = Some(mapa_de_islotes(&dir, "i.map")); // 3 islotes
+        // simple → experto → ISLOTES; marcar el 2; teclear 4000; salir
+        let mut io = TextIO::from_cursor(std::io::Cursor::new(&b"9\n7\n2\n4000\nq\n"[..]));
+        let mut v = VistaFrame { frames: vec![] };
+        assert_eq!(run_with(&mut io, &mut v, &o), ExitCode::SUCCESS);
+        let isl = v
+            .frames
+            .iter()
+            .filter(|f| f.iter().any(|l| l.contains("islets sorted by size")))
+            .collect::<Vec<_>>();
+        assert!(isl.len() >= 2, "ISLOTES tenía que pintarse antes y después: {:?}", isl);
+        let antes = &isl[isl.len() - 2];
+        let despues = isl[isl.len() - 1];
+        assert!(
+            antes.iter().any(|l| l.contains("\u{25a0} 2.")),
+            "el 2 estaba marcado antes del tropiezo: {:?}",
+            antes
+        );
+        assert!(
+            despues.iter().any(|l| l.contains("no islet 4000")),
+            "el tropiezo no puede ser silencioso: {:?}",
+            despues
+        );
+        assert!(
+            despues.iter().any(|l| l.contains("\u{25a0} 2.")),
+            "un número inexistente no cambia la lista: {:?}",
+            despues
+        );
+        assert!(
+            !despues.iter().any(|l| l.contains("\u{25a0} 4000")),
+            "jamás se marca fuera de la lista: {:?}",
+            despues
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Campo D: «q» sale desde TODAS las pantallas (flujo §4) y la barra del
+    /// objetivo lo promete en ISLOTES («[q]uit»). ISLOTES descartaba la
+    /// transición: repintaba la lista y volvía a esperar otra tecla.
+    #[test]
+    fn q_desde_islotes_sale_a_la_primera_sin_repintar() {
+        struct VistaCuenta {
+            isletes: usize,
+        }
+        impl View for VistaCuenta {
+            fn show_screen(&mut self, t: &str, _l: &[String]) {
+                if t == textos::t("scr_islotes") {
+                    self.isletes += 1;
+                }
+            }
+            fn with_plain(&mut self, f: &mut dyn FnMut(&mut dyn View)) {
+                f(self)
+            }
+        }
+        let dir = temp_dir("islotes-qt");
+        let image = dir.join("img.raw");
+        fs::write(&image, vec![0u8; 512]).unwrap();
+        let mut o = opts(image.clone(), &dir, 1);
+        o.map_path = Some(mapa_de_islotes(&dir, "i.map"));
+        // simple → experto → ISLOTES → «q». Sin más teclas: si «q» se descarta,
+        // la lista se repinta y el menú se queda pidiendo otra.
+        let mut io = TextIO::from_cursor(std::io::Cursor::new(&b"9\n7\nq\n"[..]));
+        let mut v = VistaCuenta { isletes: 0 };
+        assert_eq!(run_with(&mut io, &mut v, &o), ExitCode::SUCCESS);
+        assert_eq!(v.isletes, 1, "ISLOTES se pinta una sola vez: {:?}", v.isletes);
         let _ = fs::remove_dir_all(&dir);
     }
 

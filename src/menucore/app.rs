@@ -1489,15 +1489,25 @@ mod tests {
 
     #[test]
     fn un_numero_fuera_de_la_lista_de_islotes_avisa_sin_marcar_nada() {
-        // T43 con el aviso que ya existe (T41): el operador tiene que ver que
-        // su número no estaba en la lista, no recibir silencio.
+        // T43 con el aviso que ya existe (T41) y la escala del campo D (972
+        // filas): el operador tiene que ver que su número no estaba en la lista,
+        // no recibir silencio — y la lista no puede moverse por un número falso.
         let mut a = app();
         a.screen = Screen::Islotes;
-        a.islotes = vec![Islote { start: 0, end: 10 }];
+        a.islotes = (0..972)
+            .map(|i| Islote {
+                start: i * 10,
+                end: i * 10 + 5,
+            })
+            .collect();
         a.ajustar_islotes(20);
-        assert_eq!(a.next(Key::Num(2000)), Transition::Nada);
+        a.islotes_pagina = 48; // la última de 49
+        assert_eq!(a.next(Key::Num(4000)), Transition::Nada);
+        assert_eq!(a.islotes_pagina, 48, "un número inexistente no mueve la página");
         assert!(a.marcados.is_empty(), "fuera de la lista no se marca nada");
-        assert!(a.take_aviso_bad(), "la pantalla debe decir «opción inválida»");
+        assert!(a.take_aviso_bad(), "la pantalla debe decir qué filas hay");
+        assert_eq!(a.next(Key::Char('n')), Transition::Nada);
+        assert_eq!(a.islotes_pagina, 48, "la última página se agota: no rodea");
     }
 
     #[test]

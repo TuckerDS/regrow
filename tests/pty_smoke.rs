@@ -1102,7 +1102,6 @@ fn el_menu_vivo_alcanza_un_islote_de_la_pagina_dos() {
             }
             std::thread::sleep(Duration::from_millis(100));
         }
-        let _ = std::fs::write("/tmp/islot4.dump", &out);
         assert!(
             marcado_dos,
             "«35» debe marcar la fila 35 y mostrar su página: {}",
@@ -1153,6 +1152,33 @@ fn el_menu_vivo_alcanza_un_islote_de_la_pagina_dos() {
             "«n» vuelve a la página donde está la marca: {}",
             String::from_utf8_lossy(&ultimo_frame(&out))
         );
+        // campo D: un número que la lista NO tiene no marca nada, no mueve la
+        // página y tiene que decirse en pantalla (4 · 0 · 0 · 0 · Enter).
+        teclear(master, b"4");
+        std::thread::sleep(Duration::from_millis(350));
+        drain(master, &mut out);
+        teclear(master, b"000");
+        std::thread::sleep(Duration::from_millis(350));
+        drain(master, &mut out);
+        teclear(master, b"\r");
+        let t_num = Instant::now();
+        let mut avisa = false;
+        while t_num.elapsed() < Duration::from_secs(8) {
+            drain(master, &mut out);
+            let marco = ultimo_frame(&out);
+            if encontrar(marco, b"no islet 4000").is_some()
+                && encontrar(marco, borde.as_bytes()).is_some()
+            {
+                avisa = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(150));
+        }
+        assert!(
+            avisa && encontrar(&ultimo_frame(&out), MARCA35.as_bytes()).is_some(),
+            "el tropiezo se dice y la lista no se mueve: {}",
+            String::from_utf8_lossy(&ultimo_frame(&out))
+        );
         teclear(master, b"\x1b"); // Esc: volver al EXPERT, sin Enter
         std::thread::sleep(Duration::from_millis(600));
         drain(master, &mut out);
@@ -1169,3 +1195,72 @@ fn el_menu_vivo_alcanza_un_islote_de_la_pagina_dos() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+#[test]
+#[ignore = "smoke PTY (campo D): «q» sale del menú vivo desde ISLOTES"]
+fn el_menu_vivo_sale_de_islotes_con_q() {
+    // Campo D (2026-12-04): la barra del objetivo promete «[o]bjective [q]uit»
+    // en TODAS las pantallas. ISLOTES (y el anuncio de la ventana) descartaban
+    // la salida: la pantalla se repintaba y el menú volvía a pedir una tecla.
+    let dir = dir_de("islotes-qt");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let img = dir.join("img.raw");
+    std::fs::write(&img, vec![0u8; 32 * 1024]).unwrap();
+    let txt = dir.join("danos.map.txt");
+    std::fs::write(
+        &txt,
+        "# domain: 4096 sectores de 512 B\n0 64 +\n64 40 -\n160 40 +\n200 30 -\n260 40 +\n300 20 -\n320 3776 +\n",
+    )
+    .unwrap();
+    let mapa = dir.join("img.raw.map");
+    let img_s = img.to_string_lossy().into_owned();
+    let mapa_s = mapa.to_string_lossy().into_owned();
+    let txt_s = txt.to_string_lossy().into_owned();
+    let est = Command::new(env!("CARGO_BIN_EXE_regrow"))
+        .args(["maps", "import", &txt_s, "--domain", "4096", "--out", &mapa_s])
+        .status()
+        .expect("import del fixture de 3 islotes");
+    assert!(est.success(), "el fixture de 3 islotes debe importar");
+    unsafe {
+        let (master, slave) = abrir_pty(100, 26);
+        let mut child = lanzar(master, slave, &["menu", &img_s], &[]);
+        let mut out: Vec<u8> = Vec::new();
+        teclear(master, b"9"); // EXPERT
+        std::thread::sleep(Duration::from_millis(600));
+        drain(master, &mut out);
+        teclear(master, b"7"); // ISLOTES
+        let t0 = Instant::now();
+        let mut lista = false;
+        while t0.elapsed() < Duration::from_secs(10) {
+            drain(master, &mut out);
+            let marco = ultimo_frame(&out);
+            if encontrar(marco, b"3 islets").is_some()
+                && encontrar(marco, "\u{255d}".as_bytes()).is_some()
+            {
+                lista = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(150));
+        }
+        assert!(
+            lista,
+            "ISLOTES tiene que pintarse con su lista: {}",
+            String::from_utf8_lossy(&out)
+        );
+        teclear(master, b"q");
+        std::thread::sleep(Duration::from_millis(400));
+        let st = esperar_hijo(&mut child, master, 8);
+        if st.is_none() {
+            let _ = child.kill();
+        }
+        limpiar(master, slave);
+        assert_eq!(
+            st.map(|s| s.code()),
+            Some(Some(0)),
+            "«q» desde ISLOTES cierra el menú a la primera: {}",
+            String::from_utf8_lossy(&ultimo_frame(&out))
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+

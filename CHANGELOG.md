@@ -61,6 +61,13 @@ y el versionado sigue [Semantic Versioning](https://semver.org/lang/es/).
 
 ### Fixed
 
+- ISLOTES dice qué filas hay cuando el número tecleado no existe («no islet
+  4000: the list has rows 1..972») y su lista no se mueve por un número falso;
+  el aviso viaja dentro de la propia pantalla, que se repinta en cada tecleo.
+  Además `q` cierra el menú desde ISLOTES y desde el anuncio de la ventana a la
+  primera pulsación, como promete la barra del objetivo («[o]bjective [q]uit»):
+  antes esas pantallas descartaban la salida, repintaban y volvían a pedir otra
+  tecla.
 - Los visores de MAPAS e ISLOTES heredan el mapfile que la pasada dejó junto al
   objetivo (`<imagen>.map` del rescate y del relleno, `<imagen>.clone.map` de
   la copia): el menú lo nombra en pantalla y deja de pedir `--map` a quien
