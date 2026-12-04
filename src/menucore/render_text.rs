@@ -2517,6 +2517,15 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                 // Lista viva sobre el mapfile de la pasada (solo lectura del
                 // maestro): nº marca/desmarca (click equivale), l abre el
                 // anuncio de la ventana derivada, Esc vuelve.
+                // T34: si el operador no señaló ningún mapa, la lista intenta
+                // el que la pasada dejó junto al objetivo y lo dice en pantalla.
+                let mut heredado: Option<PathBuf> = None;
+                if o.map_path.is_none() {
+                    if let Some(m) = mapa_heredado(&ctx.target) {
+                        o.map_path = Some(m.clone());
+                        heredado = Some(m);
+                    }
+                }
                 let islas_res: Option<Result<Vec<crate::mapfile::Island>, String>> = o
                     .map_path
                     .as_ref()
@@ -2532,9 +2541,11 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                             .collect();
                         // T43: el renderer, que es el único que conoce la
                         // pantalla, dice cuántas filas de datos caben: al cuerpo
-                        // del frame le descuentan la barra del objetivo, el
-                        // título, el paginador y la nota del maestro. Sin medida
-                        // (plano) la lista sale entera.
+                        // del frame se le descuentan la barra del objetivo, el
+                        // título, la nota del maestro y el paginador (reservado
+                        // con una fila testigo: cuesta una fila cuando la lista
+                        // cabe entera y no hace falta paginar — jamás miente).
+                        // Lo que se hereda del mapfile (T34) también cuenta.
                         let bar = objective_bar(&ctx);
                         let plural = if islas.len() == 1 {
                             textos::t("isl_singular")
@@ -2543,14 +2554,18 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                         };
                         let titulo = textos::tf("isl_title", &[&(islas.len()), &plural]);
                         let nota = textos::t("isl_master_note");
-                        // La cuarta línea reservada es el paginador: se reserva
-                        // con una fila testigo (cuesta una fila cuando la lista
-                        // cabe entera y no hace falta paginar — jamás miente).
-                        state.ajustar_islotes(
-                            view.filas_para(&[&bar, &titulo, &nota, "x"])
-                                .unwrap_or(0),
-                        );
-                        let mut lines = vec![objective_bar(&ctx)];
+                        let mut acompañantes: Vec<String> =
+                            vec![bar, titulo, nota, "x".to_string()];
+                        if let Some(m) = &heredado {
+                            acompañantes.push(textos::tf("rt_map_adopted", &[&(m.display())]));
+                        }
+                        let acompañan: Vec<&str> =
+                            acompañantes.iter().map(|s| s.as_str()).collect();
+                        state.ajustar_islotes(view.filas_para(&acompañan).unwrap_or(0));
+                        let mut lines = vec![acompañantes[0].clone()];
+                        if let Some(m) = &heredado {
+                            lines.push(textos::tf("rt_map_adopted", &[&(m.display())]));
+                        }
                         lines.extend(islotes_lines(&state, &islas));
                         view.show_screen(&textos::t("scr_islotes"), &lines);
                         let key = match io.read_key(&textos::t("rt_isl_q")) {
@@ -2588,14 +2603,10 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                         }
                     }
                     None => {
-                        view.show_screen(
-                            &textos::t("scr_islotes"),
-                            &[
-                                objective_bar(&ctx),
-                                textos::t("isl_need_map"),
-                                textos::t("esc_back"),
-                            ],
-                        );
+                        let mut lines = vec![objective_bar(&ctx)];
+                        lines.extend(islotes_sin_mapfile(&state));
+                        lines.push(textos::t("esc_back"));
+                        view.show_screen(&textos::t("scr_islotes"), &lines);
                         match io.read_key(&textos::t("esc_back_q")) {
                             Some(k) => {
                                 state.next(k);
@@ -2720,6 +2731,15 @@ fn launch_action(
             if maestro_con_islas {
                 println_safe!("{}", textos::t("rt_master_still"));
             }
+            // T34: si la pasada dejó su mapfile al lado del objetivo, el menú
+            // lo hereda — los visores de MAPAS e ISLOTES trabajan sobre él sin
+            // que nadie tenga que recordarlo — y el heredado se nombra.
+            if o.map_path.is_none() {
+                if let Some(m) = mapa_heredado(&ctx.target) {
+                    o.map_path = Some(m.clone());
+                    view.nota(&textos::tf("rt_map_adopted", &[&(m.display())]));
+                }
+            }
             state.fin_pasada(ctx.pending.is_some() || maestro_con_islas);
         }
     }
@@ -2730,6 +2750,36 @@ fn launch_action(
 /// declaraba sigue ahí: el cierre necesita saberlo para no decir «no queda nada
 /// pendiente» mientras el trabajo del maestro continúa. Sin maestro legible no
 /// se puede afirmar nada: se ofrece ISLOTES, que dice la palabra honesta.
+/// El mapfile que la pasada dejó para este objetivo (T34): las mismas
+/// convenciones de nombre que la CLI (`<imagen-destino>.map` del rescate y el
+/// relleno, `<imagen>.clone.map` de la copia). Solo se hereda el que EXISTE
+/// junto al objetivo: un mapa jamás se inventa. Un disco crudo no tiene
+/// convención de nombre, así que ahí no hay nada que heredar.
+pub fn mapa_heredado(target: &super::model::Objective) -> Option<PathBuf> {
+    let p = match target {
+        Objective::Image(p) => p,
+        Objective::Raw(_) => return None,
+    };
+    for suf in [".map", ".clone.map"] {
+        let cand = PathBuf::from(format!("{}{}", p.to_string_lossy(), suf));
+        if cand.exists() {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+/// Lo que ISLOTES dice cuando no tiene mapfile que leer (T34): depende de lo
+/// que la pasada registró. Cerró limpia → la palabra honesta («no damage
+/// recorded»); quedó daño → se dice cómo señalar el mapa; sin pasada reciente
+/// no se afirma nada y queda la pista de siempre.
+pub fn islotes_sin_mapfile(state: &AppState) -> Vec<String> {
+    match state.danos_registrados {
+        Some(false) => vec![textos::t("isl_no_damage")],
+        _ => vec![textos::t("isl_need_map")],
+    }
+}
+
 pub fn maestro_pendiente(ventana: Option<&VentanaIslotes>) -> bool {
     ventana
         .map(|w| match crate::mapfile::MapFile::load(&w.maestro) {
@@ -3610,6 +3660,68 @@ mod tests {
         assert!(v[1].contains("939860792..939873456") && v[1].contains("12664 sectors"), "{}", v[1]);
         assert!(v[1].contains("MiB") && v[1].contains("pend"), "{}", v[1]);
         assert!(v[2].contains("hammered") && v[2].contains("retries 255"), "{}", v[2]);
+    }
+
+    #[test]
+    fn el_mapfile_de_la_pasada_se_hereda_si_existe() {
+        // T34 (campo A5): tras el cierre con pendientes ISLOTES pedía «point it
+        // with --map» aunque la pasada acababa de escribir su mapfile al lado
+        // de la imagen. Se hereda el que EXISTE; jamás se inventa uno.
+        let dir = temp_dir("hereda-mapa");
+        let img = dir.join("fase3.img");
+        fs::write(&img, vec![0u8; 512]).unwrap();
+        assert_eq!(
+            mapa_heredado(&Objective::Image(img.clone())),
+            None,
+            "sin sidecar no hay nada que heredar"
+        );
+        let mapa = dir.join("fase3.img.map");
+        fs::write(&mapa, b"x").unwrap();
+        assert_eq!(
+            mapa_heredado(&Objective::Image(img.clone())),
+            Some(mapa.clone()),
+            "la convención del rescate es <imagen-destino>.map"
+        );
+        fs::remove_file(&mapa).unwrap();
+        let copia = dir.join("fase3.img.clone.map");
+        fs::write(&copia, b"x").unwrap();
+        assert_eq!(
+            mapa_heredado(&Objective::Image(img.clone())),
+            Some(copia),
+            "la copia deja <imagen>.clone.map"
+        );
+        assert_eq!(
+            mapa_heredado(&Objective::Raw(PathBuf::from("/dev/rdisk9"))),
+            None,
+            "un disco crudo no tiene convención de nombre: nada que heredar"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sin_mapfile_islotes_dice_lo_que_hay_en_lugar_de_pedir_a_ciegas() {
+        // T34: el aviso tiene que reflejar lo que la pasada dejó, no una frase
+        // fija. Sin daño registrado la palabra honesta; con daño, dónde vive.
+        let mut st = AppState::nuevo(vec![], vec![]);
+        st.danos_registrados = Some(false);
+        let v = islotes_sin_mapfile(&st);
+        assert!(
+            v.iter().any(|l| l.contains("no damage recorded")),
+            "cierre limpio: {:?} {:?}",
+            v[1],
+            v.get(2)
+        );
+        st.danos_registrados = Some(true);
+        let v = islotes_sin_mapfile(&st);
+        assert!(v.iter().any(|l| l.contains("--map")), "{:#?}", v);
+        assert!(
+            !v.iter().any(|l| l.contains("no damage recorded")),
+            "con daño registrado no se puede afirmar que no lo hay: {}",
+            v[1]
+        );
+        st.danos_registrados = None;
+        let v = islotes_sin_mapfile(&st);
+        assert!(v.iter().any(|l| l.contains("--map")), "{:#?}", v);
     }
 
     #[test]

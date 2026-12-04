@@ -166,6 +166,19 @@ unsafe fn limpiar(master: c_int, slave: c_int) {
     close(slave);
 }
 
+/// El último frame pintado (desde el `Clear(All)` que lo abre): buscar en el
+/// búfer acumulado no demuestra que una pantalla HAYA CAMBIADO — hay que
+/// buscar en el frame que el operador está viendo ahora.
+unsafe fn ultimo_frame(v: &[u8]) -> &[u8] {
+    const APERTURA: &[u8] = b"\x1b[2J";
+    for i in (0..v.len().saturating_sub(APERTURA.len())).rev() {
+        if &v[i..i + APERTURA.len()] == APERTURA {
+            return &v[i..];
+        }
+    }
+    v
+}
+
 /// Cambia el tamaño del PTY y entrega el señal al binario. El hijo no tiene
 /// el PTY como terminal controladora (hereda los fds por dup2), así que el
 /// kernel no le envía SIGWINCH por sí solo: el smoke lo envía a proceso, que
@@ -1011,11 +1024,17 @@ fn el_menu_vivo_alcanza_un_islote_de_la_pagina_dos() {
         cuerpo.push_str(&format!("{:x} {:x} +\n", cur, 131072 - cur));
     }
     std::fs::write(&txt, cuerpo).unwrap();
-    let mapa = dir.join("danos.map");
+    // El sidecar se llama como lo llama la CLI: <imagen-destino>.map. El menú
+    // NO recibe --map: así el smoke prueba además la herencia (T34).
+    let mapa = dir.join("img.raw.map");
     // agujas UTF-8 (el byte string no admite escapes unicode): ■ de la fila 35
     // y el paginador con su punto medio
     const MARCA35: &str = "\u{25a0} 35.";
-    const PAGINA1: &str = "of 40 \u{b7} page 1/2";
+    // La página se anuncia con sus filas y su número («rows 1-18 of 40 ·
+    // page 1/3»). Cuántas filas caben y en qué página cae la 35 lo decide la
+    // altura de la terminal, así que la aguja es el anuncio, no su contenido.
+    const PAGINA: &str = "of 40 \u{b7} page ";
+    const FILA1: &str = "\u{25a1} 1. 78100..78239";
     let img_s = img.to_string_lossy().into_owned();
     let mapa_s = mapa.to_string_lossy().into_owned();
     let txt_s = txt.to_string_lossy().into_owned();
@@ -1034,7 +1053,7 @@ fn el_menu_vivo_alcanza_un_islote_de_la_pagina_dos() {
     assert!(est.success(), "el fixture de 40 islotes debe importar");
     unsafe {
         let (master, slave) = abrir_pty(120, 30);
-        let mut child = lanzar(master, slave, &["menu", &img_s, "--map", &mapa_s], &[]);
+        let mut child = lanzar(master, slave, &["menu", &img_s], &[]);
         let mut out: Vec<u8> = Vec::new();
         let t0 = Instant::now();
         // EXPERT → ISLOTES (9 → 7) con la lista ya paginada
@@ -1045,8 +1064,10 @@ fn el_menu_vivo_alcanza_un_islote_de_la_pagina_dos() {
         let mut visto_lista = false;
         while t0.elapsed() < Duration::from_secs(10) {
             drain(master, &mut out);
-            if encontrar(&out, b"40 islets").is_some()
-                && encontrar(&out, PAGINA1.as_bytes()).is_some()
+            let marco = ultimo_frame(&out);
+            if encontrar(marco, b"40 islets").is_some()
+                && encontrar(marco, PAGINA.as_bytes()).is_some()
+                && encontrar(marco, b"left its mapfile").is_some()
             {
                 // el frame llega por trozos: la lista y su paginador tienen
                 // que verse juntos, no por separado
@@ -1056,8 +1077,8 @@ fn el_menu_vivo_alcanza_un_islote_de_la_pagina_dos() {
             std::thread::sleep(Duration::from_millis(100));
         }
         assert!(
-            visto_lista && encontrar(&out, PAGINA1.as_bytes()).is_some(),
-            "la lista debe decir qué filas muestra: {}",
+            visto_lista && encontrar(&ultimo_frame(&out), PAGINA.as_bytes()).is_some(),
+            "la lista heredada debe decir qué filas muestra: {}",
             String::from_utf8_lossy(&out)
         );
         // El número se escribe en la fila del prompt: 3 · 5 · Enter
@@ -1071,42 +1092,72 @@ fn el_menu_vivo_alcanza_un_islote_de_la_pagina_dos() {
         let mut marcado_dos = false;
         while t0.elapsed() < Duration::from_secs(10) {
             drain(master, &mut out);
-            if encontrar(&out, MARCA35.as_bytes()).is_some()
-                && encontrar(&out, b"page 2/2").is_some()
+            let marco = ultimo_frame(&out);
+            // si la página no hubiera saltado, la fila 35 no estaría en pantalla
+            if encontrar(marco, MARCA35.as_bytes()).is_some()
+                && encontrar(marco, PAGINA.as_bytes()).is_some()
             {
                 marcado_dos = true;
                 break;
             }
             std::thread::sleep(Duration::from_millis(100));
         }
+        let _ = std::fs::write("/tmp/islot4.dump", &out);
         assert!(
             marcado_dos,
             "«35» debe marcar la fila 35 y mostrar su página: {}",
             String::from_utf8_lossy(&out)
         );
         // y la página uno vuelve con «p», con su ■ intacto en la dos
+        // «p» y «n» se compran sobre el frame COMPLETO (su borde inferior ya
+        // está escrito): el frame llega por trozos y un drain a ciegas leería a
+        // medias la pantalla que se está pintando.
+        let borde = "\u{255d}";
         teclear(master, b"p");
-        std::thread::sleep(Duration::from_millis(700));
-        drain(master, &mut out);
+        let mut t_pag = Instant::now();
+        let mut volvio = false;
+        while t_pag.elapsed() < Duration::from_secs(8) {
+            std::thread::sleep(Duration::from_millis(200));
+            drain(master, &mut out);
+            let marco = ultimo_frame(&out);
+            if encontrar(marco, borde.as_bytes()).is_some()
+                && encontrar(marco, FILA1.as_bytes()).is_some()
+            {
+                volvio = true;
+                break;
+            }
+        }
         assert!(
-            encontrar(&out, b"page 1/2").is_some(),
-            "«p» regresa a la página uno: {}",
-            String::from_utf8_lossy(&out)
+            volvio,
+            "«p» regresa a la página uno, que empieza por la fila 1: {}",
+            String::from_utf8_lossy(&ultimo_frame(&out))
         );
-        // «n» vuelve a la dos; la Esc sale sin Enter y la sesión cierra limpia
+        // «n» vuelve a la página de la marca; la Esc sale sin Enter y cierra limpio
         teclear(master, b"n");
-        std::thread::sleep(Duration::from_millis(700));
-        drain(master, &mut out);
+        t_pag = Instant::now();
+        let mut marcan = false;
+        while t_pag.elapsed() < Duration::from_secs(8) {
+            std::thread::sleep(Duration::from_millis(200));
+            drain(master, &mut out);
+            let marco = ultimo_frame(&out);
+            if encontrar(marco, borde.as_bytes()).is_some()
+                && encontrar(marco, MARCA35.as_bytes()).is_some()
+                && encontrar(marco, PAGINA.as_bytes()).is_some()
+            {
+                marcan = true;
+                break;
+            }
+        }
         assert!(
-            encontrar(&out, b"page 2/2").is_some() && encontrar(&out, MARCA35.as_bytes()).is_some(),
-            "«n» regresa a la página dos con su marca: {}",
-            String::from_utf8_lossy(&out)
+            marcan,
+            "«n» vuelve a la página donde está la marca: {}",
+            String::from_utf8_lossy(&ultimo_frame(&out))
         );
         teclear(master, b"\x1b"); // Esc: volver al EXPERT, sin Enter
         std::thread::sleep(Duration::from_millis(600));
         drain(master, &mut out);
         assert!(
-            encontrar(&out, b"EXPERT MENU").is_some(),
+            encontrar(&ultimo_frame(&out), b"EXPERT MENU").is_some(),
             "Esc debe sacar de ISLOTES sin Enter: {}",
             String::from_utf8_lossy(&out)
         );

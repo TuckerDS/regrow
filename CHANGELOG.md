@@ -61,6 +61,13 @@ y el versionado sigue [Semantic Versioning](https://semver.org/lang/es/).
 
 ### Fixed
 
+- Los visores de MAPAS e ISLOTES heredan el mapfile que la pasada dejó junto al
+  objetivo (`<imagen>.map` del rescate y del relleno, `<imagen>.clone.map` de
+  la copia): el menú lo nombra en pantalla y deja de pedir `--map` a quien
+  acaba de hacer la pasada. Solo se hereda un mapa que EXISTE — jamás se
+  inventa — y un disco crudo, que no tiene convención de nombre, sigue con su
+  aviso honesto. Cuando la pasada cerró sin pendientes, ISLOTES dice «no damage
+  recorded» en lugar de pedir un mapfile que nadie necesita.
 - La lista de ISLOTES de la interfaz viva alcanza toda la lista: el número se
   escribe multi-dígito (35, 147) con Enter para confirmar y ESC para abandonar
   sin confirmar, y cuando la lista no cabe entera se recorre con `[n]` y `[p]`

@@ -313,6 +313,10 @@ pub struct AppState {
     /// «sin paginación»: el plano imprime la lista entera.
     pub islotes_pagina: usize,
     pub islotes_filas: usize,
+    /// Qué dejó la última pasada cerrada (T43/T34): `Some(false)` = cerró sin
+    /// pendientes (no hay daño que señalar), `Some(true)` = quedó daño, `None`
+    /// = todavía no hubo pasada y no se puede afirmar nada.
+    pub danos_registrados: Option<bool>,
     /// Ventana derivada de los islotes marcados, en trámite del anuncio al
     /// lanzamiento (la deriva el renderer; `None` = no hay ventana pendiente).
     pub ventana: Option<VentanaIslotes>,
@@ -348,6 +352,7 @@ impl AppState {
             marcados: Vec::new(),
             islotes_pagina: 0,
             islotes_filas: 0,
+            danos_registrados: None,
             ventana: None,
             destino_rescue_existe: false,
             confirmacion: None,
@@ -441,6 +446,10 @@ impl AppState {
 
     /// El motor terminó: la pantalla pasa a CIERRE, que decide el destino.
     pub fn fin_pasada(&mut self, pendientes: bool) -> Transition {
+        // T34: el cierre deja constancia de lo que la pasada registró, porque
+        // ISLOTES tiene que poder decir «no hay daño registrado» en lugar de
+        // pedir un --map que nadie pidió.
+        self.danos_registrados = Some(pendientes);
         let s = Screen::Cierre { pendientes };
         self.screen = s;
         Transition::Ir(s)
@@ -1373,6 +1382,26 @@ mod tests {
         assert_eq!(ad.bloque, 128);
         assert_eq!(ad.reintentos, 3);
         assert_eq!(ad.ventana, None);
+    }
+
+    #[test]
+    fn el_cierre_deja_saber_si_quedaba_dano() {
+        // T34 (campo A5): ISLOTES necesita poder decir «no hay daño
+        // registrado» cuando la pasada cerró limpia, en vez de pedir --map.
+        let mut a = app();
+        a.screen = Screen::Run;
+        a.fin_pasada(false);
+        assert_eq!(a.danos_registrados, Some(false), "cierre sin pendientes");
+        let mut a = app();
+        a.screen = Screen::Run;
+        a.fin_pasada(true);
+        assert_eq!(a.next(Key::Enter), Transition::Ir(Screen::Islotes));
+        assert_eq!(a.danos_registrados, Some(true), "con pendientes sí quedó daño");
+        assert_eq!(
+            app().danos_registrados,
+            None,
+            "sin pasada reciente no se puede afirmar nada"
+        );
     }
 
     #[test]
