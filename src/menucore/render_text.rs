@@ -128,12 +128,23 @@ impl TextIO {
     }
 }
 
+/// Hueco garantizado entre el texto fijo de un prompt y la respuesta del
+/// operador (campo A4 2026-12-04: «empty or Esc: back without changing0
+/// 2621440» salía pegado y era ilegible). Nunca doble hueco.
+pub fn prompt_gap(prompt: &str) -> String {
+    if prompt.ends_with(' ') {
+        prompt.to_string()
+    } else {
+        format!("{prompt} ")
+    }
+}
+
 impl KeyIO for TextIO {
     fn read_key(&mut self, prompt: &str) -> Option<Key> {
         self.ask_line(prompt).map(|l| key_from_line(&l))
     }
     fn ask_line(&mut self, prompt: &str) -> Option<String> {
-        print!("{prompt}");
+        print!("{}", prompt_gap(prompt));
         let _ = io::stdout().flush();
         let mut line = String::new();
         match self.reader.read_line(&mut line) {
@@ -2781,6 +2792,18 @@ mod tests {
         }
         let mut v = SoloTexto;
         assert_eq!(v.show_cierre("PASS CLOSE", &cierre_lines(None, false)), None);
+    }
+
+    #[test]
+    fn los_prompts_dejan_hueco_antes_de_la_respuesta() {
+        // Campo A4 (2026-12-04): la respuesta pegada al texto fijo del prompt
+        // salía ilegible («…changing0 2621440»).
+        assert_eq!(prompt_gap("Esc: back"), "Esc: back ");
+        assert_eq!(
+            prompt_gap("setting (empty = apply and go back): "),
+            "setting (empty = apply and go back): ",
+            "un prompt que ya cierra con hueco no lo duplica"
+        );
     }
 
     #[test]

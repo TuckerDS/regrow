@@ -23,7 +23,7 @@ use crossterm::terminal::{
 use crossterm::{execute, queue};
 
 use crate::menucore::app::{from_mouse, PasadaVista, FrameLayout, Key, MouseTap};
-use crate::menucore::render_text::{key_from_line, KeyIO, View};
+use crate::menucore::render_text::{key_from_line, prompt_gap, KeyIO, View};
 use crate::CommonOpts;
 
 use super::keys::{key_from_event, split_alt_combo};
@@ -157,7 +157,7 @@ impl KeyReader {
         let (_, h) = crossterm::terminal::size().ok()?;
         let mut out = io::stdout();
         queue!(out, MoveTo(0, h.saturating_sub(1)), Clear(ClearType::UntilNewLine)).ok()?;
-        queue!(out, crossterm::style::Print(format!("{prompt}{buf}"))).ok()?;
+        queue!(out, crossterm::style::Print(format!("{}{}", prompt_gap(prompt), buf))).ok()?;
         out.flush().ok()?;
         Some(())
     }
@@ -170,7 +170,7 @@ impl KeyReader {
     /// por los bytes con crossterm y cocía Enter de regalo — la pregunta del
     /// sector se colgaba esperando una tecla que ya había sido tragada.
     fn read_line_plain(&mut self, prompt: &str) -> Option<String> {
-        print!("{prompt}");
+        print!("{}", prompt_gap(prompt));
         let _ = io::stdout().flush();
         let mut buf = String::new();
         loop {

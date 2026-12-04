@@ -95,6 +95,9 @@ y el versionado sigue [Semantic Versioning](https://semver.org/lang/es/).
 - Las preguntas de la sección plana (sectores, rutas, ventana) usan el mismo
   lector que la pantalla viva: ya no pueden quedarse colgadas por una tecla
   consumida antes por el otro lector.
+- Los prompts de entrada dejan un hueco visible antes de lo que el operador
+  escribe, en la pantalla viva y en la plana (antes la respuesta podía salir
+  pegada al texto fijo: «…back without changing0 2621440»).
 - El panel de cierre de la interfaz viva se lee en el idioma de la interfaz:
   el título llegaba cocido en español («CIERRE DE PASADA» bajo una interfaz
   inglesa); ahora viaja desde el catálogo, como el de cualquier pantalla.

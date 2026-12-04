@@ -2883,7 +2883,7 @@ pub const TEXTOS: &[(&str, &str, &str)] = &[
      "AJUSTE DE LA PASADA (lo que ves es lo que se aplica)"),
     ("adj_keys",
      "numbers edit (1 bulk · 2 on/off · 3 no. · 4 auto/off/checkpoint/every/sector · 5 auto/on/off · 6 block retries · 7 start end) · a lone field opens its menu",
-     "números editar (1 bulk · 2 on/off · 3 nº · 4 auto/off/checkpoint/every/sector · 5 auto/on/off · 6 bloque reintentos · 7 inicio fin) · un campo solo abre su menú"),
+     "números editan (1 bulk · 2 on/off · 3 nº · 4 auto/off/checkpoint/every/sector · 5 auto/on/off · 6 bloque reintentos · 7 inicio fin) · un campo solo abre su menú"),
     ("scr_ajuste_campo",
      "SETTING · {0}",
      "AJUSTE · {0}"),
