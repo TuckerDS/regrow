@@ -124,11 +124,18 @@ struct KeyReader {
     layout: Rc<RefCell<FrameLayout>>,
     /// Teclas separadas de un combo ALT cocido (Esc+tecla) aún no consumidas.
     pendientes: VecDeque<Key>,
+    /// La última tecla devuelta vino de un click (T43): un click ya trae el
+    /// número completo de su fila y no abre la fila numérica.
+    ultimo_clic: bool,
 }
 
 impl KeyReader {
     fn new(layout: Rc<RefCell<FrameLayout>>) -> Self {
-        KeyReader { layout, pendientes: VecDeque::new() }
+        KeyReader {
+            layout,
+            pendientes: VecDeque::new(),
+            ultimo_clic: false,
+        }
     }
 
     /// Lee una tecla de menú en pantalla alternativa. Bloquea hasta que
@@ -136,6 +143,7 @@ impl KeyReader {
     /// sesión: eso solo lo hace el cierre real del terminal).
     fn read_key_live(&mut self, prompt: &str) -> Option<Key> {
         if let Some(k) = self.pendientes.pop_front() {
+            self.ultimo_clic = false;
             return Some(k);
         }
         self.draw_prompt(prompt, "")?;
@@ -150,6 +158,7 @@ impl KeyReader {
             if matches!(ev, crossterm::event::Event::Resize { .. }) {
                 // T35 (RF-12): el resize no es una tecla del operador: viaja
                 // al renderer como Key::Resize y él repinta al nuevo tamaño.
+                self.ultimo_clic = false;
                 return Some(Key::Resize);
             }
             if let crossterm::event::Event::Mouse(m) = ev {
@@ -157,12 +166,14 @@ impl KeyReader {
                 // una fila de opción; lo demás se ignora sin romper la sesión
                 if m.kind == crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left) {
                     if let Some(k) = from_mouse(&MouseTap { col: m.column, row: m.row }, &self.layout.borrow()) {
+                        self.ultimo_clic = true;
                         return Some(k);
                     }
                 }
                 continue;
             }
             if let Some(k) = key_from_event(&ev) {
+                self.ultimo_clic = false;
                 return Some(k);
             }
             if let crossterm::event::Event::Key(k) = &ev {
@@ -172,6 +183,7 @@ impl KeyReader {
                         // primero (es lo que el operador pulsó), la tecla
                         // queda en cola para la siguiente lectura.
                         self.pendientes.push_back(tecla);
+                        self.ultimo_clic = false;
                         return Some(esc);
                     }
                 }
@@ -182,8 +194,10 @@ impl KeyReader {
     /// Línea editable en pantalla alternativa: Enter cierra, Esc cancela
     /// (devuelve la señal "esc", que todas las puertas interpretan como
     /// declinación), Ctrl+C cancela igual.
-    fn ask_line_live(&mut self, prompt: &str) -> Option<String> {
-        let mut buf = String::new();
+    fn ask_line_live(&mut self, prompt: &str, inicial: &str) -> Option<String> {
+        // `inicial` llega a la fila ya escrita (T43: el dígito que el
+        // operador tecleó antes de pasar a la fila numérica).
+        let mut buf = inicial.to_string();
         loop {
             self.draw_prompt(prompt, &buf)?;
             let ev = match vigia::siguiente(LECTURA_CADENCIA) {
@@ -289,7 +303,31 @@ impl KeyIO for KeyReader {
         if plano() {
             return self.read_line_plain(prompt);
         }
-        self.ask_line_live(prompt)
+        self.ask_line_live(prompt, "")
+    }
+
+    fn read_number_from(&mut self, prompt: &str, primero: usize) -> Option<usize> {
+        if plano() {
+            // La lectura plana ya devolvía la línea entera: el número viene
+            // completo y no hay fila que continuar.
+            return Some(primero);
+        }
+        match self.ask_line_live(prompt, &primero.to_string()) {
+            None => None,
+            Some(l) => {
+                let l = l.trim();
+                if l.eq_ignore_ascii_case("esc") {
+                    return None; // Esc abandona el número (vuelve sin Enter)
+                }
+                // cualquier otra cosa es un número que la lista no tiene:
+                // 0 hace que la máquina avise en lugar de marcar a ciegas
+                Some(l.parse::<usize>().unwrap_or(0))
+            }
+        }
+    }
+
+    fn tras_clic(&self) -> bool {
+        self.ultimo_clic
     }
 }
 
@@ -304,6 +342,24 @@ struct ScreenPainter {
 impl View for ScreenPainter {
     fn viva(&self) -> bool {
         true
+    }
+
+    fn filas_para(&self, otras: &[&str]) -> Option<usize> {
+        if plano() {
+            return None; // sin frame: el contenido sale en pantalla normal
+        }
+        let (w, h) = vigia::size().ok()?;
+        if !super::vivo_posible(w, h) {
+            return None;
+        }
+        let ancho = (w as usize)
+            .min(super::layout::ANCHO_MAX)
+            .saturating_sub(3);
+        let mut filas = super::layout::filas_cuerpo(h);
+        for l in otras {
+            filas = filas.saturating_sub(super::layout::filas_de(l, ancho));
+        }
+        Some(filas)
     }
     /// T41: en la interfaz viva la nota se retiene y viaja en el cuerpo del
     /// siguiente frame; el renderer de texto la imprime tal cual (default).

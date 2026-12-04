@@ -61,6 +61,15 @@ y el versionado sigue [Semantic Versioning](https://semver.org/lang/es/).
 
 ### Fixed
 
+- La lista de ISLOTES de la interfaz viva alcanza toda la lista: el número se
+  escribe multi-dígito (35, 147) con Enter para confirmar y ESC para abandonar
+  sin confirmar, y cuando la lista no cabe entera se recorre con `[n]` y `[p]`
+  con una línea honesta que dice qué filas muestra y de cuántas («rows
+  141-160 of 941 · page 8/48»). Marcar un islote de otra página lleva la lista
+  a esa página para que la marca quede a la vista. Antes la tecla era un dígito
+  suelto (1..9) y el resto de la lista quedaba inalcanzable; un número de tres
+  cifras ni siquiera se entendía en el menú de texto. El click sobre una fila
+  sigue equivaliendo a su tecla, también en las páginas siguientes.
 - Una cancelación en el lanzamiento vivo ya no es muda: si el gate de
   durabilidad rechaza la respuesta (solo «y» exacta continúa, paridad con la
   CLI) se lee una nota breve que dice qué se esperaba, pintada dentro de la

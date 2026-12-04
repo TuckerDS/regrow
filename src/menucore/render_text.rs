@@ -48,6 +48,18 @@ pub trait KeyIO {
     fn read_key(&mut self, prompt: &str) -> Option<Key>;
     /// Línea de texto libre (rangos, rutas, palabras †). None = EOF.
     fn ask_line(&mut self, prompt: &str) -> Option<String>;
+    /// Número EMPEZADO (T43): `primero` es el dígito ya pulsado. El vivo
+    /// sigue aceptando dígitos en la fila del prompt —Enter cierra el número,
+    /// Esc lo abandona y señala declinación, sin Enter—. El plano lo devuelve
+    /// tal cual: su lectura ya es la línea entera.
+    fn read_number_from(&mut self, _prompt: &str, primero: usize) -> Option<usize> {
+        Some(primero)
+    }
+    /// La última tecla vino de un click (paridad click≡tecla, RF-3): el click
+    /// ya es un número completo y no abre la fila de número (T43).
+    fn tras_clic(&self) -> bool {
+        false
+    }
 }
 
 /// Cómo el bucle pinta una pantalla completa (título + filas).
@@ -57,6 +69,14 @@ pub trait View {
     /// OBJETIVO (RF-1, T28); el de texto conserva el selector plano cocido.
     fn viva(&self) -> bool {
         false
+    }
+    /// Filas que quedan para los datos de una lista tras las líneas que la
+    /// acompañan (T43). El vivo la mide en caliente y cuenta el envoltorio
+    /// real de cada acompañante (una barra de objetivo con ruta larga son
+    /// tres filas, no una); None = sin límite conocido, que es el plano: allí
+    /// las listas salen enteras y no se promete paginación.
+    fn filas_para(&self, _otras: &[&str]) -> Option<usize> {
+        None
     }
     /// Nota breve que el operador debe ver DESPUÉS de la sección en curso
     /// (T41): el renderer de texto la imprime tal cual; el vivo la retiene y
@@ -111,7 +131,7 @@ pub fn key_from_line(line: &str) -> Key {
     if s.eq_ignore_ascii_case("esc") || s == "\u{1b}" {
         return Key::Esc;
     }
-    if let Ok(n) = s.parse::<u8>() {
+    if let Ok(n) = s.parse::<usize>() {
         return Key::Num(n);
     }
     if let Some(c) = s.chars().next() {
@@ -915,7 +935,7 @@ pub fn run_fs_viewer(io: &mut dyn KeyIO, o: &CommonOpts) {
             Key::Num(0) => sel = None,
             Key::Num(n) => {
                 let kids = vis.kids(cur);
-                match kids.get((n - 1) as usize) {
+                match kids.get(n - 1) {
                     Some(&k) => sel = Some(k),
                     None => println_safe!("{}", textos::tf("rt_fs_no_entry", &[&(n)])),
                 }
@@ -1761,12 +1781,33 @@ pub fn ajuste_edit(
 /// fila partida desplazaría las siguientes, rompiendo esa paridad. Por eso la
 /// situación se acorta cuando hace falta — jamás se acortan el nº, el rango
 /// ni el tamaño, que son lo que permite atacar el islote.
+/// Con la altura conocida (`state.islotes_filas`, T43) la lista sale por
+/// páginas y una línea dice cuáles muestra y de cuántas; sin altura que
+/// respetar sale entera y no se promete ninguna tecla de página.
 pub fn islotes_lines(state: &AppState, islas: &[crate::mapfile::Island]) -> Vec<String> {
     // Ancho útil máximo del frame: ANCHO_MAX (78) − 2 bordes − 1 margen tras ║.
     const ANCHO_FILA: usize = 75;
     let plural = if islas.len() == 1 { textos::t("isl_singular") } else { textos::t("isl_plural") };
     let mut v = vec![textos::tf("isl_title", &[&(islas.len()), &(plural)])];
-    for (i, isl) in islas.iter().enumerate() {
+    // T43: con la altura conocida (el renderer la ajusta) la lista sale por
+    // páginas y el paginador dice cuántas filas muestra y cuántas hay. Sin
+    // altura que respetar (plano) sale la lista entera y no se promete ningún
+    // número de página.
+    let filas = state.islotes_filas;
+    let paginas = if filas > 0 {
+        islas.len().div_ceil(filas).max(1)
+    } else {
+        1
+    };
+    let pagina = state.islotes_pagina.min(paginas - 1);
+    let ini = pagina * filas;
+    let fin = if filas > 0 {
+        (ini + filas).min(islas.len())
+    } else {
+        islas.len()
+    };
+    for (j, isl) in islas[ini..fin].iter().enumerate() {
+        let i = ini + j;
         let marcado = state.marcados.contains(&i);
         // Situación en tres longitudes: la llena (la que se prefiere), la media
         // y la esencia. Se pinta la más larga que quepa en la fila.
@@ -1822,6 +1863,12 @@ pub fn islotes_lines(state: &AppState, islas: &[crate::mapfile::Island]) -> Vec<
         } else {
             format!("{base} · {situacion}")
         });
+    }
+    if filas > 0 && paginas > 1 {
+        v.push(textos::tf(
+            "isl_pager",
+            &[&(ini + 1), &fin, &(islas.len()), &(pagina + 1), &paginas],
+        ));
     }
     v.push(textos::t("isl_master_note"));
     v
@@ -2001,8 +2048,8 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                         None => return ExitCode::SUCCESS,
                     }
                 }
-                Key::Num(n) if n >= 1 && (n as usize) <= state.objetivos.len() => {
-                    state.objetivo = n as usize - 1;
+                Key::Num(n) if n >= 1 && n <= state.objetivos.len() => {
+                    state.objetivo = n - 1;
                     break;
                 }
                 _ => {}
@@ -2307,11 +2354,11 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                     None => return ExitCode::SUCCESS,
                 };
                 match key {
-                    Key::Num(k) if k >= 1 && (k as usize) <= opts.len() => {
+                    Key::Num(k) if k >= 1 && k <= opts.len() => {
                         match ajuste_edit(
                             &mut state,
                             &n.to_string(),
-                            &[&opts[k as usize - 1]],
+                            &[&opts[k - 1]],
                             solido,
                             dominio,
                         ) {
@@ -2483,6 +2530,26 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                                 end: i.start + i.len,
                             })
                             .collect();
+                        // T43: el renderer, que es el único que conoce la
+                        // pantalla, dice cuántas filas de datos caben: al cuerpo
+                        // del frame le descuentan la barra del objetivo, el
+                        // título, el paginador y la nota del maestro. Sin medida
+                        // (plano) la lista sale entera.
+                        let bar = objective_bar(&ctx);
+                        let plural = if islas.len() == 1 {
+                            textos::t("isl_singular")
+                        } else {
+                            textos::t("isl_plural")
+                        };
+                        let titulo = textos::tf("isl_title", &[&(islas.len()), &plural]);
+                        let nota = textos::t("isl_master_note");
+                        // La cuarta línea reservada es el paginador: se reserva
+                        // con una fila testigo (cuesta una fila cuando la lista
+                        // cabe entera y no hace falta paginar — jamás miente).
+                        state.ajustar_islotes(
+                            view.filas_para(&[&bar, &titulo, &nota, "x"])
+                                .unwrap_or(0),
+                        );
                         let mut lines = vec![objective_bar(&ctx)];
                         lines.extend(islotes_lines(&state, &islas));
                         view.show_screen(&textos::t("scr_islotes"), &lines);
@@ -2490,8 +2557,19 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                             Some(k) => k,
                             None => return ExitCode::SUCCESS,
                         };
-                        // la máquina hace el toggle (Num), el salto (l) y la salida (Esc)
-                        state.next(key);
+                        // híbrido T43: un dígito suelto por teclado abre la
+                        // fila numérica y permite escribir 147; el Enter lo
+                        // cierra y la Esc lo abandona volviendo, sin Enter.
+                        // El click ya trae el número completo (paridad RF-3).
+                        match key {
+                            Key::Num(n) if n >= 1 && !io.tras_clic() && n <= 9 => {
+                                match io.read_number_from(&textos::t("rt_isl_num_q"), n) {
+                                    Some(m) => state.next(Key::Num(m)),
+                                    None => state.next(Key::Esc),
+                                }
+                            }
+                            k => state.next(k),
+                        };
                     }
                     Some(Err(e)) => {
                         view.show_screen(
@@ -3532,6 +3610,87 @@ mod tests {
         assert!(v[1].contains("939860792..939873456") && v[1].contains("12664 sectors"), "{}", v[1]);
         assert!(v[1].contains("MiB") && v[1].contains("pend"), "{}", v[1]);
         assert!(v[2].contains("hammered") && v[2].contains("retries 255"), "{}", v[2]);
+    }
+
+    #[test]
+    fn un_numero_largo_en_la_linea_es_numero_no_una_letra() {
+        // T43: con 941 islotes «300» no puede degradarse a Char('3') — el
+        // techo u8 del número dejaba fuera de alcance media lista incluso en
+        // el renderer plano, que sí lee la línea entera.
+        assert_eq!(key_from_line("300"), Key::Num(300));
+        assert_eq!(key_from_line("941"), Key::Num(941));
+        assert_eq!(key_from_line(" 4 "), Key::Num(4));
+    }
+
+    #[test]
+    fn la_lista_de_islotes_se_pagina_sin_perder_la_paridad_de_la_fila() {
+        // T43 (campo C: «no hay scroll y el número es de un dígito»): la
+        // lista ofrece páginas y la fila n sigue siendo la fila n, con su
+        // número completo impreso (click≡tecla sobre 141..160 sigue valiendo).
+        let mut st = AppState::nuevo(vec![], vec![]);
+        let islas: Vec<crate::mapfile::Island> = (0..941u64)
+            .map(|i| crate::mapfile::Island {
+                start: i * 10,
+                len: 3,
+                failed: 1,
+                scraped: 2,
+                retries_max: 3,
+            })
+            .collect();
+        st.islotes = islas
+            .iter()
+            .map(|i| super::super::app::Islote {
+                start: i.start,
+                end: i.start + i.len,
+            })
+            .collect();
+        st.ajustar_islotes(20);
+        st.islotes_pagina = 7;
+        let v = islotes_lines(&st, &islas);
+        // título + 20 filas + paginador + nota del maestro
+        assert_eq!(v.len(), 23, "{:#?}", v);
+        assert!(
+            v[1].starts_with(" □ 141.") && v[1].contains("1400..1403"),
+            "primera fila de la página: {}",
+            v[1]
+        );
+        assert!(v[20].starts_with(" □ 160."), "última fila de la página: {}", v[20]);
+        for l in &v[1..=20] {
+            assert!(l.chars().count() <= 75, "fila partida rompería el click: {}", l);
+        }
+        assert!(
+            v[21].contains("rows 141-160 of 941") && v[21].contains("[n]") && v[21].contains("[p]"),
+            "paginador honesto: {}",
+            v[21]
+        );
+        assert!(v[22].contains("master map is NOT edited"), "{}", v[22]);
+    }
+
+    #[test]
+    fn sin_paginacion_la_lista_de_islotes_sale_entera_sin_teclas_de_pagina() {
+        // El plano no tiene altura que respetar: imprime la lista completa y
+        // no promete teclas de página que no puede cumplir.
+        let mut st = AppState::nuevo(vec![], vec![]);
+        let islas: Vec<crate::mapfile::Island> = (0..941u64)
+            .map(|i| crate::mapfile::Island {
+                start: i * 10,
+                len: 3,
+                failed: 1,
+                scraped: 2,
+                retries_max: 3,
+            })
+            .collect();
+        st.islotes = islas
+            .iter()
+            .map(|i| super::super::app::Islote {
+                start: i.start,
+                end: i.start + i.len,
+            })
+            .collect();
+        let v = islotes_lines(&st, &islas);
+        assert_eq!(v.len(), 943, "título + 941 filas + nota del maestro");
+        assert!(!v.iter().any(|l| l.contains("[n]")), "{:#?}", v[1]);
+        assert!(v[941].starts_with(" □ 941."), "la última fila sigue ahí: {}", v[941]);
     }
 
     // ---- pasada-ventana derivada de los islotes ------------------------------

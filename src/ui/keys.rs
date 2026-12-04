@@ -33,7 +33,7 @@ pub fn key_from_key_event(k: &KeyEvent) -> Option<Key> {
         return None; // Alt/Meta/Super no tienen papel en el menú
     }
     match k.code {
-        KeyCode::Char(c) if c.is_ascii_digit() => Some(Key::Num((c as u8) - b'0')),
+        KeyCode::Char(c) if c.is_ascii_digit() => Some(Key::Num((c as u8 - b'0') as usize)),
         // Un cruce plano/cocido puede colar \n, \r o \t como Char sin
         // modificadores: Enter ya es KeyCode::Enter y el control no es tecla
         // de menú (si no, cada byte rezagado redibujaría la pantalla).

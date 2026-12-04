@@ -979,3 +979,142 @@ fn el_gate_declinado_se_anuncia_en_la_repintada() {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+#[test]
+#[ignore = "smoke PTY (T43): el menú vivo alcanza un islote de la página dos"]
+fn el_menu_vivo_alcanza_un_islote_de_la_pagina_dos() {
+    // Campo C 2026-12-04 con el mapa real de 941 islotes: en vivo el número
+    // era UNA tecla (solo 1..9) y la lista no se recorría, así que los islotes
+    // 23+ quedaban inalcanzables. Aquí: 40 islotes en una terminal de 30 filas
+    // (23 filas de datos) — escribir «35» debe marcar la fila 35 y llevar la
+    // lista a su página, y «p» debe traer la página uno de vuelta.
+    let dir = dir_de("islotes-pty");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let img = dir.join("img.raw");
+    std::fs::write(&img, vec![0u8; 64 * 1024]).unwrap();
+    // Fixture de daño: 40 tramos separados por tramos terminados (40 islotes,
+    // ordenados por tamaño), en el formato propio con dominio en sectores.
+    let txt = dir.join("danos.map.txt");
+    let mut cuerpo = String::from("# domain: 131072 sectores de 512 B\n");
+    let mut cur = 0u64;
+    for i in 0..40u64 {
+        let start = 100 + i * 2000;
+        let len = 100 + i;
+        if start > cur {
+            cuerpo.push_str(&format!("{:x} {:x} +\n", cur, start - cur));
+        }
+        cuerpo.push_str(&format!("{:x} {:x} -\n", start, len));
+        cur = start + len;
+    }
+    if cur < 131072 {
+        cuerpo.push_str(&format!("{:x} {:x} +\n", cur, 131072 - cur));
+    }
+    std::fs::write(&txt, cuerpo).unwrap();
+    let mapa = dir.join("danos.map");
+    // agujas UTF-8 (el byte string no admite escapes unicode): ■ de la fila 35
+    // y el paginador con su punto medio
+    const MARCA35: &str = "\u{25a0} 35.";
+    const PAGINA1: &str = "of 40 \u{b7} page 1/2";
+    let img_s = img.to_string_lossy().into_owned();
+    let mapa_s = mapa.to_string_lossy().into_owned();
+    let txt_s = txt.to_string_lossy().into_owned();
+    let est = Command::new(env!("CARGO_BIN_EXE_regrow"))
+        .args([
+            "maps",
+            "import",
+            &txt_s,
+            "--domain",
+            "131072",
+            "--out",
+            &mapa_s,
+        ])
+        .status()
+        .expect("import del fixture de islotes");
+    assert!(est.success(), "el fixture de 40 islotes debe importar");
+    unsafe {
+        let (master, slave) = abrir_pty(120, 30);
+        let mut child = lanzar(master, slave, &["menu", &img_s, "--map", &mapa_s], &[]);
+        let mut out: Vec<u8> = Vec::new();
+        let t0 = Instant::now();
+        // EXPERT → ISLOTES (9 → 7) con la lista ya paginada
+        teclear(master, b"9");
+        std::thread::sleep(Duration::from_millis(600));
+        drain(master, &mut out);
+        teclear(master, b"7");
+        let mut visto_lista = false;
+        while t0.elapsed() < Duration::from_secs(10) {
+            drain(master, &mut out);
+            if encontrar(&out, b"40 islets").is_some()
+                && encontrar(&out, PAGINA1.as_bytes()).is_some()
+            {
+                // el frame llega por trozos: la lista y su paginador tienen
+                // que verse juntos, no por separado
+                visto_lista = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(
+            visto_lista && encontrar(&out, PAGINA1.as_bytes()).is_some(),
+            "la lista debe decir qué filas muestra: {}",
+            String::from_utf8_lossy(&out)
+        );
+        // El número se escribe en la fila del prompt: 3 · 5 · Enter
+        teclear(master, b"3");
+        std::thread::sleep(Duration::from_millis(400));
+        drain(master, &mut out);
+        teclear(master, b"5");
+        std::thread::sleep(Duration::from_millis(400));
+        drain(master, &mut out);
+        teclear(master, b"\r");
+        let mut marcado_dos = false;
+        while t0.elapsed() < Duration::from_secs(10) {
+            drain(master, &mut out);
+            if encontrar(&out, MARCA35.as_bytes()).is_some()
+                && encontrar(&out, b"page 2/2").is_some()
+            {
+                marcado_dos = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(
+            marcado_dos,
+            "«35» debe marcar la fila 35 y mostrar su página: {}",
+            String::from_utf8_lossy(&out)
+        );
+        // y la página uno vuelve con «p», con su ■ intacto en la dos
+        teclear(master, b"p");
+        std::thread::sleep(Duration::from_millis(700));
+        drain(master, &mut out);
+        assert!(
+            encontrar(&out, b"page 1/2").is_some(),
+            "«p» regresa a la página uno: {}",
+            String::from_utf8_lossy(&out)
+        );
+        // «n» vuelve a la dos; la Esc sale sin Enter y la sesión cierra limpia
+        teclear(master, b"n");
+        std::thread::sleep(Duration::from_millis(700));
+        drain(master, &mut out);
+        assert!(
+            encontrar(&out, b"page 2/2").is_some() && encontrar(&out, MARCA35.as_bytes()).is_some(),
+            "«n» regresa a la página dos con su marca: {}",
+            String::from_utf8_lossy(&out)
+        );
+        teclear(master, b"\x1b"); // Esc: volver al EXPERT, sin Enter
+        std::thread::sleep(Duration::from_millis(600));
+        drain(master, &mut out);
+        assert!(
+            encontrar(&out, b"EXPERT MENU").is_some(),
+            "Esc debe sacar de ISLOTES sin Enter: {}",
+            String::from_utf8_lossy(&out)
+        );
+        teclear(master, b"q");
+        std::thread::sleep(Duration::from_millis(600));
+        let st = esperar_hijo(&mut child, master, 15);
+        limpiar(master, slave);
+        assert_eq!(st.map(|s| s.code()), Some(Some(0)), "salida limpia tras el bisturí");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

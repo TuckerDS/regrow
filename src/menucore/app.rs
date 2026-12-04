@@ -143,7 +143,10 @@ pub enum Screen {
 /// Tecla normalizada por el renderer (ratón y teclado llegan aquí igual).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Key {
-    Num(u8),
+    /// Número de una opción o de una fila de lista. `usize` (T43): con los
+    /// 941 islotes reales del mapa de campo, `u8` recortaba «300» a una letra
+    /// y dejaba media lista fuera de alcance hasta en el renderer plano.
+    Num(usize),
     Char(char),
     Enter,
     Esc,
@@ -305,6 +308,11 @@ pub struct AppState {
     pub pendientes: Vec<Pendiente>,
     pub islotes: Vec<Islote>,
     pub marcados: Vec<usize>,
+    /// Paginación de la lista de islotes (T43): página en curso (0-based) y
+    /// filas de datos que caben en la pantalla. `islotes_filas = 0` significa
+    /// «sin paginación»: el plano imprime la lista entera.
+    pub islotes_pagina: usize,
+    pub islotes_filas: usize,
     /// Ventana derivada de los islotes marcados, en trámite del anuncio al
     /// lanzamiento (la deriva el renderer; `None` = no hay ventana pendiente).
     pub ventana: Option<VentanaIslotes>,
@@ -338,6 +346,8 @@ impl AppState {
             pendientes,
             islotes: Vec::new(),
             marcados: Vec::new(),
+            islotes_pagina: 0,
+            islotes_filas: 0,
             ventana: None,
             destino_rescue_existe: false,
             confirmacion: None,
@@ -547,6 +557,41 @@ impl AppState {
         }
     }
 
+    /// cuántas filas de datos caben en la pantalla (lo dice el renderer, que
+    /// es el único que conoce el tamaño de la terminal; 0 = sin paginación).
+    pub fn ajustar_islotes(&mut self, filas: usize) {
+        self.islotes_filas = filas;
+        let tope = self.islotes_paginas().saturating_sub(1);
+        self.islotes_pagina = self.islotes_pagina.min(tope);
+    }
+
+    /// Páginas de la lista (ceil). Sin paginación hay una sola página.
+    pub fn islotes_paginas(&self) -> usize {
+        if self.islotes_filas == 0 {
+            return 1;
+        }
+        self.islotes.len().div_ceil(self.islotes_filas)
+    }
+
+    /// Lleva la página a la fila `i` (0-based) para que el ■ se vea (T43).
+    fn islotes_ir_a(&mut self, i: usize) {
+        if self.islotes_filas == 0 {
+            return;
+        }
+        self.islotes_pagina = i / self.islotes_filas;
+        let tope = self.islotes_paginas().saturating_sub(1);
+        self.islotes_pagina = self.islotes_pagina.min(tope);
+    }
+
+    fn islotes_pagina_ve(&mut self, delta: isize) {
+        if self.islotes_filas == 0 {
+            return;
+        }
+        let tope = self.islotes_paginas().saturating_sub(1) as isize;
+        let nueva = (self.islotes_pagina as isize + delta).clamp(0, tope);
+        self.islotes_pagina = nueva as usize;
+    }
+
     pub fn next(&mut self, key: Key) -> Transition {        use Screen::{
             Ajuste, AjusteCampo, Cierre, DriveMap, Estado, HomeExpert, HomeSimple, Islotes,
             IslotesVentana, Launch, Objetivo, Pause, Reanudar, Run, ViewerFs, ViewerMaps,
@@ -582,8 +627,8 @@ impl AppState {
         }
         match self.screen {
             Objetivo => match key {
-                Key::Num(n) if n >= 1 && (n as usize) <= self.objetivos.len() => {
-                    self.objetivo = n as usize - 1;
+                Key::Num(n) if n >= 1 && n <= self.objetivos.len() => {
+                    self.objetivo = n - 1;
                     self.volver()
                 }
                 Key::Char('r') => Transition::PedirRuta,
@@ -755,8 +800,8 @@ impl AppState {
                 }
             }
             Reanudar => match key {
-                Key::Num(n) if n >= 1 && (n as usize) <= self.pendientes.len() => {
-                    self.reanudar_unit = Some(self.pendientes[n as usize - 1].unit);
+                Key::Num(n) if n >= 1 && n <= self.pendientes.len() => {
+                    self.reanudar_unit = Some(self.pendientes[n - 1].unit);
                     self.ir(Launch(Action::Reanudar))
                 }
                 Key::Esc => self.volver(),
@@ -764,11 +809,27 @@ impl AppState {
             },
             Islotes => match key {
                 Key::Num(n) => {
-                    // marcar/desmarcar es toggle; la pantalla no cambia
-                    self.marcar_islote(n as usize);
-                    Transition::Nada
+                    // marcar/desmarcar es toggle; la pantalla no cambia. Con
+                    // lista paginada la página salta a la fila marcada para
+                    // que el ■ quede a la vista (T43).
+                    if self.marcar_islote(n) {
+                        self.islotes_ir_a(n - 1);
+                        Transition::Nada
+                    } else {
+                        self.invalida(key)
+                    }
                 }
                 Key::Char('l') => self.ir(IslotesVentana),
+                // T43: la lista cabida en pantalla se recorre con páginas
+                // honestas (se agotan en los extremos, jamás rodean).
+                Key::Char('n') => {
+                    self.islotes_pagina_ve(1);
+                    Transition::Nada
+                }
+                Key::Char('p') => {
+                    self.islotes_pagina_ve(-1);
+                    Transition::Nada
+                }
                 Key::Esc => self.volver(),
                 _ => Transition::Nada,
             },
@@ -1349,6 +1410,68 @@ mod tests {
     }
 
     #[test]
+    fn un_numero_grande_de_la_lista_marca_y_la_pagina_salta_a_su_fila() {
+        // T43 (campo C 2026-12-04, fase3.map con 941 islotes): en vivo la
+        // lectura era UNA tecla, así que el número largo no existía y los
+        // islotes 23+ quedaban inalcanzables. El número es un entero.
+        let mut a = app();
+        a.screen = Screen::Islotes;
+        a.islotes = (0..941u64)
+            .map(|i| Islote {
+                start: i * 10,
+                end: i * 10 + 5,
+            })
+            .collect();
+        a.ajustar_islotes(20);
+        assert_eq!(a.next(Key::Num(147)), Transition::Nada);
+        assert!(a.marcados.contains(&146), "el islote 147 quedó marcado");
+        assert_eq!(
+            a.islotes_pagina, 7,
+            "la página salta para que la fila marcada sea visible"
+        );
+    }
+
+    #[test]
+    fn el_paginador_de_islotes_avanza_honesto_y_se_agota_sin_rodear() {
+        let mut a = app();
+        a.screen = Screen::Islotes;
+        a.islotes = (0..941u64)
+            .map(|i| Islote {
+                start: i * 10,
+                end: i * 10 + 5,
+            })
+            .collect();
+        a.ajustar_islotes(20);
+        assert_eq!(a.islotes_paginas(), 48, "ceil(941 / 20)");
+        for _ in 0..5 {
+            a.next(Key::Char('n'));
+        }
+        assert_eq!(a.islotes_pagina, 5);
+        a.islotes_pagina = 47;
+        a.next(Key::Char('n'));
+        assert_eq!(a.islotes_pagina, 47, "la última página no se salta ni rodea");
+        a.next(Key::Char('p'));
+        assert_eq!(a.islotes_pagina, 46);
+        for _ in 0..60 {
+            a.next(Key::Char('p'));
+        }
+        assert_eq!(a.islotes_pagina, 0, "el principio es un muro honesto");
+    }
+
+    #[test]
+    fn un_numero_fuera_de_la_lista_de_islotes_avisa_sin_marcar_nada() {
+        // T43 con el aviso que ya existe (T41): el operador tiene que ver que
+        // su número no estaba en la lista, no recibir silencio.
+        let mut a = app();
+        a.screen = Screen::Islotes;
+        a.islotes = vec![Islote { start: 0, end: 10 }];
+        a.ajustar_islotes(20);
+        assert_eq!(a.next(Key::Num(2000)), Transition::Nada);
+        assert!(a.marcados.is_empty(), "fuera de la lista no se marca nada");
+        assert!(a.take_aviso_bad(), "la pantalla debe decir «opción inválida»");
+    }
+
+    #[test]
     fn el_cierre_con_pendientes_no_persegue_con_los_islotes() {
         // Cierre con pendientes ⇒ ISLOTES. Desde ISLOTES, Esc tiene que devolver
         // al MENÚ: si el cierre se queda en la pila, Esc reabre el mismo cierre
@@ -1415,7 +1538,7 @@ mod tests {
         // fila de terminal → tecla que la máquina debe recibir
         assert_eq!(from_mouse(&tap(1), &l), None, "la barra de objetivo no es clicable");
         assert_eq!(from_mouse(&tap(2), &l), None, "el título no es clicable");
-        for (row, n) in [(3u16, 1u8), (4, 2), (5, 3), (6, 4), (7, 5), (8, 9), (9, 0)] {
+        for (row, n) in [(3u16, 1usize), (4, 2), (5, 3), (6, 4), (7, 5), (8, 9), (9, 0)] {
             assert_eq!(from_mouse(&tap(row), &l), Some(Key::Num(n)), "fila {row}");
         }
         // y la equivalencia es REAL: el mismo next() produce la misma transición
