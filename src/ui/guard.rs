@@ -48,23 +48,20 @@ impl TermGuard {
     /// El ratón es conveniencia: su fallo NO invalida el guard.
     pub fn enter() -> Self {
         use crate::ui::guard::crossterm_io::{enable_raw_mode, disable_raw_mode, EnterOrLeave};
-        let alt_ok = EnterOrLeave::enter().is_ok();
-        let raw_ok = enable_raw_mode().is_ok();
-        if alt_ok && raw_ok {
-            let _ = mouse_press_on(&mut std::io::stdout()); // conveniencia, puede fallar
-            GUARD_ACTIVO.store(true, Ordering::SeqCst);
-            TermGuard { activo: true }
-        } else {
-            // rollback de lo que medio entró
-            if alt_ok {
-                let _ = EnterOrLeave::leave();
-            }
-            if raw_ok {
-                let _ = disable_raw_mode();
-            }
-            let _ = mouse_press_off(&mut std::io::stdout());
-            TermGuard { activo: false }
+        // El raw mode es la puerta: sin él no hay modo vivo que guardar. Y no
+        // se escribe pantalla alternativa sobre una salida que no es terminal
+        // (en CI era ruido; en campo, basura en un pipe).
+        if enable_raw_mode().is_err() {
+            return TermGuard { activo: false };
         }
+        let alt_ok = EnterOrLeave::enter().is_ok();
+        if !alt_ok {
+            let _ = disable_raw_mode();
+            return TermGuard { activo: false };
+        }
+        let _ = mouse_press_on(&mut std::io::stdout()); // conveniencia, puede fallar
+        GUARD_ACTIVO.store(true, Ordering::SeqCst);
+        TermGuard { activo: true }
     }
     pub fn esta_activo(&self) -> bool {
         self.activo

@@ -6,6 +6,26 @@ y el versionado sigue [Semantic Versioning](https://semver.org/lang/es/).
 
 ## [Unreleased]
 
+### Fixed
+
+- Windows: escribir el sello `Created=` del log de registros ya no puede
+  abortar el programa. El sello local se calcula ahora con
+  `GetTimeZoneInformation` y la variante propia del formato `asctime`; el
+  CRT de Windows (`_localtime64` + `asctime`) quedó retirado: validaba el
+  `struct tm` con reglas propias y abortaba el proceso entero con fast-fail
+  `0xc0000409`, demostrado en los runners de CI al escribir el footer. Los
+  binarios de Windows de 0.8.0 estaban afectados por este defecto.
+- Windows: cerrar una pasada que no escribió nada ya no aborta con
+  `Access is denied`. El flush final solo se pide cuando hay escrituras
+  pendientes (`FileImage` y `RawDisk` lo registran); antes el cierre exigía
+  fsync también sobre destinos abiertos en solo lectura, algo que Unix
+  tolera y Windows rechaza.
+- Windows: el guard de terminal ya no se declara activo sin terminal. El
+  raw mode exige un fd de terminal real (`_isatty`); sin él `TermGuard`
+  queda inactivo y no se escriben secuencias de pantalla alternativa sobre
+  una salida redirigida (crossterm declaraba el modo activo incluso con
+  stdin a un pipe).
+
 ## [0.8.0] - 2026-12-04
 
 ### Added

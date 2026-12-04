@@ -4355,10 +4355,18 @@ mod tests {
             self.n
         }
         fn read_sector(&mut self, _lba: u64, buf: &mut [u8; source::SECTOR_SIZE]) -> std::io::Result<()> {
+            let t0 = Instant::now();
             for b in buf.iter_mut() {
                 *b = 0x5A;
             }
-            std::thread::sleep(self.tick);
+            // Pacing con reloj de pared, no con la función de sueño: el
+            // scheduler de Windows da a Sleep() quanta de decenas de ms y
+            // aquí se mide la CADENCIA del motor, no la puntualidad del SO
+            // durmiendo (hallazgo CI Windows 2026-12-04: la cadencia subió
+            // a ~1,1 s por sector con sleep de 30 µs).
+            while t0.elapsed() < self.tick {
+                std::hint::spin_loop();
+            }
             Ok(())
         }
         fn write_sector(&mut self, _lba: u64, buf: &[u8; source::SECTOR_SIZE]) -> std::io::Result<()> {

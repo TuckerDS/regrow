@@ -639,8 +639,11 @@ pub fn format_hms(total_secs: u64) -> String {
 /// `asctime` para el footer del log: `Wed Jan 14 02:39:16 2026`,
 /// en **hora local** (bug de campo 2026-11-19: el sello se escribía en UTC,
 /// desfasado 1 h respecto del reloj del usuario). Unix: `localtime_r` +
-/// `strftime`; Windows: `_localtime64` + `asctime`. El `struct tm` se trata
-/// como búfer opaco (jamás leemos sus campos; misma política que termios).
+/// `strftime`; Windows: `GetTimeZoneInformation` (kernel32) + nuestra
+/// variante UTC. El CRT de Windows (`_localtime64` + `asctime`) quedó
+/// retirado el 2026-12-04: valida el `struct tm` con reglas propias y, si
+/// algo le parece fuera de rango, aborta el proceso entero con fast-fail
+/// `0xc0000409` — quedó demostrado en los runners de CI para Windows.
 pub fn format_asctime(secs_since_epoch: i64) -> String {
     #[cfg(unix)]
     {
@@ -669,28 +672,63 @@ pub fn format_asctime(secs_since_epoch: i64) -> String {
     }
     #[cfg(windows)]
     {
+        // Desfase local↔UTC según kernel32, sin tocar el CRT: `bias` es
+        // positivo al oeste de UTC (local = UTC − bias minutos) y con
+        // TIME_ZONE_ID_DAYLIGHT (2) manda el sesgo de verano activo.
+        #[derive(Clone, Copy)]
+        #[repr(C)]
+        struct SystemTime {
+            w_year: u16,
+            w_month: u16,
+            w_day_of_week: u16,
+            w_day: u16,
+            w_hour: u16,
+            w_minute: u16,
+            w_second: u16,
+            w_milliseconds: u16,
+        }
+        // Layout documentado de TIME_ZONE_INFORMATION (172 B).
+        #[repr(C)]
+        struct Tzi {
+            bias: i32,
+            standard_name: [u16; 32],
+            standard_date: SystemTime,
+            standard_bias: i32,
+            daylight_name: [u16; 32],
+            daylight_date: SystemTime,
+            daylight_bias: i32,
+        }
         extern "C" {
-            fn _localtime64(timep: *const i64, result: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
-            fn asctime(tm: *const core::ffi::c_void) -> *const u8;
+            fn GetTimeZoneInformation(tzi: *mut Tzi) -> u32;
         }
-        let mut tm = [0u64; 16];
-        unsafe {
-            if !_localtime64(&secs_since_epoch, tm.as_mut_ptr() as *mut core::ffi::c_void).is_null() {
-                let p = asctime(tm.as_ptr() as *const core::ffi::c_void);
-                if !p.is_null() {
-                    let mut v: Vec<u8> = Vec::with_capacity(26);
-                    for i in 0..32usize {
-                        let c = *p.add(i);
-                        if c == 0 {
-                            break;
-                        }
-                        v.push(c);
-                    }
-                    return String::from_utf8_lossy(&v).trim_end().to_string();
-                }
-            }
-        }
-        format_asctime_utc(secs_since_epoch)
+        let st0 = SystemTime {
+            w_year: 0,
+            w_month: 0,
+            w_day_of_week: 0,
+            w_day: 0,
+            w_hour: 0,
+            w_minute: 0,
+            w_second: 0,
+            w_milliseconds: 0,
+        };
+        let mut tzi = Tzi {
+            bias: 0,
+            standard_name: [0; 32],
+            standard_date: st0,
+            standard_bias: 0,
+            daylight_name: [0; 32],
+            daylight_date: st0,
+            daylight_bias: 0,
+        };
+        assert_eq!(core::mem::size_of::<Tzi>(), 172, "TIME_ZONE_INFORMATION documentado");
+        let id = unsafe { GetTimeZoneInformation(&mut tzi) };
+        let bias = match id {
+            0 => 0, // UTC puro
+            1 | 2 => (tzi.bias + if id == 2 { tzi.daylight_bias } else { 0 }) as i64,
+            // -1: fallo leyendo la zona horaria ⇒ sello UTC, mejor que abortar.
+            _ => 0,
+        };
+        format_asctime_utc(secs_since_epoch - bias * 60)
     }
     #[cfg(not(any(unix, windows)))]
     {
@@ -910,6 +948,28 @@ mod tests {
         // Sello local: formato asctime válido (día de semana + mes + hora).
         let local = format_asctime(1768358356);
         assert!(local.starts_with("Wed Jan 1") && local.ends_with("2026"), "{local}");
+    }
+
+    /// Regresión (CI Windows 2026-12-04): el sello local jamás debe abortar
+    /// el proceso, ni con épocas raras. Con el CRT de Windows dentro, un
+    /// simple `format_asctime` mataba el binario entero (fast-fail
+    /// 0xc0000409); el sello debe salir bien formado siempre.
+    #[test]
+    fn el_sello_local_no_aborta_con_epocas_extremas() {
+        for secs in [0, 946_684_800, 1_768_358_356, 2_147_483_647, 4_102_444_800, -86_400] {
+            let s = format_asctime(secs);
+            // Forma asctime: «Wed Jan 14 02:39:16 2026» — tres letras de
+            // día, tres de mes, hora HH:MM:SS y año numérico al final.
+            let head: Vec<&str> = s.split(' ').filter(|t| !t.is_empty()).collect();
+            assert!(head.len() >= 5, "sello malformedo {s:?} (época {secs})");
+            assert_eq!(head[0].len(), 3, "día de semana de 3 letras: {s:?}");
+            assert_eq!(head[1].len(), 3, "mes de 3 letras: {s:?}");
+            assert!(head[3].contains(':'), "hora HH:MM:SS: {s:?}");
+            assert!(
+                head[4].len() >= 4 && head[4].chars().all(|c| c.is_ascii_digit()),
+                "año numérico: {s:?}"
+            );
+        }
     }
 
     #[test]
