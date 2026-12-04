@@ -30,7 +30,13 @@ pub fn terminal_capaz(stdin_tty: bool, stdout_tty: bool, term: Option<&str>, siz
         Some(t) if t == "dumb" || t.is_empty() => return false,
         Some(_) => {}
     }
-    let (w, h) = size;
+    vivo_posible(size.0, size.1)
+}
+
+/// T35 (RF-12): los mismos mínimos del arranque medidos EN CALIENTE. Lo usa
+/// el renderer vivo en cada trazo para decidir: repintar, degradar a plano
+/// sin restos o recuperar el panel. Un solo umbral en toda la casa.
+pub fn vivo_posible(w: u16, h: u16) -> bool {
     w >= MIN_ANCHO && h >= MIN_ALTO
 }
 
@@ -85,6 +91,25 @@ mod tests {
         assert!(!terminal_capaz(true, true, Some("xterm"), (80, 23)));
         // size() fallido (0,0): degradar, no pintar a ciegas
         assert!(!terminal_capaz(true, true, Some("xterm"), (0, 0)));
+    }
+
+    #[test]
+    fn vivo_posible_mide_lo_mismo_que_la_puerta_de_arranque() {
+        // T35 (RF-12): el gate EN CALIENTE usa exactamente los mínimos de la
+        // puerta de arranque — no puede haber dos umbrales en la casa.
+        assert!(vivo_posible(MIN_ANCHO, MIN_ALTO));
+        assert!(!vivo_posible(MIN_ANCHO - 1, MIN_ALTO));
+        assert!(!vivo_posible(MIN_ANCHO, MIN_ALTO - 1));
+        assert!(!vivo_posible(40, 10), "la talla del campo A7 debe degradar");
+        assert!(vivo_posible(200, 60));
+        assert!(!vivo_posible(0, 0), "tamaño desconocido no es vivo");
+        // paridad con la decisión de arranque: mismo tamaño, mismo veredicto
+        for (w, h) in [(80, 24), (79, 24), (80, 23), (120, 40)] {
+            assert_eq!(
+                terminal_capaz(true, true, Some("xterm"), (w, h)),
+                vivo_posible(w, h)
+            );
+        }
     }
 
     #[test]

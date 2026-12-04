@@ -2116,7 +2116,7 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                 if matches!(tr, Transition::Salir) {
                     return ExitCode::SUCCESS;
                 }
-                if tr == Transition::Nada && key != Key::Enter {
+                if tr == Transition::Nada && key != Key::Enter && key != Key::Resize {
                     println!("{}", textos::t("rt_bad_option"));
                 }
             }
@@ -2132,7 +2132,7 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                 if matches!(tr, Transition::Salir) {
                     return ExitCode::SUCCESS;
                 }
-                if tr == Transition::Nada && key != Key::Enter {
+                if tr == Transition::Nada && key != Key::Enter && key != Key::Resize {
                     println!("{}", textos::t("rt_bad_option"));
                 }
             }
@@ -2202,7 +2202,7 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                         }
                     }
                 }
-                if tr == Transition::Nada && key != Key::Enter {
+                if tr == Transition::Nada && key != Key::Enter && key != Key::Resize {
                     println!("{}", textos::t("rt_bad_option"));
                 }
             }

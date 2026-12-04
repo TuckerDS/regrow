@@ -147,6 +147,9 @@ pub enum Key {
     Char(char),
     Enter,
     Esc,
+    /// T35 (RF-12): la terminal cambió de tamaño. No es una tecla del
+    /// operador: la máquina no se mueve; el renderer repinta al nuevo tamaño.
+    Resize,
 }
 
 /// Lo que la máquina sabe que quiere el operador cuando una pasada termina o se
@@ -530,6 +533,10 @@ impl AppState {
         };
         // Transversales (flujo §4): q sale desde todas; O alcanza el selector
         // desde todas; E cambia de modo salvo mientras hay pasada en curso.
+        if key == Key::Resize {
+            // T35 (RF-12): un resize jamás mueve la máquina — Nada ordena repintar.
+            return Transition::Nada;
+        }
         if matches!(key, Key::Char('q') | Key::Char('Q')) {
             return Transition::Salir;
         }
@@ -1564,5 +1571,32 @@ mod tests {
         let mut c = app();
         c.screen = Screen::Launch(Action::Rescue);
         assert_eq!(c.next(Key::Enter), Transition::Ejecutar(Action::Rescue));
+    }
+
+    #[test]
+    fn el_resize_no_mueve_la_maquina() {
+        // T35 (RF-12): cambiar el tamaño de la terminal no es una tecla del
+        // operador. La máquina no hace NADA con él — solo ordena repintar.
+        // Desde cualquier pantalla, Resize es `Nada` y jamás cambia la pantalla.
+        let mut a = app();
+        for (screen, nombre) in [
+            (Screen::Objetivo, "OBJETIVO"),
+            (Screen::HomeSimple, "HOME simple"),
+            (Screen::HomeExpert, "HOME experto"),
+            (Screen::Group(Group::Pasadas), "GROUP"),
+            (Screen::Launch(Action::Scan), "LAUNCH"),
+            (Screen::Ajuste, "AJUSTE"),
+            (Screen::AjusteCampo(7), "AJUSTE campo"),
+            (Screen::Islotes, "ISLOTES"),
+            (Screen::Cierre { pendientes: true }, "CIERRE"),
+        ] {
+            a.screen = screen;
+            assert_eq!(
+                a.next(Key::Resize),
+                Transition::Nada,
+                "Resize debe ser Nada en {nombre}"
+            );
+            assert_eq!(a.screen, screen, "Resize no debe salir de {nombre}");
+        }
     }
 }

@@ -101,6 +101,13 @@ y el versionado sigue [Semantic Versioning](https://semver.org/lang/es/).
 - El panel de cierre de la interfaz viva se lee en el idioma de la interfaz:
   el título llegaba cocido en español («CIERRE DE PASADA» bajo una interfaz
   inglesa); ahora viaja desde el catálogo, como el de cualquier pantalla.
+- La interfaz viva responde al cambio de tamaño de la terminal en caliente:
+  cada pantalla se redibuja de inmediato al nuevo tamaño, sin esperar otra
+  tecla del operador (antes un resize con la interfaz activa dejaba restos
+  del frame antiguo y no recuperaba al agrandar). Bajo el mínimo vivo
+  (80×24) la vista baja limpia a texto plano, con el aviso de degradación,
+  y recupera el panel vivo cuando el tamaño vuelve; el panel de progreso en
+  plena pasada y los prompts en curso aplican la misma regla.
 
 ## [0.7.0] - 2026-12-02
 

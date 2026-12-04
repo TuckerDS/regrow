@@ -375,6 +375,9 @@ pub fn run_pass(
     let mut post = PostPasada::Ninguna;
     let mut vista = Vista::Ejecucion;
     let cadencia = Duration::from_millis(PANEL_REFRESCO_MS);
+    // T35 (RF-12): en modo plano (bajo el mínimo vivo) el bloque completo se
+    // imprime al cambiar de vista o de tamaño; después solo la fila de avance.
+    let mut prev_plano: Option<(u8, u16, u16)> = None;
     loop {
         // 1) drenar todo lo que la pasada haya dicho (nunca al revés: el
         //     render no puede hacer esperar al motor)
@@ -407,7 +410,7 @@ pub fn run_pass(
                 stats_lines(&est, cuerpo, usable, rango),
             ),
         };
-        pinta(&layout::frame(&titulo, &lines, w, h), h);
+        pinta_o_degrada((&titulo, &lines), w, h, &vista, &est, rango, &mut prev_plano);
         // 3) teclas y cadencia: poll con timeout ⇒ refresco ≤ PANEL_REFRESCO_MS
         if event::poll(cadencia).unwrap_or(false) {
             if let Ok(Event::Key(k)) = event::read() {
@@ -538,6 +541,65 @@ fn pinta(frame: &[String], h: u16) {
     // la fila del prompt queda limpia bajo el frame
     let _ = queue!(out, MoveTo(0, h.saturating_sub(1)), Clear(ClearType::UntilNewLine));
     let _ = out.flush();
+}
+
+/// T35 (RF-12): el panel mide la puerta viva en cada refresco. Con tamaño vivo
+/// pinta el frame (y recupera el panel si había degradación caliente); bajo el
+/// mínimo baja limpio a plano SIN restos y el avance queda visible con la
+/// semántica de la barra de 0.7.0.
+fn pinta_o_degrada(
+    pantalla: (&str, &[String]),
+    w: u16,
+    h: u16,
+    vista: &Vista,
+    est: &EstadoPanel,
+    rango: (u32, u32),
+    prev_plano: &mut Option<(u8, u16, u16)>,
+) {
+    let (titulo, lines) = pantalla;
+    if crate::ui::vivo_posible(w, h) {
+        if super::live::degradado() {
+            super::live::subir_a_vivo();
+        }
+        pinta(&layout::frame(titulo, lines, w, h), h);
+        return;
+    }
+    if !super::live::plano() {
+        super::live::bajar_a_plano_hot();
+    }
+    let llave = (vista_tag(vista), w, h);
+    if *prev_plano != Some(llave) {
+        println!("{titulo}");
+        for l in lines {
+            println!("{l}");
+        }
+        *prev_plano = Some(llave);
+    } else if matches!(vista, Vista::Ejecucion) {
+        // una sola fila de avance: el MISMO token del catálogo que usa el
+        // frame (RF-11); en plano el `\r` es la barra de 0.7.0
+        if let Some(t) = &est.tick {
+            let total = (rango.1 - rango.0) as u64;
+            let done = (t.sector as u64).saturating_sub(rango.0 as u64);
+            let pct = done
+                .checked_mul(100)
+                .and_then(|m| m.checked_div(total))
+                .unwrap_or(0);
+            let _ = write!(
+                std::io::stdout(),
+                "\r{}",
+                textos::tf("rp_sector", &[&(t.sector), &(done), &(total), &(pct)])
+            );
+        }
+    }
+    let _ = std::io::stdout().flush();
+}
+
+fn vista_tag(v: &Vista) -> u8 {
+    match v {
+        Vista::Ejecucion => 0,
+        Vista::Pausa => 1,
+        Vista::Estadisticas => 2,
+    }
 }
 
 #[cfg(test)]

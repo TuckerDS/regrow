@@ -15,6 +15,9 @@
 //!   4. arranque pelado en terminal capaz ⇒ menú vivo que abre en la
 //!      pantalla OBJETIVO (selector único, sin pregunta plana; T28) y el
 //!      verbo `menu` (lo destapó la sesión A1 de campo 2026-12-03).
+//!   5. resize en caliente (T35, RF-12) ⇒ repinta sin tecla, degrada a plano
+//!      SIN restos bajo el mínimo y recupera el panel vivo al agrandar
+//!      (el defecto que destapó el campo A7 2026-12-04).
 //!
 //! Son `#[ignore]`: necesitan pseudo-terminal y binario de debug. Se
 //! ejecutan a propósito con `cargo test --test pty_smoke -- --ignored`.
@@ -65,7 +68,10 @@ extern "C" {
     fn ioctl(fd: c_int, req: c_ulong, ...) -> c_int;
     fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
     fn dup2(src: c_int, dst: c_int) -> c_int;
+    fn kill(pid: c_int, sig: c_int) -> c_int;
 }
+
+const SIGWINCH: c_int = 28; // el mismo número en macOS y Linux
 
 fn dir_de(prueba: &str) -> PathBuf {
     std::env::temp_dir().join(format!("regrow_t27_{}_{}", std::process::id(), prueba))
@@ -155,6 +161,16 @@ unsafe fn esperar_hijo(child: &mut Child, master: c_int, segundos: u64) -> Optio
 unsafe fn limpiar(master: c_int, slave: c_int) {
     close(master);
     close(slave);
+}
+
+/// Cambia el tamaño del PTY y entrega el señal al binario. El hijo no tiene
+/// el PTY como terminal controladora (hereda los fds por dup2), así que el
+/// kernel no le envía SIGWINCH por sí solo: el smoke lo envía a proceso, que
+/// es exactamente lo que crossterm convierte en `Event::Resize`.
+unsafe fn redimensionar(slave: c_int, pid: c_int, cols: u16, rows: u16) {
+    let ws = WinSize { rows, cols, xpix: 0, ypix: 0 };
+    assert_eq!(ioctl(slave, TIOCSWINSZ, &ws), 0, "TIOCSWINSZ (resize) falló");
+    assert_eq!(kill(pid, SIGWINCH), 0, "el SIGWINCH debía llegar al binario");
 }
 
 #[test]
@@ -553,6 +569,166 @@ fn esc_en_plena_pasada_deja_checkpoint() {
             !log.join("DISK1.ranges").exists(),
             "el sidecar de tramos quedó rezagado tras un cierre limpio"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+#[ignore = "smoke PTY (T35): resize en caliente repinta, degrada sin restos y recupera"]
+fn el_resize_en_caliente_redibuja() {
+    // El defecto del campo A7 (2026-12-04): el vivo solo repintaba al recibir
+    // otra tecla; un resize a media pasada dejaba restos del frame y no
+    // recuperaba al agrandar. RF-12 promete lo contrario, y este smoke la
+    // cobra en las tres fases del hallazgo:
+    //   1. LAUNCH bloqueado a la espera de Enter + resize ≥ mínimo ⇒ repinta
+    //      SIN tecla alguna.
+    //   2. en plena pasada + resize por debajo del mínimo ⇒ bajada limpia
+    //      (ratón suelto, alt-screen abandonada, aviso RF-2) y progreso plano.
+    //   3. agrandado en plena pasada ⇒ re-entrada a la alt-screen SIN tecla;
+    //      y el CIERRE bloqueado tras un ESC también repinta al redimensionar.
+    let dir = dir_de("resize");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    // 12 MiB con fsync por sector: la pasada dura lo bastante para que el
+    // resize caiga en plena pasada y el ESC también.
+    std::fs::write(dir.join("img.raw"), vec![0xA5u8; 12 * 1024 * 1024]).unwrap();
+    let img = dir.join("img.raw");
+    let log = dir.join("glog");
+
+    unsafe {
+        let (master, slave) = abrir_pty(100, 30);
+        let mut child = lanzar(
+            master,
+            slave,
+            &[
+                "menu",
+                img.to_str().unwrap(),
+                "--sync",
+                "sector",
+                "--log-dir",
+                log.to_str().unwrap(),
+            ],
+            &[],
+        );
+        let pid = child.id() as c_int;
+        let out: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let drainer = {
+            let (out, stop) = (out.clone(), stop.clone());
+            thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    drain(master, &mut out.lock().unwrap());
+                    thread::sleep(Duration::from_millis(30));
+                }
+                drain(master, &mut out.lock().unwrap());
+            })
+        };
+        let len_out = || out.lock().unwrap().len();
+        let desde = |n: usize| out.lock().unwrap()[n..].to_vec();
+        let contar = |needle: &[u8]| {
+            let v = out.lock().unwrap().clone();
+            v.windows(needle.len()).filter(|w| *w == needle).count()
+        };
+
+        // arranque vivo
+        let t0 = Instant::now();
+        while t0.elapsed() < Duration::from_secs(8) {
+            if encontrar(&out.lock().unwrap().clone(), b"\x1b[?1049h").is_some() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        assert!(
+            encontrar(&out.lock().unwrap().clone(), b"\x1b[?1049h").is_some(),
+            "el smoke exige una sesión viva arrancada"
+        );
+
+        // ── fase 1: LAUNCH bloqueado esperando Enter; un resize repinta solo
+        teclear(master, b"3"); // regenerar rango ⇒ pantalla LAUNCH
+        thread::sleep(Duration::from_millis(800));
+        let repintadas_1 = contar(b"\x1b[2J");
+        assert!(repintadas_1 >= 1, "LAUNCH debía pintarse al abrirse");
+        redimensionar(slave, pid, 90, 28);
+        thread::sleep(Duration::from_millis(1200));
+        assert!(
+            contar(b"\x1b[2J") > repintadas_1,
+            "RF-12: el resize debía repintar LAUNCH sin ninguna tecla"
+        );
+
+        // ejecutar la pasada (coreografía del smoke de checkpoint)
+        teclear(master, b"\r");
+        thread::sleep(Duration::from_millis(500));
+        teclear(master, b"y\r"); // gate de medio sin confirmar
+        thread::sleep(Duration::from_millis(400));
+        teclear(master, b"\r"); // primer sector: default
+        thread::sleep(Duration::from_millis(300));
+        teclear(master, b"\r"); // último sector: default ⇒ panel en marcha
+        thread::sleep(Duration::from_millis(1500));
+
+        // ── fase 2: en plena pasada, por debajo del mínimo ⇒ bajada limpia
+        let marca2 = len_out();
+        redimensionar(slave, pid, 40, 10);
+        thread::sleep(Duration::from_millis(1500));
+        let cola2 = desde(marca2);
+        let texto2 = String::from_utf8_lossy(&cola2).into_owned();
+        let salida_alt = encontrar(&cola2, b"\x1b[?1049l");
+        assert!(
+            salida_alt.is_some(),
+            "RF-12: bajo el mínimo la vista debió abandonar la alt-screen sin restos: {texto2}"
+        );
+        assert!(
+            encontrar(&cola2, b"\x1b[?1000l").is_some(),
+            "la bajada limpia también suelta el ratón (ritual del guard): {texto2}"
+        );
+        assert!(
+            encontrar(&cola2, b"non-interactive or tiny terminal").is_some(),
+            "RF-12 promete el aviso de degradación de RF-2 al bajar: {texto2}"
+        );
+        let desde_bajada = &cola2[salida_alt.unwrap()..];
+        assert!(
+            encontrar(desde_bajada, b"\x1b[?1049h").is_none(),
+            "degradado en caliente está PROHIBIDO reentrar en la alt-screen: {texto2}"
+        );
+        assert!(
+            encontrar(desde_bajada, b"%").is_some(),
+            "la pasada debe seguir visible EN PLANO con su progreso: {texto2}"
+        );
+        assert!(child.try_wait().unwrap().is_none(), "la pasada no puede morir por un resize");
+
+        // ── fase 3: agrandado en plena pasada ⇒ recupera el panel vivo SIN tecla
+        let marca3 = len_out();
+        redimensionar(slave, pid, 100, 30);
+        thread::sleep(Duration::from_millis(1500));
+        let texto3 = String::from_utf8_lossy(&desde(marca3)).into_owned();
+        assert!(
+            encontrar(&desde(marca3), b"\x1b[?1049h").is_some(),
+            "RF-12: al volver el tamaño mínimo la vista debió recuperar el panel vivo sin tecla: {texto3}"
+        );
+
+        // ESC ⇒ cierre bloqueado a la espera de tecla; otro resize lo repinta
+        teclear(master, b"\x1b");
+        thread::sleep(Duration::from_millis(1500));
+        let marca4 = len_out();
+        let pintadas_4 = contar(b"\x1b[2J");
+        redimensionar(slave, pid, 90, 28);
+        thread::sleep(Duration::from_millis(1200));
+        let texto4 = String::from_utf8_lossy(&desde(marca4)).into_owned();
+        assert!(
+            contar(b"\x1b[2J") > pintadas_4,
+            "RF-12: el CIERRE bloqueado también debió repintarse al redimensionar: {texto4}"
+        );
+
+        teclear(master, b"q");
+        thread::sleep(Duration::from_millis(600));
+        teclear(master, b"q");
+        stop.store(true, Ordering::Relaxed);
+        drainer.join().ok();
+        let st = esperar_hijo(&mut child, master, 20);
+        limpiar(master, slave);
+        assert!(st.is_some(), "el menú vivo no cerró tras el cierre: {texto4}");
+        assert_eq!(st.unwrap().code(), Some(0), "salir del menú vivo es un 0 limpio");
+        // el engine no sufrió el trayecto: ESC dejó su checkpoint en disco
+        assert!(log.join("DISK1.state").exists(), "la pasada abortada debió dejar checkpoint");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

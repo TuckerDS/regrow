@@ -34,6 +34,45 @@ use super::runpanel;
 /// los prompts se leen entonces por stdin cocido, como en 0.7.0.
 static PLANO: AtomicBool = AtomicBool::new(false);
 
+/// La vista está DEGRADADA por tamaño (bajo el mínimo vivo, RF-12). Distingue
+/// un plano caliente de una sección `with_plain`: la sección plana sube al
+/// terminar; la degradada solo sube cuando vuelve el tamaño mínimo.
+static DEGRADADO: AtomicBool = AtomicBool::new(false);
+
+/// El aviso de degradación (RF-2) se dice UNA vez por sesión, no por resize.
+static AVISO_DEGRADADO: AtomicBool = AtomicBool::new(false);
+
+pub fn degradado() -> bool {
+    DEGRADADO.load(Ordering::SeqCst)
+}
+
+/// T35 (RF-12): bajada caliente por debajo del mínimo vivo. Mismo ritual que
+/// el guard (ratón → alt-screen → raw mode, en ese orden) para que no queden
+/// restos, con el aviso de RF-2; la sesión queda con la semántica de terminal
+/// de 0.7.0 (línea canonical, Ctrl+C con checkpoint intacto).
+pub(crate) fn bajar_a_plano_hot() {
+    let _ = execute!(io::stdout(), DisableMouseCapture);
+    let _ = execute!(io::stdout(), LeaveAlternateScreen);
+    let _ = disable_raw_mode();
+    let _ = io::stdout().flush();
+    PLANO.store(true, Ordering::SeqCst);
+    DEGRADADO.store(true, Ordering::SeqCst);
+    if !AVISO_DEGRADADO.swap(true, Ordering::SeqCst) {
+        println!("{}", crate::textos::t("degrade_notice"));
+    }
+}
+
+/// T35 (RF-12): recuperación al volver el tamaño mínimo — subir a la pantalla
+/// viva (espejo del guard::enter). Quien llama repinta acto seguido.
+pub(crate) fn subir_a_vivo() {
+    let _ = enable_raw_mode();
+    let _ = execute!(io::stdout(), EnterAlternateScreen);
+    // espejo del guard::enter: la sesión viva captura el ratón de nuevo
+    let _ = execute!(io::stdout(), EnableMouseCapture);
+    PLANO.store(false, Ordering::SeqCst);
+    DEGRADADO.store(false, Ordering::SeqCst);
+}
+
 /// Latch del smoke PTY (T27): cuenta trazos emitidos. Solo existe en builds
 /// de debug; en release el disparador no se compila.
 #[cfg(debug_assertions)]
@@ -89,6 +128,11 @@ impl KeyReader {
                 Ok(ev) => ev,
                 Err(_) => return None, // terminal cerrada: como EOF en texto
             };
+            if matches!(ev, crossterm::event::Event::Resize { .. }) {
+                // T35 (RF-12): el resize no es una tecla del operador: viaja
+                // al renderer como Key::Resize y él repinta al nuevo tamaño.
+                return Some(Key::Resize);
+            }
             if let crossterm::event::Event::Mouse(m) = ev {
                 // paridad click≡tecla (RF-3): solo el botón izquierdo sobre
                 // una fila de opción; lo demás se ignora sin romper la sesión
@@ -127,6 +171,12 @@ impl KeyReader {
                 Ok(ev) => ev,
                 Err(_) => return None,
             };
+            if matches!(ev, crossterm::event::Event::Resize { .. }) {
+                // T35 (RF-12): la fila del prompt se redibuja al nuevo tamaño;
+                // lo que el operador llevaba escrito no se pierde.
+                self.draw_prompt(prompt, &buf)?;
+                continue;
+            }
             if let crossterm::event::Event::Key(k) = ev {
                 use crossterm::event::{KeyCode, KeyEventKind, KeyModifiers};
                 if k.kind != KeyEventKind::Press {
@@ -245,6 +295,23 @@ impl View for ScreenPainter {
             panic!("REGROW-PANIC-SMOKE");
         }
         let (w, h) = crossterm::terminal::size().unwrap_or((80, 24));
+        // T35 (RF-12): la puerta viva medida EN CALIENTE en cada trazo. Bajo
+        // el mínimo: bajada limpia y líneas planas sin frame (semántica 0.7.0,
+        // avisada por RF-2); si el tamaño vuelve, se recupera el panel vivo.
+        if !super::vivo_posible(w, h) {
+            if !plano() {
+                bajar_a_plano_hot();
+            }
+            *self.layout.borrow_mut() = FrameLayout { body: lines.to_vec(), body_top: 0 };
+            for l in lines {
+                println!("{l}");
+            }
+            return;
+        }
+        if degradado() {
+            // el tamaño volvió: la próxima fila pinta ya el frame vivo
+            self.subir();
+        }
         let f = layout::frame(title, lines, w, h);
         // publicar el cuerpo real SIN bordes para la paridad del ratón
         let body: Vec<String> = if f.len() >= 2 {
@@ -282,9 +349,15 @@ impl View for ScreenPainter {
         let _ = disable_raw_mode();
         PLANO.store(true, Ordering::SeqCst);
         f(self);
-        PLANO.store(false, Ordering::SeqCst);
         let _ = io::stdout().flush();
-        self.subir();
+        if degradado() {
+            // hay una degradación caliente en curso (RF-12): la sección plana
+            // NO sube la sesión — eso solo lo hace el tamaño al volver.
+            PLANO.store(true, Ordering::SeqCst);
+        } else {
+            PLANO.store(false, Ordering::SeqCst);
+            self.subir();
+        }
     }
 
     fn run_pass(
@@ -296,7 +369,11 @@ impl View for ScreenPainter {
         // El panel vive EN la pantalla alternativa; al terminar se baja y el
         // texto de la pasada (cabecera, avisos y resumen) se imprime tal cual,
         // con el terminal ya restaurado.
-        self.subir();
+        if !degradado() {
+            // T35 (RF-12): con degradación caliente la pasada corre en plano
+            // (el panel lo decide en su lazo); subir aquí sería pisarla.
+            self.subir();
+        }
         let vista = runpanel::run_pass(job, objetivo, rango);
         // bajar para las notas: mismo ritual que with_plain (ratón primero)
         let _ = execute!(io::stdout(), DisableMouseCapture);
@@ -320,7 +397,7 @@ impl View for ScreenPainter {
     /// El título lo trae el renderer desde el catálogo (campo A4: el vivo no
     /// cocina idioma).
     fn show_cierre(&mut self, title: &str, lines: &[String]) -> Option<Key> {
-        if PLANO.load(Ordering::SeqCst) {
+        if PLANO.load(Ordering::SeqCst) && !degradado() {
             // sección plana: el flujo de siempre, sin panel
             return None;
         }
@@ -328,6 +405,13 @@ impl View for ScreenPainter {
         loop {
             match crossterm::event::read() {
                 Ok(ev) => {
+                    if matches!(ev, crossterm::event::Event::Resize { .. }) {
+                        // T35 (RF-12): el cierre queda bloqueado esperando la
+                        // tecla; un resize lo repinta (bajada o recuperación
+                        // incluidas — las decide show_screen).
+                        self.show_screen(title, lines);
+                        continue;
+                    }
                     if let Some(k) = key_from_event(&ev) {
                         return Some(k);
                     }
@@ -342,9 +426,6 @@ impl View for ScreenPainter {
 impl ScreenPainter {
     /// Subir a la pantalla alternativa con raw mode activo (la sesión viva).
     fn subir(&mut self) {
-        let _ = enable_raw_mode();
-        let _ = execute!(io::stdout(), EnterAlternateScreen);
-        // espejo del guard::enter: la sesión viva captura el ratón de nuevo
-        let _ = execute!(io::stdout(), EnableMouseCapture);
+        super::live::subir_a_vivo();
     }
 }
