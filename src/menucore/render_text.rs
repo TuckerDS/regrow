@@ -58,6 +58,14 @@ pub trait View {
     fn viva(&self) -> bool {
         false
     }
+    /// Nota breve que el operador debe ver DESPUÉS de la sección en curso
+    /// (T41): el renderer de texto la imprime tal cual; el vivo la retiene y
+    /// la pinta DENTRO del siguiente frame — su repintada con `Clear(All)`
+    /// borraría cualquier impresión suelta, que es el silencio que el campo
+    /// C 2026-12-04 convirtió en defecto.
+    fn nota(&mut self, text: &str) {
+        println_safe!("{}", text);
+    }
     /// Secciones cuya salida es del motor o un listado largo: el renderer de
     /// texto las imprime tal cual; el vivo baja de la pantalla alternativa
     /// para que salgan en pantalla normal (barra `\r` y Ctrl+C intactos).
@@ -606,7 +614,17 @@ fn run_pipeline(
         }
         match ask(io, &textos::t("rt_continue_q")) {
             Some(l) if l.trim().eq_ignore_ascii_case("y") => {}
-            _ => return None,
+            // «esc» del prompt vivo (o la palabra escrita a propósito) es
+            // declinación INTENCIONADA: no merece aviso.
+            Some(l) if l.trim().eq_ignore_ascii_case("esc") => return None,
+            // Tropiezos (vacío, «yy» por autorepeat, «n», cualquier texto):
+            // la paridad CLI dice NO, y el operador tiene derecho a saber por
+            // qué volvió al menú (campo C 2026-12-04: el silencio era el bug).
+            Some(_) => {
+                view.nota(&textos::t("rt_gate_declined"));
+                return None;
+            }
+            None => return None, // EOF/terminal caída: sin teatro
         }
     }
     // Oferta de reanudación solo si el checkpoint corresponde a este modo.
@@ -2116,8 +2134,8 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                 if matches!(tr, Transition::Salir) {
                     return ExitCode::SUCCESS;
                 }
-                if tr == Transition::Nada && key != Key::Enter && key != Key::Resize {
-                    println_safe!("{}", textos::t("rt_bad_option"));
+                if state.take_aviso_bad() {
+                    view.nota(&textos::t("rt_bad_option"));
                 }
             }
             Screen::Group(g) => {
@@ -2132,8 +2150,8 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                 if matches!(tr, Transition::Salir) {
                     return ExitCode::SUCCESS;
                 }
-                if tr == Transition::Nada && key != Key::Enter && key != Key::Resize {
-                    println_safe!("{}", textos::t("rt_bad_option"));
+                if state.take_aviso_bad() {
+                    view.nota(&textos::t("rt_bad_option"));
                 }
             }
             Screen::Launch(a) => {
@@ -2145,6 +2163,9 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                     None => return ExitCode::SUCCESS,
                 };
                 let tr = state.next(key);
+                if state.take_aviso_bad() {
+                    view.nota(&textos::t("rt_bad_option"));
+                }
                 match tr {
                     Transition::Ejecutar(a2) => {
                         view.with_plain(&mut |v| {
@@ -2202,8 +2223,8 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                         }
                     }
                 }
-                if tr == Transition::Nada && key != Key::Enter && key != Key::Resize {
-                    println_safe!("{}", textos::t("rt_bad_option"));
+                if state.take_aviso_bad() {
+                    view.nota(&textos::t("rt_bad_option"));
                 }
             }
             Screen::Ajuste => {
@@ -2804,6 +2825,68 @@ mod tests {
             "setting (empty = apply and go back): ",
             "un prompt que ya cierra con hueco no lo duplica"
         );
+    }
+
+    /// T41 (campo C 2026-12-04): el gate de durabilidad rechaza «yy»/vacío
+    /// (paridad CLI estricta: solo «y» exacto sigue) y LAUNCH ignora teclas
+    /// sin papel. Ambas cancelaciones eran SILENCIOSAS: el operador volvía
+    /// al menú sin saber qué pasó. Rojo demostrado aquí; verde cuando viajen
+    /// por `View::nota` (el vivo la pinta en el siguiente frame).
+    #[test]
+    fn el_gate_declinado_y_la_tecla_suelta_dejan_aviso() {
+        struct VistaNotas {
+            notas: Vec<String>,
+        }
+        impl View for VistaNotas {
+            fn show_screen(&mut self, _t: &str, _l: &[String]) {}
+            fn with_plain(&mut self, f: &mut dyn FnMut(&mut dyn View)) {
+                f(self)
+            }
+            fn nota(&mut self, text: &str) {
+                self.notas.push(text.to_string());
+            }
+        }
+        let dir = temp_dir("t41");
+        let image = dir.join("img.raw");
+        fs::write(&image, vec![0xA5u8; 16 * 1024]).unwrap();
+        let o = opts(image.clone(), &dir, 1);
+
+        // «yy» (doble pulsación/autorepeat) en el gate: NO y hay que decirlo
+        let mut io = TextIO::from_cursor(std::io::Cursor::new(&b"3\n\nyy\nq\n"[..]));
+        let mut v = VistaNotas { notas: vec![] };
+        assert_eq!(run_with(&mut io, &mut v, &o), ExitCode::SUCCESS);
+        assert!(
+            v.notas.iter().any(|n| n.contains("not confirmed")),
+            "el gate declinado no puede callarse: {:?}",
+            v.notas
+        );
+
+        // ESC en el gate: declinación INTENCIONADA — no es un error, no grita
+        let mut io = TextIO::from_cursor(std::io::Cursor::new(&b"3\n\nesc\nq\n"[..]));
+        let mut v2 = VistaNotas { notas: vec![] };
+        let _ = run_with(&mut io, &mut v2, &o);
+        assert!(
+            v2.notas.iter().all(|n| !n.contains("not confirmed")),
+            "ESC es intención, no tropiezo: {:?}",
+            v2.notas
+        );
+
+        // tecla sin papel en HOME y en LAUNCH (el «y y» del autor): aviso
+        let mut io = TextIO::from_cursor(std::io::Cursor::new(&b"y\n3\ny\nq\n"[..]));
+        let mut v3 = VistaNotas { notas: vec![] };
+        let _ = run_with(&mut io, &mut v3, &o);
+        assert_eq!(
+            v3.notas.iter().filter(|n| n.contains("invalid option")).count(),
+            2,
+            "{:?}",
+            v3.notas
+        );
+
+        // Enter solo jamás es tropiezo: ningún aviso
+        let mut io = TextIO::from_cursor(std::io::Cursor::new(&b"\nq\n"[..]));
+        let mut v4 = VistaNotas { notas: vec![] };
+        let _ = run_with(&mut io, &mut v4, &o);
+        assert!(v4.notas.is_empty(), "Enter en casa no es error: {:?}", v4.notas);
     }
 
     #[test]

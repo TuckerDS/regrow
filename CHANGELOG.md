@@ -61,6 +61,13 @@ y el versionado sigue [Semantic Versioning](https://semver.org/lang/es/).
 
 ### Fixed
 
+- Una cancelación en el lanzamiento vivo ya no es muda: si el gate de
+  durabilidad rechaza la respuesta (solo «y» exacta continúa, paridad con la
+  CLI) se lee una nota breve que dice qué se esperaba, pintada dentro de la
+  siguiente pantalla — la repintada del menú vivo borraba cualquier impresión
+  suelta. Una tecla sin papel en pantalla (un «y» suelto en el panel de
+  lanzamiento, por ejemplo) recibe su aviso «invalid option» en vez de
+  silencio. La declinación intencionada (ESC, Ctrl+C) sigue sin avisar.
 - La interfaz viva solo pide pulsaciones de ratón (secuencias de terminal
   1000 + reporte SGR 1006): jamás arrastre (1002) ni movimiento (1003). Los
   reportes de movimiento dejan de inundar la cola de entrada — no salpican

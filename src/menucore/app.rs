@@ -319,6 +319,10 @@ pub struct AppState {
     pub speed_seek: bool,
     /// modo elegido en el lanzamiento de recover (default: metadatos guiados)
     pub recover_mode: RecoverMode,
+    /// tecla sin papel en la pantalla en curso (T41): el renderer la consume
+    /// con `take_aviso_bad` y la traduce en un aviso visible (campo C: el
+    /// silencio ante el tropiezo era el defecto)
+    pub aviso_bad: bool,
 }
 
 impl AppState {
@@ -341,11 +345,28 @@ impl AppState {
             ejecutando: None,
             speed_seek: false,
             recover_mode: RecoverMode::Metadatos,
+            aviso_bad: false,
         }
     }
 
     pub fn objetivo_actual(&self) -> Option<&MediaInfo> {
         self.objetivos.get(self.objetivo)
+    }
+
+    /// Tecla sin papel en la pantalla en curso (T41): Nada + marca de aviso.
+    /// Enter jamás es tropiezo (la gramática lo acepta en varias pantallas);
+    /// Resize ni llega aquí (transversal arriba).
+    fn invalida(&mut self, key: Key) -> Transition {
+        if key != Key::Enter {
+            self.aviso_bad = true;
+        }
+        Transition::Nada
+    }
+
+    /// El renderer consume la marca tras cada tecla de menú y la traduce en
+    /// `View::nota` — visible también bajo la repintada viva (T41).
+    pub fn take_aviso_bad(&mut self) -> bool {
+        std::mem::take(&mut self.aviso_bad)
     }
 
     /// Ponerse en la casa del modo actual sin pila (lo usa el renderer
@@ -531,6 +552,9 @@ impl AppState {
             IslotesVentana, Launch, Objetivo, Pause, Reanudar, Run, ViewerFs, ViewerMaps,
             ViewerSmart,
         };
+        // T41: la marca de tropiezo (aviso_bad) vive un solo tecleo; toda
+        // lectura nueva la limpia y el renderer la consume tras este next.
+        self.aviso_bad = false;
         // Transversales (flujo §4): q sale desde todas; O alcanza el selector
         // desde todas; E cambia de modo salvo mientras hay pasada en curso.
         if key == Key::Resize {
@@ -577,7 +601,7 @@ impl AppState {
                     self.ir(HomeExpert)
                 }
                 Key::Num(0) => Transition::Salir,
-                _ => Transition::Nada,
+                _ => self.invalida(key),
             },
             HomeExpert => match key {
                 Key::Num(1) => self.ir(Screen::Group(Group::Pasadas)),
@@ -592,7 +616,7 @@ impl AppState {
                     self.ir(HomeSimple)
                 }
                 Key::Num(0) => Transition::Salir,
-                _ => Transition::Nada,
+                _ => self.invalida(key),
             },
             Screen::Group(g) => match key {
                 Key::Esc => self.volver(),
@@ -617,9 +641,9 @@ impl AppState {
                     (Group::Medio, 2) => self.ir(ViewerSmart(SmartItem::Selftest)),
                     (Group::Medio, 3) => self.ir(Launch(Action::Testwrite)),
                     (Group::Medio, 4) => self.ir(Launch(Action::Sanitize)),
-                    _ => Transition::Nada,
+                    _ => self.invalida(key),
                 },
-                _ => Transition::Nada,
+                _ => self.invalida(key),
             },
             Launch(a) => match key {
                 Key::Enter => match confirmacion_requerida(
@@ -664,7 +688,10 @@ impl AppState {
                     self.recover_mode = RecoverMode::Ambos;
                     Transition::Nada
                 }
-                _ => Transition::Nada,
+                // T41: en LAUNCH solo tienen papel Enter/Esc/o y las teclas de
+                // elección del propio panel (s/l, m/c/a). Un «y» suelto (el
+                // tropiezo del campo) merece el aviso, no silencio.
+                _ => self.invalida(key),
             },
             Run => match key {
                 Key::Char('p') => self.ir(Pause),
@@ -733,7 +760,7 @@ impl AppState {
                     self.ir(Launch(Action::Reanudar))
                 }
                 Key::Esc => self.volver(),
-                _ => Transition::Nada,
+                _ => self.invalida(key),
             },
             Islotes => match key {
                 Key::Num(n) => {

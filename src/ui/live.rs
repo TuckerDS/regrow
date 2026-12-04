@@ -112,7 +112,10 @@ impl Live {
         let layout = Rc::new(RefCell::new(FrameLayout { body: Vec::new(), body_top: 1 }));
         Live {
             keys: KeyReader::new(layout.clone()),
-            screen: ScreenPainter { layout },
+            screen: ScreenPainter {
+                layout,
+                aviso: RefCell::new(None),
+            },
         }
     }
 }
@@ -292,11 +295,20 @@ impl KeyIO for KeyReader {
 
 struct ScreenPainter {
     layout: Rc<RefCell<FrameLayout>>,
+    /// nota pendiente (T41): el tropiezo se dice DENTRO del siguiente frame —
+    /// esta misma función repinta con `Clear(All)` y borraría cualquier
+    /// impresión suelta (el silencio que el campo C volvió defecto)
+    aviso: RefCell<Option<String>>,
 }
 
 impl View for ScreenPainter {
     fn viva(&self) -> bool {
         true
+    }
+    /// T41: en la interfaz viva la nota se retiene y viaja en el cuerpo del
+    /// siguiente frame; el renderer de texto la imprime tal cual (default).
+    fn nota(&mut self, text: &str) {
+        *self.aviso.borrow_mut() = Some(text.to_string());
     }
     fn show_screen(&mut self, title: &str, lines: &[String]) {
         // Smoke PTY de terminal viva (T27): SOLO en builds de debug, con el
@@ -310,6 +322,13 @@ impl View for ScreenPainter {
             panic!("REGROW-PANIC-SMOKE");
         }
         let (w, h) = vigia::size().unwrap_or((80, 24));
+        // T41: la nota pendiente se cuece dentro del cuerpo (del frame vivo o
+        // de las líneas planas degradadas), jamás suelta: bajo esta misma
+        // función Clear(All) borraría una impresión directa.
+        let mut lines_v: Vec<String> = lines.to_vec();
+        if let Some(a) = self.aviso.borrow_mut().take() {
+            lines_v.push(a);
+        }
         // T35 (RF-12): la puerta viva medida EN CALIENTE en cada trazo. Bajo
         // el mínimo: bajada limpia y líneas planas sin frame (semántica 0.7.0,
         // avisada por RF-2); si el tamaño vuelve, se recupera el panel vivo.
@@ -317,8 +336,8 @@ impl View for ScreenPainter {
             if !plano() {
                 bajar_a_plano_hot();
             }
-            *self.layout.borrow_mut() = FrameLayout { body: lines.to_vec(), body_top: 0 };
-            for l in lines {
+            *self.layout.borrow_mut() = FrameLayout { body: lines_v.clone(), body_top: 0 };
+            for l in &lines_v {
                 let _ = writeln!(io::stdout(), "{l}");
             }
             return;
@@ -327,7 +346,7 @@ impl View for ScreenPainter {
             // el tamaño volvió: la próxima fila pinta ya el frame vivo
             self.subir();
         }
-        let f = layout::frame(title, lines, w, h);
+        let f = layout::frame(title, &lines_v, w, h);
         // publicar el cuerpo real SIN bordes para la paridad del ratón
         let body: Vec<String> = if f.len() >= 2 {
             f[1..f.len() - 1]

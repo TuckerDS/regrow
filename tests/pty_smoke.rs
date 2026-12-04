@@ -898,3 +898,84 @@ fn la_caida_al_desarmar_el_pty_no_deja_el_binario_girando() {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+#[test]
+#[ignore]
+fn el_gate_declinado_se_anuncia_en_la_repintada() {
+    // T41 (campo C 2026-12-04): «3 → Enter → yy» devolvía al menú sin una
+    // sola palabra. La repintada viva (Clear(All)) borra cualquier impresión
+    // suelta: el aviso debe viajar DENTRO del siguiente frame (línea ║).
+    let dir = dir_de("gate");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let imagen = vec![0xA5u8; 64 * 1024];
+    std::fs::write(dir.join("img.raw"), &imagen).unwrap();
+    let img = dir.join("img.raw");
+    let log = dir.join("glog");
+
+    unsafe {
+        let (master, slave) = abrir_pty(100, 30);
+        let mut child = lanzar(
+            master,
+            slave,
+            &["menu", img.to_str().unwrap(), "--log-dir", log.to_str().unwrap()],
+            &[],
+        );
+        let out: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let drainer = {
+            let (out, stop) = (out.clone(), stop.clone());
+            thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    drain(master, &mut out.lock().unwrap());
+                    thread::sleep(Duration::from_millis(30));
+                }
+                drain(master, &mut out.lock().unwrap());
+            })
+        };
+        // la trampa del campo: doble y (o autorepeat) ⇒ «yy» ⇒ el gate
+        // estricto (paridad CLI) declina el lanzamiento
+        teclear(master, b"3");
+        std::thread::sleep(Duration::from_millis(500));
+        teclear(master, b"\r");
+        std::thread::sleep(Duration::from_millis(600));
+        teclear(master, b"yy\r");
+
+        // buscar el aviso DENTRO de un frame vivo tras el gate
+        let mut en_frame = false;
+        let t0 = Instant::now();
+        while t0.elapsed() < Duration::from_secs(12) && !en_frame {
+            let v = out.lock().unwrap().clone();
+            if let Some(pos) = encontrar(&v, b"not confirmed") {
+                // la línea que lo contiene debe ser una fila del frame (║…)
+                let inicio = v[..pos].iter().rposition(|b| *b == b'\n').map(|i| i + 1).unwrap_or(0);
+                en_frame = v[inicio..].starts_with(b"\xe2\x95\x91");
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        stop.store(true, Ordering::Relaxed);
+        drainer.join().ok();
+        let v = out.lock().unwrap().clone();
+        assert!(
+            encontrar(&v, b"Continue? (y/N)").is_some(),
+            "el smoke exige haber llegado al gate: {}",
+            String::from_utf8_lossy(&v)
+        );
+        assert!(
+            en_frame,
+            "el gate declinado debe anunciarse en el frame vivo: {}",
+            String::from_utf8_lossy(&v)
+        );
+        // y el lanzamiento NO arrancó: sin prompt de sectores
+        assert!(
+            encontrar(&v, b"first sector").is_none(),
+            "«yy» declina: la pasada no puede haber comenzado"
+        );
+        teclear(master, b"q");
+        std::thread::sleep(Duration::from_millis(600));
+        let st = esperar_hijo(&mut child, master, 15);
+        limpiar(master, slave);
+        assert_eq!(st.map(|s| s.code()), Some(Some(0)), "salida limpia tras el aviso");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
