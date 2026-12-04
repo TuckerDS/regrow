@@ -463,16 +463,30 @@ mod tests {
         instalar();
         assert!(INSTALADO.load(std::sync::atomic::Ordering::SeqCst), "relevo montado");
 
-        // una tecla entra por la terminal sintética y sale como evento crossterm
+        // una tecla entra por la terminal sintética y sale como evento
+        // crossterm. En runners CI el PRIMER poll puede vencer antes de que
+        // el Poll recién montado vea el byte (hallazgo ubuntu CI 2026-12-04:
+        // devolvía Vivo): se tolera Vivo reintentando con el mismo deadline
+        // de la tecla 'z' de abajo; la ceguera real sigue fallando.
         assert_eq!(unsafe { write(tw, b"q".as_ptr() as *const c_void, 1) }, 1);
-        match siguiente(Duration::from_millis(100)) {
-            Bomba::Evento(crossterm::event::Event::Key(k)) => {
-                assert!(
-                    matches!(k.code, crossterm::event::KeyCode::Char('q')),
-                    "la tecla debe viajar por el relevo"
-                );
+        let t0 = Instant::now();
+        loop {
+            match siguiente(Duration::from_millis(100)) {
+                Bomba::Evento(crossterm::event::Event::Key(k)) => {
+                    assert!(
+                        matches!(k.code, crossterm::event::KeyCode::Char('q')),
+                        "la tecla debe viajar por el relevo"
+                    );
+                    break;
+                }
+                Bomba::Vivo => {
+                    assert!(
+                        t0.elapsed() < Duration::from_secs(4),
+                        "el relevo quedó ciego ante la primera tecla"
+                    );
+                }
+                other => panic!("el relevo debía entregar la tecla, no {other:?}"),
             }
-            other => panic!("el relevo debía entregar la tecla, no {other:?}"),
         }
 
         // REGRESIÓN T31 (4 dic, hallazgo con sondas): `raw_on`/`raw_off`/`size`
