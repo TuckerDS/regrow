@@ -1067,7 +1067,7 @@ fn el_menu_vivo_alcanza_un_islote_de_la_pagina_dos() {
             let marco = ultimo_frame(&out);
             if encontrar(marco, b"40 islets").is_some()
                 && encontrar(marco, PAGINA.as_bytes()).is_some()
-                && encontrar(marco, b"left its mapfile").is_some()
+                && encontrar(marco, b"mapfile that belongs to this target").is_some()
             {
                 // el frame llega por trozos: la lista y su paginador tienen
                 // que verse juntos, no por separado
