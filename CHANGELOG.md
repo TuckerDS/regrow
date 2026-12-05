@@ -41,6 +41,10 @@ y el versionado sigue [Semantic Versioning](https://semver.org/lang/es/).
   los islotes fusionan tramos malos contiguos y huecos sin mapear, y por eso
   el mismo mapa da un número distinto que las áreas de `maps status`, que
   las mantiene separadas a propósito.
+- Las entradas MAPAS y MEDIO del menú dejan de anunciarse «llega con la
+  interfaz viva»: también se recorren en el menú plano.
+- Los subpaneles de valor libre del ajuste de la pasada ya no imprimen dos
+  veces su pregunta de ayuda: la estrena el propio editor de texto.
 
 ## [0.8.1] - 2026-12-04
 

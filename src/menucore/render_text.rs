@@ -1700,7 +1700,8 @@ pub fn ajuste_campo_lines(state: &AppState, campo: u8, solido: bool, _dominio: u
         } else {
             v.push(textos::t("adj_free7"));
         }
-        v.push(textos::t("adj_campo_q"));
+        // T38: sin opciones la lectura es un ask libre que YA estrena la
+        // pregunta; ponerla también en el frame la pintaba dos veces.
         return v;
     }
     let actual = ajuste_actual(state, campo);
@@ -4036,6 +4037,42 @@ mod tests {
         assert_eq!(v.len(), 944, "título + nota de fusión + 941 filas + nota del maestro");
         assert!(!v.iter().any(|l| l.contains("[n]")), "{:#?}", v[1]);
         assert!(v[942].starts_with(" □ 941."), "la última fila sigue ahí: {}", v[942]);
+    }
+
+    #[test]
+    fn las_etiquetas_del_menu_no_prometen_lo_que_no_es() {
+        // T37: «llega con la interfaz viva» mentía en el `-std`: MAPAS y
+        // MEDIO también se recorren en el menú plano.
+        for key in ["menu_e4", "menu_e5"] {
+            assert!(
+                !textos::text_for(textos::Lang::En, key).contains("live interface"),
+                "{key}"
+            );
+            assert!(
+                !textos::text_for(textos::Lang::Es, key).contains("interfaz viva"),
+                "{key}"
+            );
+        }
+    }
+
+    #[test]
+    fn los_subpaneles_de_valor_libre_no_repiten_su_pregunta() {
+        // T38: el frame de los subpaneles SIN opciones cerradas incluía la
+        // pregunta y el ask libre la imprimía otra vez: fila duplicada.
+        let st = AppState::nuevo(vec![], vec![]);
+        for campo in [6u8, 7u8] {
+            let v = ajuste_campo_lines(&st, campo, false, 1000);
+            assert!(
+                !v.iter().any(|l| *l == textos::t("adj_campo_q")),
+                "campo {campo}: la pregunta la estrena el ask: {v:?}"
+            );
+        }
+        // Con opciones numeradas no hay ask libre: ahí la guía del frame se queda.
+        let v = ajuste_campo_lines(&st, 1, false, 1000);
+        assert!(
+            v.iter().any(|l| *l == textos::t("adj_campo_q")),
+            "con opciones la guía sigue en el frame: {v:?}"
+        );
     }
 
     // ---- pasada-ventana derivada de los islotes ------------------------------
