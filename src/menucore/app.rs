@@ -217,7 +217,7 @@ pub struct PendingRun {
 
 /// islote del mapa (M17; inyectado por el renderer desde el mapfile).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Islote {
+pub struct Island {
     pub start: u64,
     pub end: u64,
 }
@@ -230,20 +230,20 @@ pub struct Islote {
 /// el mapfile; la máquina solo la transporta del anuncio al lanzamiento. El
 /// maestro interviene únicamente como lectura.
 #[derive(Clone, PartialEq, Eq, Debug)]
-pub struct VentanaIslotes {
+pub struct IslandWindow {
     /// Primer sector de la envolvente (inclusivo).
     pub start: u32,
     /// Último sector exclusivo.
     pub end: u32,
     /// Sectores de la envolvente: incluye el terreno sano que quede en medio.
-    pub sectores: u64,
+    pub sectors: u64,
     /// Islotes que intervienen en la ventana.
-    pub marcados: usize,
+    pub marked: usize,
     /// Tramos pendientes que la pasada visitará DENTRO de la ventana: lo que el
     /// bisturí realmente recorre (la ventana es la envolvente, no la lista).
-    pub tramos: usize,
-    pub maestro: PathBuf,
-    pub artefacto: PathBuf,
+    pub spans: usize,
+    pub master: PathBuf,
+    pub artifact: PathBuf,
 }
 
 /// Ajuste global de la pasada (lo que el panel muestra ES lo que se aplica).
@@ -251,45 +251,45 @@ pub struct VentanaIslotes {
 /// acepta lo que la CLI rechazaría ni salta sus topes. Las puertas REALES
 /// (qué puede activarse para este medio) las calcula `effective_options`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Ajuste {
+pub struct Tuning {
     pub bulk: usize, // 128 | 256 | 512 | 1024
     pub prefetch: bool,
     pub jobs: Option<usize>,
     pub sync: Option<crate::engine::SyncLevel>, // None = auto (decide el modo)
     pub compare: Option<bool>, // None = auto (la puerta la decide el motor)
-    pub bloque: usize,     // rescue/clone (topes de --block/--retry)
-    pub reintentos: u32,   // rescue/clone
-    pub ventana: Option<(u64, u64)>,
+    pub block_cap: usize,     // rescue/clone (topes de --block/--retry)
+    pub retries: u32,   // rescue/clone
+    pub window: Option<(u64, u64)>,
 }
 
-impl Default for Ajuste {
+impl Default for Tuning {
     fn default() -> Self {
-        Ajuste {
+        Tuning {
             bulk: 1024,
             prefetch: true,
             jobs: None,
             sync: None,
             compare: None,
-            bloque: 128,
-            reintentos: 3,
-            ventana: None,
+            block_cap: 128,
+            retries: 3,
+            window: None,
         }
     }
 }
 
-impl Ajuste {
+impl Tuning {
     /// Semilla del panel: exactamente los valores que la CLI fijó para esta
     /// sesión («lo que ves es lo que se aplica», RF-5).
-    pub fn desde_opts(o: &crate::CommonOpts) -> Ajuste {
-        Ajuste {
+    pub fn desde_opts(o: &crate::CommonOpts) -> Tuning {
+        Tuning {
             bulk: o.bulk.unwrap_or(1024),
             prefetch: !o.no_prefetch,
             jobs: o.jobs,
             sync: o.sync,
             compare: o.compare,
-            bloque: o.block,
-            reintentos: o.retries as u32,
-            ventana: o.end.map(|e| (o.start as u64, e as u64)),
+            block_cap: o.block,
+            retries: o.retries as u32,
+            window: o.end.map(|e| (o.start as u64, e as u64)),
         }
     }
 }
@@ -305,26 +305,26 @@ pub struct AppState {
     pub objetivos: Vec<MediaInfo>,
     pub objetivo: usize, // índice en objetivos
     back: Vec<Screen>,
-    pub ajuste: Ajuste,
+    pub tuning: Tuning,
     pub pending: Vec<PendingRun>,
-    pub islotes: Vec<Islote>,
-    pub marcados: Vec<usize>,
+    pub islands: Vec<Island>,
+    pub marked: Vec<usize>,
     /// Paginación de la lista de islotes (T43): página en curso (0-based) y
     /// filas de datos que caben en la pantalla. `islotes_filas = 0` significa
     /// «sin paginación»: el plano imprime la lista entera.
-    pub islotes_pagina: usize,
-    pub islotes_filas: usize,
+    pub islands_page: usize,
+    pub islands_rows: usize,
     /// Qué dejó la última pasada cerrada (T43/T34): `Some(false)` = cerró sin
     /// pendientes (no hay daño que señalar), `Some(true)` = quedó daño, `None`
     /// = todavía no hubo pasada y no se puede afirmar nada.
     pub danos_registrados: Option<bool>,
     /// Ventana derivada de los islotes marcados, en trámite del anuncio al
     /// lanzamiento (la deriva el renderer; `None` = no hay ventana pendiente).
-    pub ventana: Option<VentanaIslotes>,
+    pub window: Option<IslandWindow>,
     /// inyectado: la imagen destino de rescue YA existe ⇒ gate de pregunta
     pub destino_rescue_existe: bool,
     /// † pendiente tras PedirPalabra
-    confirmacion: Option<(Action, &'static str, &'static str)>,
+    confirmation: Option<(Action, &'static str, &'static str)>,
     pub reanudar_unit: Option<u32>,
     /// pasada larga en curso (la pausa la usa para cambiar rango/modo)
     pub ejecutando: Option<Action>,
@@ -351,16 +351,16 @@ impl AppState {
             objetivos,
             objetivo: 0,
             back: vec![Screen::HomeSimple],
-            ajuste: Ajuste::default(),
+            tuning: Tuning::default(),
             pending: pendientes,
-            islotes: Vec::new(),
-            marcados: Vec::new(),
-            islotes_pagina: 0,
-            islotes_filas: 0,
+            islands: Vec::new(),
+            marked: Vec::new(),
+            islands_page: 0,
+            islands_rows: 0,
             danos_registrados: None,
-            ventana: None,
+            window: None,
             destino_rescue_existe: false,
-            confirmacion: None,
+            confirmation: None,
             reanudar_unit: None,
             ejecutando: None,
             speed_seek: false,
@@ -422,9 +422,9 @@ impl AppState {
     /// cualquier otra cosa deja la puerta cerrada.
     pub fn confirmar(&mut self, texto: &str) -> Transition {
         let t = texto.trim().to_uppercase();
-        if let Some((a, es, en)) = self.confirmacion {
+        if let Some((a, es, en)) = self.confirmation {
             if t == es || t == en {
-                self.confirmacion = None;
+                self.confirmation = None;
                 self.ejecutando = Some(a);
                 return Transition::Execute(a);
             }
@@ -446,7 +446,7 @@ impl AppState {
     /// (la pausa lo necesita para ofrecer cambiar rango/modo).
     fn lanzar(&mut self, a: Action) -> Transition {
         self.ejecutando = Some(a);
-        self.confirmacion = None;
+        self.confirmation = None;
         // T33: la promesa de reprogramar rango es de UNA vuelta; un lanzamiento
         // limpio no la hereda.
         self.reprogramar_rango = false;
@@ -503,7 +503,7 @@ impl AppState {
     /// Ajuste: valor bulk solo se acepta si es de la lista del motor.
     pub fn set_bulk(&mut self, n: usize) -> bool {
         if bulk_valido(n) {
-            self.ajuste.bulk = n;
+            self.tuning.bulk = n;
             true
         } else {
             false
@@ -513,7 +513,7 @@ impl AppState {
     /// prefetch: libre (el aviso de que en secuencial sano no gana es del
     /// motor; aquí solo se declara la intención).
     pub fn set_prefetch(&mut self, on: bool) {
-        self.ajuste.prefetch = on;
+        self.tuning.prefetch = on;
     }
 
     /// jobs: la puerta es la DETECCIÓN de sólido (el mismo rechazo que el
@@ -522,28 +522,28 @@ impl AppState {
         if !solido {
             return false;
         }
-        self.ajuste.jobs = Some(n.min(crate::engine::MAX_JOBS));
+        self.tuning.jobs = Some(n.min(crate::engine::MAX_JOBS));
         true
     }
 
     /// durabilidad: los niveles que acepta `--sync`; None = auto del modo.
     pub fn set_sync(&mut self, nivel: Option<crate::engine::SyncLevel>) {
-        self.ajuste.sync = nivel;
+        self.tuning.sync = nivel;
     }
 
     /// verificación (compara tras reescribir): auto|on|off, como `--compare`.
     pub fn set_compare(&mut self, on: Option<bool>) {
-        self.ajuste.compare = on;
+        self.tuning.compare = on;
     }
 
     /// bloque de la fase directa: los topes de `--block` (1..=65536).
     pub fn set_bloque(&mut self, n: usize) {
-        self.ajuste.bloque = n.clamp(1, 65536);
+        self.tuning.block_cap = n.clamp(1, 65536);
     }
 
     /// reintentos por sector: los topes de `--retry` (1..=255).
     pub fn set_reintentos(&mut self, n: u32) {
-        self.ajuste.reintentos = n.clamp(1, 255);
+        self.tuning.retries = n.clamp(1, 255);
     }
 
     /// ventana de la pasada, validada contra el mapa: fin dentro de él y
@@ -551,11 +551,11 @@ impl AppState {
     pub fn set_ventana(&mut self, start: Option<u64>, end: Option<u64>, dominio: u64) -> bool {
         match (start, end) {
             (None, None) => {
-                self.ajuste.ventana = None;
+                self.tuning.window = None;
                 true
             }
             (Some(s), Some(e)) if s < e && e <= dominio => {
-                self.ajuste.ventana = Some((s, e));
+                self.tuning.window = Some((s, e));
                 true
             }
             _ => false,
@@ -564,13 +564,13 @@ impl AppState {
 
     /// Islotes: marcar/desmarcar (el número de la lista, 1-based).
     pub fn marcar_islote(&mut self, n: usize) -> bool {
-        if n >= 1 && n <= self.islotes.len() {
+        if n >= 1 && n <= self.islands.len() {
             let i = n - 1;
-            match self.marcados.iter().position(|m| *m == i) {
+            match self.marked.iter().position(|m| *m == i) {
                 Some(p) => {
-                    self.marcados.remove(p);
+                    self.marked.remove(p);
                 }
-                None => self.marcados.push(i),
+                None => self.marked.push(i),
             }
             true
         } else {
@@ -581,36 +581,36 @@ impl AppState {
     /// cuántas filas de datos caben en la pantalla (lo dice el renderer, que
     /// es el único que conoce el tamaño de la terminal; 0 = sin paginación).
     pub fn ajustar_islotes(&mut self, filas: usize) {
-        self.islotes_filas = filas;
+        self.islands_rows = filas;
         let tope = self.islotes_paginas().saturating_sub(1);
-        self.islotes_pagina = self.islotes_pagina.min(tope);
+        self.islands_page = self.islands_page.min(tope);
     }
 
     /// Páginas de la lista (ceil). Sin paginación hay una sola página.
     pub fn islotes_paginas(&self) -> usize {
-        if self.islotes_filas == 0 {
+        if self.islands_rows == 0 {
             return 1;
         }
-        self.islotes.len().div_ceil(self.islotes_filas)
+        self.islands.len().div_ceil(self.islands_rows)
     }
 
     /// Lleva la página a la fila `i` (0-based) para que el ■ se vea (T43).
     fn islotes_ir_a(&mut self, i: usize) {
-        if self.islotes_filas == 0 {
+        if self.islands_rows == 0 {
             return;
         }
-        self.islotes_pagina = i / self.islotes_filas;
+        self.islands_page = i / self.islands_rows;
         let tope = self.islotes_paginas().saturating_sub(1);
-        self.islotes_pagina = self.islotes_pagina.min(tope);
+        self.islands_page = self.islands_page.min(tope);
     }
 
     fn islotes_pagina_ve(&mut self, delta: isize) {
-        if self.islotes_filas == 0 {
+        if self.islands_rows == 0 {
             return;
         }
         let tope = self.islotes_paginas().saturating_sub(1) as isize;
-        let nueva = (self.islotes_pagina as isize + delta).clamp(0, tope);
-        self.islotes_pagina = nueva as usize;
+        let nueva = (self.islands_page as isize + delta).clamp(0, tope);
+        self.islands_page = nueva as usize;
     }
 
     pub fn next(&mut self, key: Key) -> Transition {        use Screen::{
@@ -641,7 +641,7 @@ impl AppState {
                         Modo::Simple => Modo::Expert,
                         Modo::Expert => Modo::Simple,
                     };
-                    self.confirmacion = None;
+                    self.confirmation = None;
                     return self.ir(home_of(self.modo));
                 }
             }
@@ -723,7 +723,7 @@ impl AppState {
                     },
                 ) {
                     Confirmacion::Palabra { es, en } => {
-                        self.confirmacion = Some((a, es, en));
+                        self.confirmation = Some((a, es, en));
                         Transition::AskWord { action: a, es, en }
                     }
                     Confirmacion::Sobrescribir => Transition::AskOverwrite(a),
@@ -732,7 +732,7 @@ impl AppState {
                     _ => self.lanzar(a),
                 },
                 Key::Esc => {
-                    self.confirmacion = None;
+                    self.confirmation = None;
                     self.volver()
                 }
                 // speedtest: las teclas de modo solo eligen (no ejecutan nada)
@@ -768,7 +768,7 @@ impl AppState {
                 // Esc: checkpoint ≤60 s garantizado y al menú (flujo §2)
                 Key::Esc => {
                     self.ejecutando = None;
-                    self.confirmacion = None;
+                    self.confirmation = None;
                     self.back.clear();
                     self.screen = home_of(self.modo);
                     Transition::FinishCheckpoint
@@ -1318,7 +1318,7 @@ mod tests {
         assert_eq!(a.next(Key::Num(6)), Transition::Go(Screen::Tuning));
         assert_eq!(a.next(Key::Num(1)), Transition::NoOp, "editar es labor del ajuste puro, no de la navegación");
         assert!(!a.set_bulk(384), "384 no es un bulk del motor");
-        assert_eq!(a.ajuste.bulk, 1024, "un rechazo no cambia nada");
+        assert_eq!(a.tuning.bulk, 1024, "un rechazo no cambia nada");
         assert!(a.set_bulk(256));
         assert_eq!(a.next(Key::Esc), Transition::Back);
         assert_eq!(a.screen, Screen::HomeExpert);
@@ -1335,48 +1335,48 @@ mod tests {
         // prefetch: libre (inofensivo; en secuencial sano no gana, dice el
         // mockup — la decisión final es del motor)
         a.set_prefetch(false);
-        assert!(!a.ajuste.prefetch);
+        assert!(!a.tuning.prefetch);
 
         // jobs: la puerta es la DETECCIÓN de sólido (exactamente el error de
         // --jobs en la CLI) y el techo es MAX_JOBS (como jobs_decision)
         assert!(!a.set_jobs(4, false), "jobs sin sólido detectado es justo lo que la CLI rechaza");
-        assert_eq!(a.ajuste.jobs, None, "el rechazo no cambia nada");
+        assert_eq!(a.tuning.jobs, None, "el rechazo no cambia nada");
         assert!(a.set_jobs(9, true));
-        assert_eq!(a.ajuste.jobs, Some(crate::engine::MAX_JOBS), "techo del motor, no del capricho");
+        assert_eq!(a.tuning.jobs, Some(crate::engine::MAX_JOBS), "techo del motor, no del capricho");
 
         // sync: los niveles que acepta --sync; None = auto (decide el modo)
         a.set_sync(Some(crate::engine::SyncLevel::Checkpoint));
-        assert_eq!(a.ajuste.sync, Some(crate::engine::SyncLevel::Checkpoint));
+        assert_eq!(a.tuning.sync, Some(crate::engine::SyncLevel::Checkpoint));
         a.set_sync(None);
-        assert_eq!(a.ajuste.sync, None);
+        assert_eq!(a.tuning.sync, None);
 
         // compare: auto/on/off (la comparación tras reescribir)
         a.set_compare(Some(true));
-        assert_eq!(a.ajuste.compare, Some(true));
+        assert_eq!(a.tuning.compare, Some(true));
         a.set_compare(None);
-        assert_eq!(a.ajuste.compare, None);
+        assert_eq!(a.tuning.compare, None);
 
         // bloque/reintentos: los topes de la CLI (--block 1..=65536, --retry 1..=255)
         a.set_bloque(256);
-        assert_eq!(a.ajuste.bloque, 256);
+        assert_eq!(a.tuning.block_cap, 256);
         a.set_bloque(70000);
-        assert_eq!(a.ajuste.bloque, 65536, "la CLI clampa; el panel ofrece lo mismo, jamás más");
+        assert_eq!(a.tuning.block_cap, 65536, "la CLI clampa; el panel ofrece lo mismo, jamás más");
         a.set_bloque(0);
-        assert_eq!(a.ajuste.bloque, 1);
+        assert_eq!(a.tuning.block_cap, 1);
         a.set_reintentos(300);
-        assert_eq!(a.ajuste.reintentos, 255);
+        assert_eq!(a.tuning.retries, 255);
         a.set_reintentos(0);
-        assert_eq!(a.ajuste.reintentos, 1);
+        assert_eq!(a.tuning.retries, 1);
 
         // ventana: validada contra el mapa — no mayor que él, y start < end
         assert!(!a.set_ventana(Some(10), Some(150), 100), "el fin no puede pasar del mapa");
         assert!(!a.set_ventana(Some(50), Some(50), 100), "rango vacío");
         assert!(!a.set_ventana(Some(60), Some(50), 100), "start >= end es lo que el motor llamaría rango vacío");
-        assert_eq!(a.ajuste.ventana, None, "ningún rechazo toca la ventana");
+        assert_eq!(a.tuning.window, None, "ningún rechazo toca la ventana");
         assert!(a.set_ventana(Some(10), Some(100), 100), "el fin puede llegar justo al borde del mapa");
-        assert_eq!(a.ajuste.ventana, Some((10, 100)));
+        assert_eq!(a.tuning.window, Some((10, 100)));
         assert!(a.set_ventana(None, None, 100), "vacío = mapa completo");
-        assert_eq!(a.ajuste.ventana, None);
+        assert_eq!(a.tuning.window, None);
     }
 
     #[test]
@@ -1406,26 +1406,26 @@ mod tests {
             "--end".into(),
             "200".into(),
         ]);
-        let aj = Ajuste::desde_opts(&o);
+        let aj = Tuning::desde_opts(&o);
         assert_eq!(aj.bulk, 256);
         assert!(!aj.prefetch);
         assert_eq!(aj.jobs, Some(2));
         assert_eq!(aj.compare, Some(true));
         assert_eq!(aj.sync, Some(crate::engine::SyncLevel::Checkpoint));
-        assert_eq!(aj.bloque, 512);
-        assert_eq!(aj.reintentos, 2);
-        assert_eq!(aj.ventana, Some((100, 200)));
+        assert_eq!(aj.block_cap, 512);
+        assert_eq!(aj.retries, 2);
+        assert_eq!(aj.window, Some((100, 200)));
         // sin flags, el panel muestra exactamente los defaults del motor
         let d = crate::parse_common(&["img.raw".into(), "--id".into(), "7".into()]);
-        let ad = Ajuste::desde_opts(&d);
+        let ad = Tuning::desde_opts(&d);
         assert_eq!(ad.bulk, 1024);
         assert!(ad.prefetch);
         assert_eq!(ad.jobs, None);
         assert_eq!(ad.compare, None);
         assert_eq!(ad.sync, None);
-        assert_eq!(ad.bloque, 128);
-        assert_eq!(ad.reintentos, 3);
-        assert_eq!(ad.ventana, None);
+        assert_eq!(ad.block_cap, 128);
+        assert_eq!(ad.retries, 3);
+        assert_eq!(ad.window, None);
     }
 
     #[test]
@@ -1461,12 +1461,12 @@ mod tests {
         a.screen = Screen::Run;
         a.fin_pasada(true);
         assert_eq!(a.next(Key::Enter), Transition::Go(Screen::Islands));
-        a.islotes = vec![Islote { start: 100, end: 140 }, Islote { start: 900, end: 905 }];
+        a.islands = vec![Island { start: 100, end: 140 }, Island { start: 900, end: 905 }];
         assert!(a.marcar_islote(1));
         assert!(a.marcar_islote(2));
         assert!(a.marcar_islote(2), "marcar es un toggle idempotente");
         assert!(!a.marcar_islote(7), "fuera de la lista no se marca");
-        assert_eq!(a.marcados, vec![0], "el 2 quedó desmarcado al segundo toque");
+        assert_eq!(a.marked, vec![0], "el 2 quedó desmarcado al segundo toque");
         assert_eq!(a.next(Key::Char('l')), Transition::Go(Screen::IslandsWindow));
         // El anuncio de la ventana derivada se confirma en el panel de
         // LANZAMIENTO (ningún atajo salta ese panel): ahí se ven el bisturí y
@@ -1489,17 +1489,17 @@ mod tests {
         // islotes 23+ quedaban inalcanzables. El número es un entero.
         let mut a = app();
         a.screen = Screen::Islands;
-        a.islotes = (0..941u64)
-            .map(|i| Islote {
+        a.islands = (0..941u64)
+            .map(|i| Island {
                 start: i * 10,
                 end: i * 10 + 5,
             })
             .collect();
         a.ajustar_islotes(20);
         assert_eq!(a.next(Key::Num(147)), Transition::NoOp);
-        assert!(a.marcados.contains(&146), "el islote 147 quedó marcado");
+        assert!(a.marked.contains(&146), "el islote 147 quedó marcado");
         assert_eq!(
-            a.islotes_pagina, 7,
+            a.islands_page, 7,
             "la página salta para que la fila marcada sea visible"
         );
     }
@@ -1508,8 +1508,8 @@ mod tests {
     fn el_paginador_de_islotes_avanza_honesto_y_se_agota_sin_rodear() {
         let mut a = app();
         a.screen = Screen::Islands;
-        a.islotes = (0..941u64)
-            .map(|i| Islote {
+        a.islands = (0..941u64)
+            .map(|i| Island {
                 start: i * 10,
                 end: i * 10 + 5,
             })
@@ -1519,16 +1519,16 @@ mod tests {
         for _ in 0..5 {
             a.next(Key::Char('n'));
         }
-        assert_eq!(a.islotes_pagina, 5);
-        a.islotes_pagina = 47;
+        assert_eq!(a.islands_page, 5);
+        a.islands_page = 47;
         a.next(Key::Char('n'));
-        assert_eq!(a.islotes_pagina, 47, "la última página no se salta ni rodea");
+        assert_eq!(a.islands_page, 47, "la última página no se salta ni rodea");
         a.next(Key::Char('p'));
-        assert_eq!(a.islotes_pagina, 46);
+        assert_eq!(a.islands_page, 46);
         for _ in 0..60 {
             a.next(Key::Char('p'));
         }
-        assert_eq!(a.islotes_pagina, 0, "el principio es un muro honesto");
+        assert_eq!(a.islands_page, 0, "el principio es un muro honesto");
     }
 
     #[test]
@@ -1538,20 +1538,20 @@ mod tests {
         // no recibir silencio — y la lista no puede moverse por un número falso.
         let mut a = app();
         a.screen = Screen::Islands;
-        a.islotes = (0..972)
-            .map(|i| Islote {
+        a.islands = (0..972)
+            .map(|i| Island {
                 start: i * 10,
                 end: i * 10 + 5,
             })
             .collect();
         a.ajustar_islotes(20);
-        a.islotes_pagina = 48; // la última de 49
+        a.islands_page = 48; // la última de 49
         assert_eq!(a.next(Key::Num(4000)), Transition::NoOp);
-        assert_eq!(a.islotes_pagina, 48, "un número inexistente no mueve la página");
-        assert!(a.marcados.is_empty(), "fuera de la lista no se marca nada");
+        assert_eq!(a.islands_page, 48, "un número inexistente no mueve la página");
+        assert!(a.marked.is_empty(), "fuera de la lista no se marca nada");
         assert!(a.take_aviso_bad(), "la pantalla debe decir qué filas hay");
         assert_eq!(a.next(Key::Char('n')), Transition::NoOp);
-        assert_eq!(a.islotes_pagina, 48, "la última página se agota: no rodea");
+        assert_eq!(a.islands_page, 48, "la última página se agota: no rodea");
     }
 
     #[test]
@@ -1691,9 +1691,9 @@ mod tests {
         assert_eq!(from_mouse(&tap(5), &l), None, "la advertencia final no es una opción");
         let mut a = app();
         a.screen = Screen::Islands;
-        a.islotes = vec![Islote { start: 0, end: 100 }, Islote { start: 400, end: 450 }];
+        a.islands = vec![Island { start: 0, end: 100 }, Island { start: 400, end: 450 }];
         assert_eq!(a.next(from_mouse(&tap(3), &l).unwrap()), Transition::NoOp);
-        assert_eq!(a.marcados, vec![0], "el click marcó el islote 1");
+        assert_eq!(a.marked, vec![0], "el click marcó el islote 1");
     }
 
     #[test]
@@ -1788,7 +1788,7 @@ mod tests {
         assert_eq!(a.ejecutando, None, "una palabra que no coincide jamás ejecuta");
         // la palabra válida en cualquiera de los dos idiomas y en cualquier caso
         assert_eq!(a.confirmar(" Escribir "), Transition::Execute(Action::Testwrite));
-        assert_eq!(a.confirmacion, None, "la puerta ya no está pendiente");
+        assert_eq!(a.confirmation, None, "la puerta ya no está pendiente");
         assert_eq!(a.ejecutando, Some(Action::Testwrite));
 
         // rescue con destino existente: pregunta de sobrescritura, no palabra

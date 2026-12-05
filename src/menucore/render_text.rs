@@ -28,7 +28,7 @@ use crate::{process_run, CommonOpts};
 
 use super::app::{
     Action, AppState, Group, Key, RunReport, PostRun, RecoverMode, Screen, SelftestKind,
-    Transition, VentanaIslotes,
+    Transition, IslandWindow,
 };
 use super::model::{self, Objective};
 
@@ -444,7 +444,7 @@ fn ficha(ctx: &Ctx) -> model::MediaInfo {
     }
 }
 
-/// El panel se siembra con lo que fijó la CLI (`Ajuste::desde_opts`) y el
+/// El panel se siembra con lo que fijó la CLI (`Tuning::desde_opts`) y el
 /// operador lo edita: estos valores son exactamente los que se materializan
 /// en las opciones del pipeline (así `effective_options` y el motor ven lo
 /// mismo que ve el panel — «lo que ves es lo que se aplica»).
@@ -453,8 +453,8 @@ fn ficha(ctx: &Ctx) -> model::MediaInfo {
 /// anota en `<artefacto>.regrow.map`, jamás en el maestro (`map_path = None`).
 fn opts_efectivos(
     o: &CommonOpts,
-    a: &super::app::Ajuste,
-    ventana: Option<&VentanaIslotes>,
+    a: &super::app::Tuning,
+    ventana: Option<&IslandWindow>,
 ) -> CommonOpts {
     let mut v = o.clone();
     v.bulk = Some(a.bulk);
@@ -462,16 +462,16 @@ fn opts_efectivos(
     v.jobs = a.jobs;
     v.compare = a.compare;
     v.sync = a.sync;
-    v.block = a.bloque;
-    v.retries = a.reintentos as u8;
-    if let Some((s, e)) = a.ventana {
+    v.block = a.block_cap;
+    v.retries = a.retries as u8;
+    if let Some((s, e)) = a.window {
         v.start = s as u32;
         v.end = Some(e as u32);
     }
     if let Some(w) = ventana {
         v.start = w.start;
         v.end = Some(w.end);
-        v.import_map = Some(w.artefacto.clone());
+        v.import_map = Some(w.artifact.clone());
         v.map_path = None;
     }
     v
@@ -497,7 +497,7 @@ pub fn launch_lines(
     ctx: &Ctx,
     o: &CommonOpts,
     a: Action,
-    ventana: Option<&VentanaIslotes>,
+    ventana: Option<&IslandWindow>,
 ) -> Vec<String> {
     let mut v = Vec::new();
     v.push(textos::tf("rt_objective_line", &[&(ctx.target.path().display()), &(ctx.total), &(ctx.media.label())]));
@@ -507,8 +507,8 @@ pub fn launch_lines(
     let surgical = ventana.is_some() || o.import_map.is_some();
     if let Some(w) = ventana {
         v.push(String::new());
-        v.push(textos::tf("rt_bisturi_derived", &[&(nombre_archivo(&w.artefacto))]));
-        v.push(textos::tf("rt_window_line", &[&(w.start), &(w.end), &(w.sectores), &(tramos_pendentes_menu(w.tramos))]));
+        v.push(textos::tf("rt_bisturi_derived", &[&(nombre_archivo(&w.artifact))]));
+        v.push(textos::tf("rt_window_line", &[&(w.start), &(w.end), &(w.sectors), &(tramos_pendentes_menu(w.spans))]));
     } else if let Some(imp) = &o.import_map {
         v.push(String::new());
         v.push(textos::tf("rt_bisturi_ajeno", &[&(imp.display())]));
@@ -517,7 +517,7 @@ pub fn launch_lines(
     v.push(textos::t("rt_ajuste_header"));
     // Una sola fuente: las filas son las decisiones del motor (RF-4/RF-5).
     if let Some(mode) = mode_of_action(a, ctx.pending.as_ref()) {
-        let opts = opts_efectivos(o, &state.ajuste, ventana);
+        let opts = opts_efectivos(o, &state.tuning, ventana);
         for r in model::effective_options(a, &ficha(ctx), &opts, mode, surgical) {
             v.push(ajuste_row(&r));
         }
@@ -609,7 +609,7 @@ pub fn launch_lines(
 /// aceptar es preservar, cambiar es teclear.
 fn rango_de_lanzamiento(
     io: &mut dyn KeyIO,
-    ventana: Option<&VentanaIslotes>,
+    ventana: Option<&IslandWindow>,
     resume_from: Option<&super::super::state::ResumePlan>,
     opciones: &CommonOpts,
     total64: u64,
@@ -673,8 +673,8 @@ fn rango_de_lanzamiento(
 /// nacen en la pantalla.
 struct IntencionLanzamiento<'a> {
     action: Action,
-    ajuste: &'a super::app::Ajuste,
-    ventana: Option<&'a VentanaIslotes>,
+    tuning: &'a super::app::Tuning,
+    window: Option<&'a IslandWindow>,
     reprogramar: bool,
 }
 
@@ -686,8 +686,8 @@ fn run_pipeline(
     intencion: &IntencionLanzamiento,
 ) -> Option<RunReport> {
     let action = intencion.action;
-    let ajuste = intencion.ajuste;
-    let ventana = intencion.ventana;
+    let ajuste = intencion.tuning;
+    let ventana = intencion.window;
     let reprogramar = intencion.reprogramar;
     // Reanudar: el checkpoint manda (unidad y modo).
     let cp = if action == Action::Reanudar {
@@ -847,18 +847,18 @@ fn run_pipeline(
     // mismas puertas que `--import-map` por CLI. El maestro solo se leyó.
     let plan = match ventana {
         Some(w) => {
-            let maestro = match crate::mapfile::MapFile::load(&w.maestro) {
+            let maestro = match crate::mapfile::MapFile::load(&w.master) {
                 Ok(m) => m,
                 Err(e) => {
-                    eprintln_safe!("{}", textos::tf("rt_master_read_err", &[&(w.maestro.display()), &(e)]));
+                    eprintln_safe!("{}", textos::tf("rt_master_read_err", &[&(w.master.display()), &(e)]));
                     return None;
                 }
             };
             if let Err(e) = escribir_artefacto_ventana(&maestro, w) {
-                eprintln_safe!("{}", textos::tf("rt_derived_write_err", &[&(w.artefacto.display()), &(e)]));
+                eprintln_safe!("{}", textos::tf("rt_derived_write_err", &[&(w.artifact.display()), &(e)]));
                 return None;
             }
-            println_safe!("{}", textos::tf("rt_derived_written", &[&(w.artefacto.display())]));
+            println_safe!("{}", textos::tf("rt_derived_written", &[&(w.artifact.display())]));
             match crate::build_surgical_plan(&oo, mode, src.sector_count(), (start as u32, end as u32)) {
                 Ok(p) => p,
                 Err(_) => return None,
@@ -1575,7 +1575,7 @@ pub fn reanudar_lines(state: &AppState) -> Vec<String> {
 }
 
 pub fn ajuste_lines(state: &AppState, solido: bool) -> Vec<String> {
-    let a = &state.ajuste;
+    let a = &state.tuning;
     let durabilidad = match a.sync {
         None => textos::t("adj_sync_auto"),
         Some(crate::engine::SyncLevel::Off) => textos::t("adj_sync_off"),
@@ -1603,10 +1603,10 @@ pub fn ajuste_lines(state: &AppState, solido: bool) -> Vec<String> {
                 None => "AUTO",
             }],
         ),
-        textos::tf("adj_row6", &[&(a.bloque), &(a.reintentos)]),
+        textos::tf("adj_row6", &[&(a.block_cap), &(a.retries)]),
         textos::tf(
             "adj_row7",
-            &[&match a.ventana {
+            &[&match a.window {
                 Some((s, e)) => format!("{s}..{e}"),
                 None => "—".to_string(),
             }],
@@ -1647,7 +1647,7 @@ pub fn ajuste_opciones(campo: u8, solido: bool) -> Vec<String> {
 }
 
 fn ajuste_actual(state: &AppState, campo: u8) -> String {
-    let a = &state.ajuste;
+    let a = &state.tuning;
     match campo {
         1 => a.bulk.to_string(),
         2 => (if a.prefetch { "ON" } else { "OFF" }).to_string(),
@@ -1664,8 +1664,8 @@ fn ajuste_actual(state: &AppState, campo: u8) -> String {
             Some(false) => "OFF".into(),
             None => "AUTO".into(),
         },
-        6 => format!("{} {}", a.bloque, a.reintentos),
-        7 => match a.ventana {
+        6 => format!("{} {}", a.block_cap, a.retries),
+        7 => match a.window {
             Some((s, e)) => format!("{s}..{e}"),
             None => textos::t("adj_full"),
         },
@@ -1869,13 +1869,13 @@ pub fn islotes_lines(state: &AppState, islas: &[crate::mapfile::Island]) -> Vec<
     // páginas y el paginador dice cuántas filas muestra y cuántas hay. Sin
     // altura que respetar (plano) sale la lista entera y no se promete ningún
     // número de página.
-    let filas = state.islotes_filas;
+    let filas = state.islands_rows;
     let paginas = if filas > 0 {
         islas.len().div_ceil(filas).max(1)
     } else {
         1
     };
-    let pagina = state.islotes_pagina.min(paginas - 1);
+    let pagina = state.islands_page.min(paginas - 1);
     let ini = pagina * filas;
     let fin = if filas > 0 {
         (ini + filas).min(islas.len())
@@ -1884,7 +1884,7 @@ pub fn islotes_lines(state: &AppState, islas: &[crate::mapfile::Island]) -> Vec<
     };
     for (j, isl) in islas[ini..fin].iter().enumerate() {
         let i = ini + j;
-        let marcado = state.marcados.contains(&i);
+        let marcado = state.marked.contains(&i);
         // Situación en tres longitudes: la llena (la que se prefiere), la media
         // y la esencia. Se pinta la más larga que quepa en la fila.
         let (llena, media, esencia) = if isl.scraped == isl.len {
@@ -1974,11 +1974,11 @@ pub fn ventana_derivada(
     state: &AppState,
     maestro: &Path,
     mapa: &crate::mapfile::MapFile,
-) -> Result<VentanaIslotes, String> {
-    let marcados: Vec<&super::app::Islote> = state
-        .marcados
+) -> Result<IslandWindow, String> {
+    let marcados: Vec<&super::app::Island> = state
+        .marked
         .iter()
-        .filter_map(|i| state.islotes.get(*i))
+        .filter_map(|i| state.islands.get(*i))
         .collect();
     if marcados.is_empty() {
         return Err(textos::t("wnd_err_none"));
@@ -1995,31 +1995,31 @@ pub fn ventana_derivada(
     }
     let mut artefacto = maestro.to_string_lossy().into_owned();
     artefacto.push_str(sufijo_ventana(textos::lang()));
-    Ok(VentanaIslotes {
+    Ok(IslandWindow {
         start: start as u32,
         end: end as u32,
-        sectores: end - start,
-        marcados: marcados.len(),
-        tramos,
-        maestro: maestro.to_path_buf(),
-        artefacto: PathBuf::from(artefacto),
+        sectors: end - start,
+        marked: marcados.len(),
+        spans: tramos,
+        master: maestro.to_path_buf(),
+        artifact: PathBuf::from(artefacto),
     })
 }
 
 /// Anuncio de la ventana derivada (ISLOTES → LANZAMIENTO-VENTANA). Como toda
 /// fila de pantalla, cada línea cabe en el ancho útil del frame: aquí no hay
 /// filas numeradas que el click traduzca, pero el envoltado desalinea el frame.
-pub fn ventana_lines(v: &VentanaIslotes, maestro: &Path) -> Vec<String> {
-    let marcados = if v.marcados == 1 {
+pub fn ventana_lines(v: &IslandWindow, maestro: &Path) -> Vec<String> {
+    let marcados = if v.marked == 1 {
         textos::t("wnd_marked1")
     } else {
-        textos::tf("wnd_markedn", &[&(v.marcados)])
+        textos::tf("wnd_markedn", &[&(v.marked)])
     };
     vec![
-        textos::tf("wnd_summary", &[&(marcados), &(v.start), &(v.end), &(v.sectores), &format!("{:.2}", v.sectores as f64 * 512.0 / 1_048_576.0)]),
-        textos::tf("wnd_ranges", &[&(tramos_pendentes_menu(v.tramos))]),
+        textos::tf("wnd_summary", &[&(marcados), &(v.start), &(v.end), &(v.sectors), &format!("{:.2}", v.sectors as f64 * 512.0 / 1_048_576.0)]),
+        textos::tf("wnd_ranges", &[&(tramos_pendentes_menu(v.spans))]),
         textos::t("wnd_master_note"),
-        textos::tf("wnd_files", &[&(nombre_archivo(maestro)), &(nombre_archivo(&v.artefacto))]),
+        textos::tf("wnd_files", &[&(nombre_archivo(maestro)), &(nombre_archivo(&v.artifact))]),
         textos::t("wnd_gates"),
         textos::t("wnd_launch"),
     ]
@@ -2043,7 +2043,7 @@ fn tramos_pendentes_menu(n: usize) -> String {
 /// razón («sin rangos utilizables»).
 pub fn escribir_artefacto_ventana(
     mapa: &crate::mapfile::MapFile,
-    v: &VentanaIslotes,
+    v: &IslandWindow,
 ) -> std::io::Result<()> {
     let (a, b) = (v.start as u64, v.end as u64);
     let mut recortado = crate::mapfile::MapFile::new(mapa.sector_count);
@@ -2069,7 +2069,7 @@ pub fn escribir_artefacto_ventana(
     if pos < b {
         recortado.set(pos, b - pos, crate::mapfile::MapStatus::Failed, 0);
     }
-    recortado.export_text(&v.artefacto)
+    recortado.export_text(&v.artifact)
 }
 
 // ---------- bucle principal de sesión (compartido por los dos renderers) ----------
@@ -2085,7 +2085,7 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
     let mut state = AppState::nuevo(vec![], pendientes_from(&o));
     // El panel de ajuste arranca mostrando exactamente lo que la CLI fijó
     // para esta sesión («lo que ves es lo que se aplica»).
-    state.ajuste = super::app::Ajuste::desde_opts(&o);
+    state.tuning = super::app::Tuning::desde_opts(&o);
 
     // Objetivo inicial (T28, campo A1 2026-12-03): los argumentos lo fijan y la
     // ficha/avisos se imprimen en plano; en terminal viva el selector es la
@@ -2218,7 +2218,7 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
         // ISLOTES → VENTANA → LANZAMIENTO → EJECUCIÓN. Fuera de ese trayecto se
         // descarta: una ventana no puede sobrevolar hasta otra pasada.
         if !matches!(state.screen, Screen::IslandsWindow | Screen::Launch(_)) {
-            state.ventana = None;
+            state.window = None;
         }
         if state.screen != Screen::Islands {
             nota_islotes = None;
@@ -2296,7 +2296,7 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
             }
             Screen::Launch(a) => {
                 let mut lines = vec![objective_bar(&ctx)];
-                lines.extend(launch_lines(&state, &ctx, &o, a, state.ventana.as_ref()));
+                lines.extend(launch_lines(&state, &ctx, &o, a, state.window.as_ref()));
                 view.show_screen(&textos::tf("scr_launch", &[&(action_label(a))]), &lines);
                 let key = match io.read_key(&textos::t("rt_exec_q")) {
                     Some(k) => k,
@@ -2554,7 +2554,7 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                 // Anuncio de la ventana derivada de los islotes marcados: aquí
                 // NO se escribe nada todavía (el artefacto se materializa al
                 // lanzar). El maestro solo se lee, como en la lista.
-                let derivada: Option<Result<VentanaIslotes, String>> = o.map_path.as_ref().map(|mp| {
+                let derivada: Option<Result<IslandWindow, String>> = o.map_path.as_ref().map(|mp| {
                     match crate::mapfile::MapFile::load(mp) {
                         Ok(mapa) => ventana_derivada(&state, mp, &mapa),
                         Err(e) => Err(textos::tf("rt_map_read_err", &[&(e)])),
@@ -2571,7 +2571,7 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                         };
                         // Enter enmarca la ventana del lanzamiento que sigue;
                         // Esc la descarta antes de que se escriba un solo byte.
-                        state.ventana = (key == Key::Enter).then_some(v);
+                        state.window = (key == Key::Enter).then_some(v);
                         if matches!(state.next(key), Transition::Quit) {
                             return ExitCode::SUCCESS;
                         }
@@ -2583,7 +2583,7 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                         );
                         match io.read_key(&textos::t("esc_back_q")) {
                             Some(k) => {
-                                state.ventana = None;
+                                state.window = None;
                                 if matches!(state.next(k), Transition::Quit) {
                                     return ExitCode::SUCCESS;
                                 }
@@ -2602,7 +2602,7 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                         );
                         match io.read_key(&textos::t("esc_back_q")) {
                             Some(k) => {
-                                state.ventana = None;
+                                state.window = None;
                                 if matches!(state.next(k), Transition::Quit) {
                                     return ExitCode::SUCCESS;
                                 }
@@ -2631,9 +2631,9 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                     .map(|p| crate::mapfile::MapFile::load(p).map(|m| m.islands()).map_err(|e| e.to_string()));
                 match islas_res {
                     Some(Ok(islas)) => {
-                        state.islotes = islas
+                        state.islands = islas
                             .iter()
-                            .map(|i| super::app::Islote {
+                            .map(|i| super::app::Island {
                                 start: i.start,
                                 end: i.start + i.len,
                             })
@@ -2705,7 +2705,7 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                         // «invalid option» genérico.
                         nota_islotes = match (state.take_aviso_bad(), tecleo) {
                             (true, Key::Num(n)) => {
-                                Some(textos::tf("isl_bad_num", &[&(n), &(state.islotes.len())]))
+                                Some(textos::tf("isl_bad_num", &[&(n), &(state.islands.len())]))
                             }
                             (true, _) => Some(textos::t("rt_bad_option")),
                             (false, _) => None,
@@ -2815,7 +2815,7 @@ fn launch_action(
             // la CLI, resumen visible hasta el Enter del operador.
             let total64 = ctx.total as u64;
             view.with_plain(&mut |_v| {
-                let mut oo = opts_efectivos(o, &state.ajuste, None);
+                let mut oo = opts_efectivos(o, &state.tuning, None);
                 if oo.start == 0 && oo.end.is_none() {
                     let start = match ask_sector(io, &textos::t("rt_first_q"), 0, total64) {
                         Some(v) => v,
@@ -2839,8 +2839,8 @@ fn launch_action(
             let reprogramar = std::mem::take(&mut state.reprogramar_rango);
             let intencion = IntencionLanzamiento {
                 action: a,
-                ajuste: &state.ajuste,
-                ventana: state.ventana.as_ref(),
+                tuning: &state.tuning,
+                window: state.window.as_ref(),
                 reprogramar,
             };
             let vista = match run_pipeline(io, view, o, ctx, &intencion) {
@@ -2865,7 +2865,7 @@ fn launch_action(
             // tramo en el artefacto derivado y el maestro no cambió — si allí
             // siguen habiendo islotes, el cierre los ofrece (ISLOTES) en lugar de
             // afirmar que no queda nada pendiente.
-            let maestro_con_islas = maestro_pendiente(state.ventana.as_ref());
+            let maestro_con_islas = maestro_pendiente(state.window.as_ref());
             if maestro_con_islas {
                 println_safe!("{}", textos::t("rt_master_still"));
             }
@@ -2918,9 +2918,9 @@ pub fn islotes_sin_mapfile(state: &AppState) -> Vec<String> {
     }
 }
 
-pub fn maestro_pendiente(ventana: Option<&VentanaIslotes>) -> bool {
+pub fn maestro_pendiente(ventana: Option<&IslandWindow>) -> bool {
     ventana
-        .map(|w| match crate::mapfile::MapFile::load(&w.maestro) {
+        .map(|w| match crate::mapfile::MapFile::load(&w.master) {
             Ok(m) => !m.islands().is_empty(),
             Err(_) => true,
         })
@@ -3543,10 +3543,10 @@ mod tests {
         let jobs = con_solido.iter().find(|l| l.contains("jobs")).expect("fila jobs");
         assert!(!jobs.contains("not detected"), "{jobs}");
         // lo declarado se ve en su fila
-        state.ajuste.bulk = 256;
-        state.ajuste.bloque = 512;
-        state.ajuste.reintentos = 2;
-        state.ajuste.ventana = Some((10, 100));
+        state.tuning.bulk = 256;
+        state.tuning.block_cap = 512;
+        state.tuning.retries = 2;
+        state.tuning.window = Some((10, 100));
         let v = ajuste_lines(&state, true);
         assert!(v.iter().any(|l| l.contains("[256]")), "{v:#?}");
         assert!(v.iter().any(|l| l.contains("block [512]") && l.contains("retries [2]")), "{v:#?}");
@@ -3558,41 +3558,41 @@ mod tests {
         let mut st = AppState::nuevo(vec![], vec![]);
         // 1 bulk: solo la lista del motor
         assert!(ajuste_edit(&mut st, "1", &["384"], false, 100).is_err());
-        assert_eq!(st.ajuste.bulk, 1024, "un rechazo no cambia nada");
+        assert_eq!(st.tuning.bulk, 1024, "un rechazo no cambia nada");
         assert!(ajuste_edit(&mut st, "1", &["256"], false, 100).is_ok());
-        assert_eq!(st.ajuste.bulk, 256);
+        assert_eq!(st.tuning.bulk, 256);
         assert!(ajuste_edit(&mut st, "1", &["veintiséis"], false, 100).is_err());
         // 2 prefetch on/off
         assert!(ajuste_edit(&mut st, "2", &["off"], false, 100).is_ok());
-        assert!(!st.ajuste.prefetch);
+        assert!(!st.tuning.prefetch);
         // 3 jobs: sin sólido, err CON motivo visible (como el error CLI)
         let e = ajuste_edit(&mut st, "3", &["4"], false, 100).unwrap_err();
         assert!(e.contains("solid"), "{e}");
-        assert_eq!(st.ajuste.jobs, None);
+        assert_eq!(st.tuning.jobs, None);
         assert!(ajuste_edit(&mut st, "3", &["9"], true, 100).is_ok());
-        assert_eq!(st.ajuste.jobs, Some(crate::engine::MAX_JOBS));
+        assert_eq!(st.tuning.jobs, Some(crate::engine::MAX_JOBS));
         // 4 sync: los niveles de --sync; auto = None
         assert!(ajuste_edit(&mut st, "4", &["checkpoint"], false, 100).is_ok());
-        assert_eq!(st.ajuste.sync, Some(crate::engine::SyncLevel::Checkpoint));
+        assert_eq!(st.tuning.sync, Some(crate::engine::SyncLevel::Checkpoint));
         assert!(ajuste_edit(&mut st, "4", &["auto"], false, 100).is_ok());
-        assert_eq!(st.ajuste.sync, None);
+        assert_eq!(st.tuning.sync, None);
         assert!(ajuste_edit(&mut st, "4", &["cuando-quieran-los-ángeles"], false, 100).is_err());
         // 5 compare auto/on/off
         assert!(ajuste_edit(&mut st, "5", &["on"], false, 100).is_ok());
-        assert_eq!(st.ajuste.compare, Some(true));
+        assert_eq!(st.tuning.compare, Some(true));
         assert!(ajuste_edit(&mut st, "5", &["auto"], false, 100).is_ok());
-        assert_eq!(st.ajuste.compare, None);
+        assert_eq!(st.tuning.compare, None);
         // 6 bloque + reintentos (topes CLI aplicados, no inventados)
         assert!(ajuste_edit(&mut st, "6", &["256", "2"], false, 100).is_ok());
-        assert_eq!((st.ajuste.bloque, st.ajuste.reintentos), (256, 2));
+        assert_eq!((st.tuning.block_cap, st.tuning.retries), (256, 2));
         assert!(ajuste_edit(&mut st, "6", &["256"], false, 100).is_err(), "faltan valores");
         // 7 ventana validada contra el mapa
         assert!(ajuste_edit(&mut st, "7", &["10", "150"], false, 100).is_err(), "no puede ser mayor que el mapa");
-        assert_eq!(st.ajuste.ventana, None);
+        assert_eq!(st.tuning.window, None);
         assert!(ajuste_edit(&mut st, "7", &["10", "100"], false, 100).is_ok());
-        assert_eq!(st.ajuste.ventana, Some((10, 100)));
+        assert_eq!(st.tuning.window, Some((10, 100)));
         assert!(ajuste_edit(&mut st, "7", &[], false, 100).is_ok(), "vacío = mapa completo");
-        assert_eq!(st.ajuste.ventana, None);
+        assert_eq!(st.tuning.window, None);
         // campo que no existe en el panel
         assert!(ajuste_edit(&mut st, "9", &["1"], false, 100).is_err());
     }
@@ -3638,20 +3638,20 @@ mod tests {
         // nombres aceptan los MISMOS valores y validaciones que los números.
         let mut st = AppState::nuevo(vec![], vec![]);
         assert!(ajuste_edit(&mut st, "bulk", &["256"], false, 100).is_ok());
-        assert_eq!(st.ajuste.bulk, 256);
+        assert_eq!(st.tuning.bulk, 256);
         assert!(ajuste_edit(&mut st, "PREFETCH", &["off"], false, 100).is_ok());
-        assert!(!st.ajuste.prefetch);
+        assert!(!st.tuning.prefetch);
         // el nombre conserva el rechazo con motivo visible
         let e = ajuste_edit(&mut st, "jobs", &["4"], false, 100).unwrap_err();
         assert!(e.contains("solid"), "{e}");
         assert!(ajuste_edit(&mut st, "durability", &["checkpoint"], false, 100).is_ok());
-        assert_eq!(st.ajuste.sync, Some(crate::engine::SyncLevel::Checkpoint));
+        assert_eq!(st.tuning.sync, Some(crate::engine::SyncLevel::Checkpoint));
         assert!(ajuste_edit(&mut st, "verify", &["on"], false, 100).is_ok());
-        assert_eq!(st.ajuste.compare, Some(true));
+        assert_eq!(st.tuning.compare, Some(true));
         assert!(ajuste_edit(&mut st, "block", &["512", "2"], false, 100).is_ok());
-        assert_eq!((st.ajuste.bloque, st.ajuste.reintentos), (512, 2));
+        assert_eq!((st.tuning.block_cap, st.tuning.retries), (512, 2));
         assert!(ajuste_edit(&mut st, "window", &["10", "100"], false, 100).is_ok());
-        assert_eq!(st.ajuste.ventana, Some((10, 100)));
+        assert_eq!(st.tuning.window, Some((10, 100)));
         // un nombre que no existe en el panel avisa igual que un número falso
         assert!(ajuste_edit(&mut st, "cache", &["1"], false, 100).is_err());
     }
@@ -3662,15 +3662,15 @@ mod tests {
         // en el panel debe aparecer tal cual en las opciones del pipeline.
         let dir = temp_dir("ajuste_mat");
         let o = opts(dir.join("img.raw"), &dir, 77);
-        let aj = super::super::app::Ajuste {
+        let aj = super::super::app::Tuning {
             bulk: 256,
             prefetch: false,
             jobs: Some(2),
             sync: Some(crate::engine::SyncLevel::Off),
             compare: Some(true),
-            bloque: 512,
-            reintentos: 2,
-            ventana: Some((8, 16)),
+            block_cap: 512,
+            retries: 2,
+            window: Some((8, 16)),
         };
         let v = opts_efectivos(&o, &aj, None);
         assert_eq!(v.bulk, Some(256));
@@ -3683,7 +3683,7 @@ mod tests {
         assert_eq!(v.start, 8);
         assert_eq!(v.end, Some(16));
         // sin edición (ajuste sembrado con defaults): idéntico a la CLI muda
-        let d = opts_efectivos(&o, &super::super::app::Ajuste::default(), None);
+        let d = opts_efectivos(&o, &super::super::app::Tuning::default(), None);
         assert_eq!(d.bulk, Some(1024));
         assert!(!d.no_prefetch);
         assert_eq!(d.jobs, None);
@@ -3742,14 +3742,14 @@ mod tests {
         let m = crate::mapfile::MapFile::load(&mp).unwrap();
         let islas = m.islands();
         let mut st = AppState::nuevo(vec![], vec![]);
-        st.islotes = islas
+        st.islands = islas
             .iter()
-            .map(|i| super::super::app::Islote {
+            .map(|i| super::super::app::Island {
                 start: i.start,
                 end: i.start + i.len,
             })
             .collect();
-        st.marcados = vec![1];
+        st.marked = vec![1];
         let v = islotes_lines(&st, &islas);
         assert!(v[0].contains("3 islets"), "{v:#?}");
         // T47: con más de un islote, la nota de fusión va bajo el título.
@@ -3983,15 +3983,15 @@ mod tests {
                 retries_max: 3,
             })
             .collect();
-        st.islotes = islas
+        st.islands = islas
             .iter()
-            .map(|i| super::super::app::Islote {
+            .map(|i| super::super::app::Island {
                 start: i.start,
                 end: i.start + i.len,
             })
             .collect();
         st.ajustar_islotes(20);
-        st.islotes_pagina = 7;
+        st.islands_page = 7;
         let v = islotes_lines(&st, &islas);
         // título + nota de fusión (T47) + 20 filas + paginador + nota del maestro
         assert_eq!(v.len(), 24, "{:#?}", v);
@@ -4026,9 +4026,9 @@ mod tests {
                 retries_max: 3,
             })
             .collect();
-        st.islotes = islas
+        st.islands = islas
             .iter()
-            .map(|i| super::super::app::Islote {
+            .map(|i| super::super::app::Island {
                 start: i.start,
                 end: i.start + i.len,
             })
@@ -4082,10 +4082,10 @@ mod tests {
     /// pantalla.
     fn state_con_islotes(mapa: &crate::mapfile::MapFile) -> AppState {
         let mut st = AppState::nuevo(vec![], vec![]);
-        st.islotes = mapa
+        st.islands = mapa
             .islands()
             .iter()
-            .map(|i| super::super::app::Islote {
+            .map(|i| super::super::app::Island {
                 start: i.start,
                 end: i.start + i.len,
             })
@@ -4172,30 +4172,30 @@ mod tests {
         assert!(e.contains("mark"), "{e}");
 
         // Un islote marcado (el 2º de la lista: 400..450) ⇒ ventana exacta.
-        st.marcados = vec![1];
+        st.marked = vec![1];
         let v = ventana_derivada(&st, &mp, &mapa).unwrap();
-        assert_eq!((v.start, v.end, v.sectores, v.marcados), (400, 450, 50, 1), "{v:?}");
-        assert_eq!(v.tramos, 1, "{v:?}");
+        assert_eq!((v.start, v.end, v.sectors, v.marked), (400, 450, 50, 1), "{v:?}");
+        assert_eq!(v.spans, 1, "{v:?}");
         assert_eq!(
-            v.artefacto,
+            v.artifact,
             dir.join("fase3.map.window.map"),
             "el artefacto se deriva del nombre del maestro"
         );
 
         // Dos islotes marcados ⇒ la ventana es su envolvente, con el terreno
         // sano de en medio dentro: lo sano se declara, no se barre.
-        st.marcados = vec![1, 2];
+        st.marked = vec![1, 2];
         let v = ventana_derivada(&st, &mp, &mapa).unwrap();
-        assert_eq!((v.start, v.end, v.sectores, v.marcados), (400, 910, 510, 2), "{v:?}");
-        assert_eq!(v.tramos, 2, "la pasada visita solo los tramos pendientes: {v:?}");
+        assert_eq!((v.start, v.end, v.sectors, v.marked), (400, 910, 510, 2), "{v:?}");
+        assert_eq!(v.spans, 2, "la pasada visita solo los tramos pendientes: {v:?}");
 
         // Coordenadas por encima de lo que esta versión maneja: rechazo honesto.
         let mut st_grande = AppState::nuevo(vec![], vec![]);
-        st_grande.islotes = vec![super::super::app::Islote {
+        st_grande.islands = vec![super::super::app::Island {
             start: 4_294_967_200,
             end: 4_294_967_300,
         }];
-        st_grande.marcados = vec![0];
+        st_grande.marked = vec![0];
         let mapa_grande = crate::mapfile::MapFile::new(4_294_967_300);
         let e = ventana_derivada(&st_grande, &mp, &mapa_grande).unwrap_err();
         assert!(e.contains("2 TiB"), "{e}");
@@ -4209,11 +4209,11 @@ mod tests {
         let antes = fs::read(&mp).unwrap();
         let mapa = crate::mapfile::MapFile::load(&mp).unwrap();
         let mut st = state_con_islotes(&mapa);
-        st.marcados = vec![1];
+        st.marked = vec![1];
         let v = ventana_derivada(&st, &mp, &mapa).unwrap();
         escribir_artefacto_ventana(&mapa, &v).unwrap();
 
-        let texto = fs::read_to_string(&v.artefacto).unwrap();
+        let texto = fs::read_to_string(&v.artifact).unwrap();
         // La gramática golden de export, sin una coma nueva.
         assert!(
             texto.starts_with("# Mapfile. Created by regrow\n#      pos        size  status\n"),
@@ -4225,7 +4225,7 @@ mod tests {
         // El maestro, byte a byte el mismo archivo que era.
         assert_eq!(fs::read(&mp).unwrap(), antes);
         // El artefacto es un mapfile de texto legible por el verbo de siempre.
-        let re = crate::mapfile::MapFile::import_text(&v.artefacto, 1000).unwrap();
+        let re = crate::mapfile::MapFile::import_text(&v.artifact, 1000).unwrap();
         assert_eq!(re.sector_count, 1000);
         let (g, f, s, _u) = re.stats();
         assert_eq!((g, f, s), (0, 50, 0), "{filas:?}");
@@ -4248,12 +4248,12 @@ mod tests {
         let mapa = crate::mapfile::MapFile::load(&mp).unwrap();
         let mut st = state_con_islotes(&mapa);
         // islands(): 400..900 y 0..100 son huecos ⇒ pendientes, por tamaño primero
-        st.marcados = vec![0, 1];
+        st.marked = vec![0, 1];
         let v = ventana_derivada(&st, &mp, &mapa).unwrap();
-        assert_eq!((v.start, v.end, v.tramos), (0, 900, 2), "{v:?}");
+        assert_eq!((v.start, v.end, v.spans), (0, 900, 2), "{v:?}");
         escribir_artefacto_ventana(&mapa, &v).unwrap();
 
-        let texto = fs::read_to_string(&v.artefacto).unwrap();
+        let texto = fs::read_to_string(&v.artifact).unwrap();
         let filas: Vec<&str> = texto.lines().filter(|l| !l.starts_with('#')).collect();
         assert_eq!(
             filas,
@@ -4265,7 +4265,7 @@ mod tests {
             "{filas:?}"
         );
         // El artefacto se relée con el verbo de siempre y deja los dos tramos.
-        let re = crate::mapfile::MapFile::import_text(&v.artefacto, 1000).unwrap();
+        let re = crate::mapfile::MapFile::import_text(&v.artifact, 1000).unwrap();
         let pendientes = [crate::mapfile::MapStatus::Failed, crate::mapfile::MapStatus::Scraped];
         let tramos = re.pending_ranges(v.start as u64, v.end as u64, &pendientes);
         assert_eq!(tramos, vec![(0, 100), (400, 500)], "{tramos:?}");
@@ -4281,7 +4281,7 @@ mod tests {
         let mp = mapa_de_islotes(&dir, "fase3.map");
         let mapa = crate::mapfile::MapFile::load(&mp).unwrap();
         let mut st = state_con_islotes(&mapa);
-        st.marcados = vec![1];
+        st.marked = vec![1];
         let v = ventana_derivada(&st, &mp, &mapa).unwrap();
         // Sin ventana en trámite el cierre decide solo con el checkpoint.
         assert!(!maestro_pendiente(None));
@@ -4292,16 +4292,16 @@ mod tests {
         limpio.set(0, 1000, crate::mapfile::MapStatus::Good, 0);
         let mp_limpio = dir.join("limpio.map");
         limpio.save(&mp_limpio).unwrap();
-        let v2 = VentanaIslotes {
-            maestro: mp_limpio.clone(),
-            artefacto: dir.join("limpio.map.window.map"),
+        let v2 = IslandWindow {
+            master: mp_limpio.clone(),
+            artifact: dir.join("limpio.map.window.map"),
             ..v.clone()
         };
         assert!(!maestro_pendiente(Some(&v2)));
         // Un maestro ilegible no se niega: ISLOTES dirá la palabra honesta.
-        let v3 = VentanaIslotes {
-            maestro: dir.join("no-existe.map"),
-            artefacto: dir.join("no-existe.map.window.map"),
+        let v3 = IslandWindow {
+            master: dir.join("no-existe.map"),
+            artifact: dir.join("no-existe.map.window.map"),
             ..v.clone()
         };
         assert!(maestro_pendiente(Some(&v3)));
@@ -4314,7 +4314,7 @@ mod tests {
         let mp = mapa_de_islotes(&dir, "fase3.map");
         let mapa = crate::mapfile::MapFile::load(&mp).unwrap();
         let mut st = state_con_islotes(&mapa);
-        st.marcados = vec![1];
+        st.marked = vec![1];
         let v = ventana_derivada(&st, &mp, &mapa).unwrap();
         let l = ventana_lines(&v, &mp);
         assert!(
@@ -4344,7 +4344,7 @@ mod tests {
         let mp = mapa_de_islotes(&dir, "fase3.map");
         let mapa = crate::mapfile::MapFile::load(&mp).unwrap();
         let mut st = state_con_islotes(&mapa);
-        st.marcados = vec![1];
+        st.marked = vec![1];
         let v = ventana_derivada(&st, &mp, &mapa).unwrap();
         let o = opts(img.clone(), &dir, 80);
         // El panel de lanzamiento VE la pasada quirúrgica que va a correr.
