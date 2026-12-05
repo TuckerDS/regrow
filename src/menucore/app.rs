@@ -1,15 +1,16 @@
-//! Máquina de estados del menú (spec 006, RF-1/RF-3): el flujo
-//! objetivo → (menú) → lanzamiento → ejecución → cierre como función pura
-//! `next(state, key)`. Sin render, sin IO, sin crossterm: los dos renderers
-//! (vivo y degradado) consumen ESTA misma máquina.
+//! Menu state machine (spec 006, RF-1/RF-3): the flow target → (menu) →
+//! launch → run → closure, expressed as the pure function `next(state, key)`.
+//! No rendering, no IO, no crossterm: both renderers (live and degraded)
+//! consume THIS same machine.
 //!
-//! Reglas del flujo que aquí son código:
-//! - `[O]` alcanza el selector desde TODAS las pantallas; `q` sale desde
-//!   todas (el checkpoint lo garantiza quien ejecuta, siempre antes de salir).
-//! - Ninguna pantalla lanza lo que la CLI rechazaría: las † se piden aquí.
-//! - El modo NO se recuerda: toda sesión arranca en simple.
-//! - Transición que lanza una pasada no hace nada por sí sola: entrega la
-//!   decisión y el ejecutor (renderer) hace checkpoint/thread según toque.
+//! Flow rules that are code here:
+//! - `[O]` reaches the selector from EVERY screen; `q` quits from all of them
+//!   (whoever executes guarantees the checkpoint, always before leaving).
+//! - No screen launches what the CLI would reject: the † gates are asked here.
+//! - The mode is NOT remembered: every session starts in SIMPLE.
+//! - A transition that launches a run does nothing by itself: it hands the
+//!   decision over and the executor (renderer) takes the checkpoint/thread.
+#![warn(missing_docs)]
 
 // Los dos renderers (bloques B/C) consumen esta máquina en el binario;
 // hasta entonces solo la ejercitan los tests.
@@ -21,33 +22,51 @@ use super::model::{confirmacion_requerida, Confirmacion, ConfirmCtx, MediaInfo};
 
 use crate::engine::RunMode;
 
+/// Menu depth. SIMPLE is the short everyday list; EXPERT is the list of
+/// groups where the whole catalog lives.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Mode {
+    /// Scan and repair · scan only · regenerate · status · resume
     Simple,
+    /// Passes · rescue · forensics · maps · medium · tuning · islands
     Expert,
 }
 
-/// Acción del catálogo (los verbos que la interfaz puede lanzar).
+/// The catalog's verbs: every action the interface may launch.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Action {
-    Repair,     // escanear y reparar
-    Scan,       // solo escanear
+    /// Scan and repair
+    Repair,
+    /// Scan only
+    Scan,
+    /// Re-read slow sectors and rewrite their same bytes (refresh)
     Refresh,
-    Regenerate, // regenerar rango (advertencias del original, sin palabra)
+    /// Regenerate a whole range (carries the original's warnings, no word)
+    Regenerate,
+    /// Fast bulk sweep that reports the problem zones
     Prescan,
+    /// Timed bulk read that reports the slowest zones
     Speedtest,
-    Rescue,     // † solo si la imagen destino ya existe
-    Clone,      // † COPIAR
+    /// Rescue into an image: only asks when the destination image exists
+    Rescue,
+    /// † sector-by-sector copy: asks the word COPIAR/COPY
+    Clone,
+    /// Read-only forensic recovery from an image
     Recover,
-    Testwrite,  // † ESCRIBIR
-    Sanitize,   // † BORRAR
-    Surfmap,    // lanzamiento ligero (no pasa por EJECUCIÓN VIVA)
-    Resume,   // desde DISKn.state detectado
-    /// MEDIO: mandato selftest de smartctl (ligero, sin escritura de datos).
+    /// † write battery on the medium: asks the word ESCRIBIR/WRITE
+    Testwrite,
+    /// † sanitize the medium: asks the word BORRAR/ERASE
+    Sanitize,
+    /// Lightweight launch (never goes through LIVE EXECUTION)
+    Surfmap,
+    /// Resume an interrupted run found in `DISKn.state`
+    Resume,
+    /// MEDIUM screen: a smartctl selftest mandate (light, never writes data).
     Selftest(SelftestKind),
 }
 
 impl Action {
+    /// The engine's run mode, expressed as a catalog action.
     pub fn from_run_mode(m: RunMode) -> Self {
         match m {
             RunMode::Repair => Action::Repair,
@@ -58,9 +77,9 @@ impl Action {
         }
     }
 
-    /// Palabra † exigida ANTES de ejecutar (flujo §2) y su equivalente
-    /// inglés; la interfaz acepta cualquiera de las dos, en cualquier caso.
-    /// La decisión vive en `confirmacion_requerida`: aquí solo se lee la palabra.
+    /// The † word demanded BEFORE executing (flow §2) and its English
+    /// equivalent; the interface accepts either one in any case. The decision
+    /// lives in `confirmacion_requerida`: here the word is only read.
     pub fn gate_word(&self) -> Option<(&'static str, &'static str)> {
         match confirmacion_requerida(*self, &ConfirmCtx::default()) {
             Confirmacion::Palabra { es, en } => Some((es, en)),
@@ -69,196 +88,270 @@ impl Action {
     }
 }
 
+/// Groups of the EXPERT menu: the catalog arranged by what they touch.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Group {
+    /// 1. passes (scan · repair · refresh · regenerate · prescan · speedtest)
     Runs,
+    /// 2. rescue / copy (both reach the † launch panel)
     Rescue,
+    /// 3. forensics, read-only (fs logical layer · recover from an image)
     Forensics,
+    /// 4. maps and visualization
     Maps,
+    /// 5. medium (SMART status and selftest mandates)
     Media,
 }
 
+/// Items of the MAPS group: operations between mapfiles that never touch a
+/// disk or an image.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum MapsItem {
+    /// Summary of a mapfile (status)
     Stats,
+    /// Contrast two mapfiles
     Diff,
+    /// Export the map as a compatible text list
     Export,
+    /// Continue from a foreign text mapfile
     Import,
+    /// Annotate a map as commented text
     Annotate,
+    /// Render the map as a surface map
     Surfmap,
 }
 
+/// Items of the MEDIUM group: what SMART is asked for.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum SmartItem {
+    /// Read the SMART attributes (status)
     Smart,
+    /// Mandate a selftest (see [`SelftestKind`])
     Selftest,
 }
 
-/// Qué self-test de SMART pide la pantalla MEDIO (son mandatos smartctl, no
-/// modos del motor: jamás escriben datos).
+/// Which SMART self-test the MEDIUM screen asks for (smartctl mandates, not
+/// engine modes: they never write data).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum SelftestKind {
+    /// Short self-test
     Short,
+    /// Long self-test
     Long,
+    /// Conveyance self-test (after handling the drive)
     Conveyance,
+    /// Abort the selftest in progress
     Abort,
 }
 
-/// Modo de recuperación elegido en el panel FORENSE · recover. Decide hasta
-/// dónde llega el carving (el mismo `--carve` de la CLI); en ningún modo se
-/// renombra, mueve o borra nada sobre el medio (RESCUE.md).
+/// Recovery mode chosen in the FORENSICS · recover panel. Decides how far the
+/// carving goes (the CLI's own `--carve`); no mode renames, moves or deletes
+/// anything on the medium (RESCUE.md).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum RecoverMode {
-    Metadata, // metadatos guiados (default)
-    Carving,   // tallado por firmas
-    Both,     // metadatos + carving de relleno
+    /// Metadata-guided reconstruction (default)
+    Metadata,
+    /// Carving by signatures
+    Carving,
+    /// Metadata plus filling carving
+    Both,
 }
 
+/// Screen the machine is on. Every screen is a pure data value: the renderers
+/// decide how it looks, the machine decides what a key means on it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Screen {
+    /// Which medium this session runs on (every session starts here)
     Target,
+    /// SIMPLE menu
     HomeSimple,
+    /// EXPERT menu (the groups)
     HomeExpert,
+    /// Item list of a group
     Group(Group),
+    /// Launch panel of an action: range, † warnings, go
     Launch(Action),
+    /// Live execution (the engine's own panel)
     Run,
+    /// Pause offered while a long run is in progress
     Pause,
+    /// AJUSTE panel: the pass setting
     Tuning,
-    /// Pantalla intermedia de un campo del panel AJUSTE (T29): menú de
-    /// opciones para valores cerrados, entrada inline para valores libres.
+    /// Intermediate screen of one AJUSTE field (T29): option menu for closed
+    /// values, inline entry for free values.
     TuningField(u8),
+    /// Status and statistics of the medium (DISKn.LOG / DISKn.state)
     Status,
+    /// Visualization of the medium's map
     DriveMap,
+    /// List of resumable runs (checkpoints found in DISKn.state)
     Resume,
+    /// ISLOTES: pending spans listed by size (M17)
     Islands,
+    /// Announcement of the window derived from the marked islands
     IslandsWindow,
+    /// Fs logical layer viewer (read-only)
     ViewerFs,
+    /// Viewer of a mapfile operation
     ViewerMaps(MapsItem),
+    /// Viewer of a SMART reading or selftest mandate
     ViewerSmart(SmartItem),
-    /// Resumen al terminar una pasada: sin pendientes lleva al menú; con
-    /// pendientes abre ISLOTES (M17).
-    Closure { pending: bool },
+    /// Summary after a run: without pendings it goes to the menu; with
+    /// pendings it opens ISLANDS (M17).
+    Closure {
+        /// The closed run left pending spans behind
+        pending: bool,
+    },
 }
 
-/// Tecla normalizada por el renderer (ratón y teclado llegan aquí igual).
+/// A key normalized by the renderer (mouse and keyboard arrive here the same
+/// way).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Key {
-    /// Número de una opción o de una fila de lista. `usize` (T43): con los
-    /// 941 islotes reales del mapa de campo, `u8` recortaba «300» a una letra
-    /// y dejaba media lista fuera de alcance hasta en el renderer plano.
+    /// Number of an option or of a list row. `usize` (T43): with the 941 real
+    /// islands of the field map, `u8` trimmed "300" down to a letter and left
+    /// half the list out of reach even in the flat renderer.
     Num(usize),
+    /// A literal key of the screen's grammar (`o`, `q`, `r`, `h` …)
     Char(char),
+    /// Enter: never a stumble, several screens accept it
     Enter,
+    /// Esc: go back (and quit from the roots)
     Esc,
-    /// T35 (RF-12): la terminal cambió de tamaño. No es una tecla del
-    /// operador: la máquina no se mueve; el renderer repinta al nuevo tamaño.
+    /// T35 (RF-12): the terminal changed size. It is not a key of the operator:
+    /// the machine does not move; the renderer repaints at the new size.
     Resize,
 }
 
-/// Lo que la máquina sabe que quiere el operador cuando una pasada termina o se
-/// interrumpe. El motor SIEMPRE escribe su checkpoint al abortar: lo único que
-/// estas variantes deciden es adónde vuelve el menú.
+/// What the machine knows the operator wants when a run ends or is interrupted.
+/// The engine ALWAYS writes its checkpoint when aborting: these variants only
+/// decide where the menu goes back to.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum PostRun {
-    /// La pasada terminó sola (o falló por su cuenta).
+    /// The run ended on its own (or failed on its own)
     Nothing,
-    /// El operador la detuvo: ESC, q, Ctrl+C o «salir» de la pausa.
+    /// The operator stopped it: ESC, q, Ctrl+C or "exit" from the pause
     Aborted,
-    /// Pausa → «cambiar rango»: checkpoint intacto, se reabre el lanzamiento.
+    /// Pause → "change range": checkpoint intact, the launch panel reopens
     ChangeRange,
-    /// Pausa → «cambiar modo de pasada»: checkpoint intacto, se vuelve a la lista.
+    /// Pause → "change run mode": checkpoint intact, back to the list
     ChangeMode,
 }
 
-/// Qué se hizo con una pasada larga, dicho por quien la ejecutó. El texto de la
-/// pasada viaja intacto (`notes`): la interfaz no reescribe el resumen del motor.
+/// What was done with a long run, as told by whoever executed it. The run's
+/// text travels intact (`notes`): the interface never rewrites the engine's
+/// summary.
 #[derive(Debug)]
 pub struct RunReport {
+    /// Exit code the run produced
     pub code: std::process::ExitCode,
-    /// TODO el texto que la pasada produjo, en su orden.
+    /// ALL the text the run produced, in its order
     pub notes: Vec<String>,
-    /// Filas del resumen con que cerró la pasada (desde sus contadores finales).
+    /// Summary rows the run closed with (from its final counters)
     pub summary: Vec<String>,
+    /// What the operator wanted when it ended
     pub post: PostRun,
 }
 
-/// Decisión pura que la máquina entrega al renderer.
+/// The pure decision the machine hands to the renderer.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Transition {
-    /// Navegar dentro de la app (el estado ya cambió).
+    /// Navigate inside the app (the state already moved)
     Go(Screen),
-    /// Volver a la pantalla previa (pila).
+    /// Go back to the previous screen (stack)
     Back,
-    /// Lanzar pasada larga (el renderer arranca el motor de siempre).
+    /// Launch a long run (the renderer starts the usual engine)
     Execute(Action),
-    /// Lectura corta cuya pantalla ES el resultado (maps/fs/smart/surfmap).
+    /// Short reading whose screen IS the result (maps/fs/smart/surfmap)
     ExecuteLight(Action),
-    /// †: pedir palabra escrita; (esperada ES, equivalente EN).
-    AskWord { action: Action, es: &'static str, en: &'static str },
-    /// rescue: pregunta de sobrescritura SOLO si la imagen destino existe.
+    /// †: ask for the written word (expected Spanish, English equivalent)
+    AskWord {
+        /// Action the word unlocks
+        action: Action,
+        /// Word the operator must type (Spanish)
+        es: &'static str,
+        /// Accepted English equivalent
+        en: &'static str,
+    },
+    /// Rescue: overwrite question, ONLY when the destination image exists
     AskOverwrite(Action),
-    /// Objetivo: pedir ruta cruda o imagen explicita (`r`).
+    /// Target: ask for a raw path or an explicit image (`r`)
     AskPath,
-    /// Terminar la pasada con checkpoint garantizado y volver al menú.
+    /// End the run with the checkpoint guaranteed and go back to the menu
     FinishCheckpoint,
-    /// Salir de la app; el checkpoint se escribe ANTES de salir, siempre.
+    /// Quit the app; the checkpoint is written BEFORE quitting, always
     Quit,
-    /// Tecla sin efecto en esta pantalla.
+    /// Key with no role on this screen
     NoOp,
 }
 
-/// checkpoint `DISKn.state` detectado (inyectado por el renderer desde
-/// `state::list_pending`; aquí es solo dato).
+/// A `DISKn.state` checkpoint detected (injected by the renderer from
+/// `state::list_pending`; here it is only data).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct PendingRun {
+    /// Record identifier (DISK n) of the interrupted run
     pub unit: u32,
+    /// Run mode the checkpoint was left in
     pub action: Action,
 }
 
-/// islote del mapa (M17; inyectado por el renderer desde el mapfile).
+/// An island of the map: a contiguous run of pending spans (M17; injected by
+/// the renderer from the mapfile).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Island {
+    /// First sector of the island
     pub start: u64,
+    /// Last sector exclusive
     pub end: u64,
 }
 
-/// Ventana derivada de los islotes marcados (RF-9 · M17): coordenadas
-/// absolutas de su envolvente sobre el mapa maestro (`--start/--end`) y el
-/// ARTIFACTO de texto (`<maestro>.ventana.map` en español, `<maestro>.window.map`
-/// en inglés — sufijo que sigue el idioma de la interfaz) con el que la pasada entra como
-/// bisturí (semántica `--import-map`). La deriva el renderer, que es quien lee
-/// el mapfile; la máquina solo la transporta del anuncio al lanzamiento. El
-/// maestro interviene únicamente como lectura.
+/// Window derived from the marked islands (RF-9 · M17): absolute coordinates of
+/// their envelope on the master map (`--start/--end`) and the text ARTIFACT
+/// (`<maestro>.ventana.map` in Spanish, `<maestro>.window.map` in English — a
+/// suffix that follows the interface language) that lets the run enter as a
+/// scalpel (`--import-map` semantics). The renderer derives it, being the one
+/// that reads the mapfile; the machine only carries it from the announcement to
+/// the launch. The master is involved as reading only.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct IslandWindow {
-    /// Primer sector de la envolvente (inclusivo).
+    /// First sector of the envelope (inclusive).
     pub start: u32,
-    /// Último sector exclusivo.
+    /// Last sector exclusive.
     pub end: u32,
-    /// Sectores de la envolvente: incluye el terreno sano que quede en medio.
+    /// Sectors of the envelope: it includes the healthy ground left in between.
     pub sectors: u64,
-    /// Islotes que intervienen en la ventana.
+    /// Islands that take part in the window.
     pub marked: usize,
-    /// Tramos pendientes que la pasada visitará DENTRO de la ventana: lo que el
-    /// bisturí realmente recorre (la ventana es la envolvente, no la lista).
+    /// Pending spans the run will visit INSIDE the window: what the scalpel
+    /// actually walks (the window is the envelope, not the list).
     pub spans: usize,
+    /// Master mapfile the window was derived from (read only)
     pub master: PathBuf,
+    /// Derived text map the run imports
     pub artifact: PathBuf,
 }
 
-/// Ajuste global de la pasada (lo que el panel muestra ES lo que se aplica).
-/// Se siembra desde la CLI (`from_opts`) y el panel lo edita; ningún setter
-/// acepta lo que la CLI rechazaría ni salta sus topes. Las puertas REALES
-/// (qué puede activarse para este medio) las calcula `effective_options`.
+/// Global setting of the run (what the panel shows IS what gets applied). It is
+/// seeded from the CLI (`from_opts`) and edited by the panel; no setter accepts
+/// what the CLI would reject nor jumps over its caps. The REAL gates (what may
+/// be turned on for this medium) are computed by `effective_options`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Tuning {
-    pub bulk: usize, // 128 | 256 | 512 | 1024
+    /// Sectors per bulk block: 128 | 256 | 512 | 1024
+    pub bulk: usize,
+    /// Anticipatory reader thread during the bulk sweep
     pub prefetch: bool,
+    /// Parallel threads of the continuous scan (None = the engine decides)
     pub jobs: Option<usize>,
-    pub sync: Option<crate::engine::SyncLevel>, // None = auto (decide el modo)
-    pub compare: Option<bool>, // None = auto (la puerta la decide el motor)
-    pub block_cap: usize,     // rescue/clone (topes de --block/--retry)
-    pub retries: u32,   // rescue/clone
+    /// Write durability; None = auto (the mode decides)
+    pub sync: Option<crate::engine::SyncLevel>,
+    /// Compare before writing; None = auto (the engine sets the gate)
+    pub compare: Option<bool>,
+    /// Rescue/clone: sectors per block of the direct phase (cap of `--block`)
+    pub block_cap: usize,
+    /// Rescue/clone: attempts per sector (cap of `--retry`)
+    pub retries: u32,
+    /// Run window (start, end exclusive); None = the whole map
     pub window: Option<(u64, u64)>,
 }
 
@@ -278,8 +371,8 @@ impl Default for Tuning {
 }
 
 impl Tuning {
-    /// Semilla del panel: exactamente los valores que la CLI fijó para esta
-    /// sesión («lo que ves es lo que se aplica», RF-5).
+    /// Seed of the panel: exactly the values the CLI fixed for this session
+    /// ("what you see is what gets applied", RF-5).
     pub fn from_opts(o: &crate::CommonOpts) -> Tuning {
         Tuning {
             bulk: o.bulk.unwrap_or(1024),
@@ -294,56 +387,69 @@ impl Tuning {
     }
 }
 
+/// Bulk values the engine accepts (the same list `--bulk` validates).
 pub fn is_bulk_valid(n: usize) -> bool {
     matches!(n, 128 | 256 | 512 | 1024)
 }
 
+/// Everything the menu knows: the state the pure machine `next` transforms.
+/// Fields the renderers inject (targets, pending, islands, window) are data to
+/// this module; the machine never reads a disk nor a mapfile.
 #[derive(Clone, Debug)]
 pub struct AppState {
+    /// Screen in progress
     pub screen: Screen,
+    /// SIMPLE/EXPERT (never remembered between sessions)
     pub mode: Mode,
+    /// Media this session may run on (detected by the renderer)
     pub targets: Vec<MediaInfo>,
-    pub target: usize, // índice en objetivos
+    /// Index in `targets` of the chosen medium
+    pub target: usize,
     back: Vec<Screen>,
+    /// AJUSTE panel setting (what the run will apply)
     pub tuning: Tuning,
+    /// Resumable runs detected in `DISKn.state`
     pub pending: Vec<PendingRun>,
+    /// Pending islands of the map (M17)
     pub islands: Vec<Island>,
+    /// Indices in `islands` of the marked ones (■)
     pub marked: Vec<usize>,
-    /// Paginación de la lista de islotes (T43): página en curso (0-based) y
-    /// filas de datos que caben en la pantalla. `islotes_filas = 0` significa
-    /// «sin paginación»: el plano imprime la lista entera.
+    /// Islands list pagination (T43): current page (0-based).
     pub islands_page: usize,
+    /// Data rows that fit on screen. `islands_rows = 0` means "no pagination":
+    /// the flat renderer prints the whole list.
     pub islands_rows: usize,
-    /// Qué dejó la última pasada cerrada (T43/T34): `Some(false)` = cerró sin
-    /// pendientes (no hay daño que señalar), `Some(true)` = quedó daño, `None`
-    /// = todavía no hubo pasada y no se puede afirmar nada.
+    /// What the last closed run left behind (T43/T34): `Some(false)` = it
+    /// closed without pendings (no damage to point at), `Some(true)` = damage
+    /// remained, `None` = there was no run yet and nothing can be claimed.
     pub damage_logged: Option<bool>,
-    /// Ventana derivada de los islotes marcados, en trámite del anuncio al
-    /// lanzamiento (la deriva el renderer; `None` = no hay ventana pendiente).
+    /// Window derived from the marked islands, in transit from the announcement
+    /// to the launch (the renderer derives it; `None` = no window pending).
     pub window: Option<IslandWindow>,
-    /// inyectado: la imagen destino de rescue YA existe ⇒ gate de pregunta
+    /// Injected: the rescue destination image ALREADY exists ⇒ question gate
     pub rescue_dest_exists: bool,
-    /// † pendiente tras PedirPalabra
+    /// † pending after AskWord: (action, expected word ES, equivalent EN)
     confirmation: Option<(Action, &'static str, &'static str)>,
+    /// Unit chosen in the RESUME screen, to be launched on resume
     pub resume_unit: Option<u32>,
-    /// pasada larga en curso (la pausa la usa para cambiar rango/modo)
+    /// Long run in progress (the pause uses it to offer range/mode changes)
     pub running: Option<Action>,
-    /// modo elegido en el lanzamiento de speedtest (false = lineal, true = seek)
+    /// Mode chosen on the speedtest launch (false = linear, true = seek)
     pub speed_seek: bool,
-    /// modo elegido en el lanzamiento de recover (default: metadatos guiados)
+    /// Mode chosen on the recover launch (default: metadata-guided)
     pub recover_mode: RecoverMode,
-    /// tecla sin papel en la pantalla en curso (T41): el renderer la consume
-    /// con `take_aviso_bad` y la traduce en un aviso visible (campo C: el
-    /// silencio ante el tropiezo era el defecto)
+    /// Key with no role on the current screen (T41): the renderer consumes it
+    /// with `take_bad_notice` and turns it into a visible notice (field C: the
+    /// silence in front of a stumble was the defect)
     pub bad_notice: bool,
-    /// «cambiar rango» prometido por la pausa (T33, opción 3): el siguiente
-    /// lanzamiento pregunta el rango directamente, con el cursor de reanudación
-    /// como default de la respuesta vacía
+    /// "change range" promised by the pause (T33, option 3): the next launch
+    /// asks for the range directly, with the resume cursor as the default of an
+    /// empty answer
     pub replan_range: bool,
 }
 
 impl AppState {
-    /// Toda sesión: primero OBJETIVO, y el menú siempre abre en SIMPLE.
+    /// Every session: first the TARGET, and the menu always opens in SIMPLE.
     pub fn new(objetivos: Vec<MediaInfo>, pendientes: Vec<PendingRun>) -> Self {
         AppState {
             screen: Screen::Target,
@@ -370,13 +476,14 @@ impl AppState {
         }
     }
 
+    /// The medium chosen in `targets` (`None` = nothing selected yet).
     pub fn current_target(&self) -> Option<&MediaInfo> {
         self.targets.get(self.target)
     }
 
-    /// Tecla sin papel en la pantalla en curso (T41): Nada + marca de aviso.
-    /// Enter jamás es tropiezo (la gramática lo acepta en varias pantallas);
-    /// Resize ni llega aquí (transversal arriba).
+    /// Key with no role on the current screen (T41): NoOp plus the notice mark.
+    /// Enter is never a stumble (the grammar accepts it on several screens);
+    /// Resize does not even get here (handled transversally above).
     fn invalida(&mut self, key: Key) -> Transition {
         if key != Key::Enter {
             self.bad_notice = true;
@@ -384,19 +491,21 @@ impl AppState {
         Transition::NoOp
     }
 
-    /// El renderer consume la marca tras cada tecla de menú y la traduce en
-    /// `View::nota` — visible también bajo la repintada viva (T41).
+    /// The renderer consumes the mark after every menu key and turns it into
+    /// `View::nota` — visible also under the live repaint (T41).
     pub fn take_bad_notice(&mut self) -> bool {
         std::mem::take(&mut self.bad_notice)
     }
 
-    /// Ponerse en la casa del modo actual sin pila (lo usa el renderer
-    /// degradado al entrar con objetivo prefijado y al degradar cierre).
+    /// Stand on the current mode's home with an empty stack (the degraded
+    /// renderer uses it when entering with a fixed target and when degrading a
+    /// closure).
     pub fn go_home(&mut self) {
         self.back.clear();
         self.screen = home_of(self.mode);
     }
 
+    /// Move to `s`, pushing the current screen on the back stack.
     pub fn go(&mut self, s: Screen) -> Transition {
         self.back.push(self.screen);
         self.screen = s;
@@ -418,8 +527,8 @@ impl AppState {
         }
     }
 
-    /// Respuesta a una † pendiente: la palabra esperada (ES o EN) ejecuta;
-    /// cualquier otra cosa deja la puerta cerrada.
+    /// Answer to a pending †: the expected word (ES or EN) executes; anything
+    /// else leaves the door closed.
     pub fn confirm(&mut self, texto: &str) -> Transition {
         let t = texto.trim().to_uppercase();
         if let Some((a, es, en)) = self.confirmation {
@@ -432,7 +541,7 @@ impl AppState {
         Transition::NoOp
     }
 
-    /// Respuesta a PedirSobreescritura (rescue con destino existente).
+    /// Answer to AskOverwrite (rescue with an existing destination).
     pub fn confirm_overwrite(&mut self, yes: bool) -> Transition {
         if yes {
             self.running = Some(Action::Rescue);
@@ -442,8 +551,8 @@ impl AppState {
         }
     }
 
-    /// Decisión de lanzar una pasada larga: registra qué está en curso
-    /// (la pausa lo necesita para ofrecer cambiar rango/modo).
+    /// Decision to launch a long run: records what is in progress (the pause
+    /// needs it to offer changing range/mode).
     fn lanzar(&mut self, a: Action) -> Transition {
         self.running = Some(a);
         self.confirmation = None;
@@ -453,7 +562,8 @@ impl AppState {
         Transition::Execute(a)
     }
 
-    /// El motor terminó: la pantalla pasa a CIERRE, que decide el destino.
+    /// The engine finished: the screen moves to CLOSURE, which decides where
+    /// to go.
     pub fn finish_run(&mut self, pendientes: bool) -> Transition {
         // T34: el cierre deja constancia de lo que la pasada registró, porque
         // ISLOTES tiene que poder decir «no hay daño registrado» en lugar de
@@ -464,10 +574,11 @@ impl AppState {
         Transition::Go(s)
     }
 
-    /// Salida de la pausa durante una pasada larga. El checkpoint YA lo escribió
-    /// el motor al abortar; lo que la pausa elige es adónde vuelve el menú SIN
-    /// perder la acción en curso (cambiar rango) ni obligar a rehacer la cola
-    /// (cambiar modo). `None` = que decida el cierre de la pasada.
+    /// Leaving the pause during a long run. The checkpoint was ALREADY written
+    /// by the engine when it aborted; what the pause chooses is where the menu
+    /// goes back to WITHOUT losing the action in progress (change range) nor
+    /// forcing the queue to be rebuilt (change mode). `None` = let the run's
+    /// closure decide.
     pub fn pause_quit(&mut self, post: PostRun) -> Option<Transition> {
         match post {
             PostRun::ChangeRange => match self.running {
@@ -500,7 +611,7 @@ impl AppState {
         }
     }
 
-    /// Ajuste: valor bulk solo se acepta si es de la lista del motor.
+    /// AJUSTE: a bulk value is only accepted if it is on the engine's list.
     pub fn set_bulk(&mut self, n: usize) -> bool {
         if is_bulk_valid(n) {
             self.tuning.bulk = n;
@@ -510,14 +621,15 @@ impl AppState {
         }
     }
 
-    /// prefetch: libre (el aviso de que en secuencial sano no gana es del
-    /// motor; aquí solo se declara la intención).
+    /// Prefetch: free (the notice that it gains nothing on healthy sequential
+    /// media belongs to the engine; here only the intention is declared).
     pub fn set_prefetch(&mut self, on: bool) {
         self.tuning.prefetch = on;
     }
 
-    /// jobs: la puerta es la DETECCIÓN de sólido (el mismo rechazo que el
-    /// `--jobs` de la CLI); con sólido, el techo es MAX_JOBS (jobs_decision).
+    /// Jobs: the gate is the DETECTION of solid media (the same rejection as
+    /// the CLI's `--jobs`); with solid media the ceiling is MAX_JOBS
+    /// (jobs_decision).
     pub fn set_jobs(&mut self, n: usize, solido: bool) -> bool {
         if !solido {
             return false;
@@ -526,28 +638,28 @@ impl AppState {
         true
     }
 
-    /// durabilidad: los niveles que acepta `--sync`; None = auto del modo.
+    /// Durability: the levels `--sync` accepts; None = the mode's auto.
     pub fn set_sync(&mut self, nivel: Option<crate::engine::SyncLevel>) {
         self.tuning.sync = nivel;
     }
 
-    /// verificación (compara tras reescribir): auto|on|off, como `--compare`.
+    /// Verification (compare after rewriting): auto|on|off, like `--compare`.
     pub fn set_compare(&mut self, on: Option<bool>) {
         self.tuning.compare = on;
     }
 
-    /// bloque de la fase directa: los topes de `--block` (1..=65536).
+    /// Block of the direct phase: the caps of `--block` (1..=65536).
     pub fn set_block_cap(&mut self, n: usize) {
         self.tuning.block_cap = n.clamp(1, 65536);
     }
 
-    /// reintentos por sector: los topes de `--retry` (1..=255).
+    /// Attempts per sector: the caps of `--retry` (1..=255).
     pub fn set_retries(&mut self, n: u32) {
         self.tuning.retries = n.clamp(1, 255);
     }
 
-    /// ventana de la pasada, validada contra el mapa: fin dentro de él y
-    /// tras el inicio; (None, None) = mapa completo.
+    /// Run window, validated against the map: end inside it and after the
+    /// start; (None, None) = the whole map.
     pub fn set_window(&mut self, start: Option<u64>, end: Option<u64>, dominio: u64) -> bool {
         match (start, end) {
             (None, None) => {
@@ -562,7 +674,7 @@ impl AppState {
         }
     }
 
-    /// Islotes: marcar/desmarcar (el número de la lista, 1-based).
+    /// Islands: mark/unmark (the number in the list, 1-based).
     pub fn mark_island(&mut self, n: usize) -> bool {
         if n >= 1 && n <= self.islands.len() {
             let i = n - 1;
@@ -578,15 +690,15 @@ impl AppState {
         }
     }
 
-    /// cuántas filas de datos caben en la pantalla (lo dice el renderer, que
-    /// es el único que conoce el tamaño de la terminal; 0 = sin paginación).
+    /// How many data rows fit on screen (the renderer says it, being the only
+    /// one that knows the terminal size; 0 = no pagination).
     pub fn fit_islands(&mut self, filas: usize) {
         self.islands_rows = filas;
         let tope = self.islands_pages().saturating_sub(1);
         self.islands_page = self.islands_page.min(tope);
     }
 
-    /// Páginas de la lista (ceil). Sin paginación hay una sola página.
+    /// Pages of the list (ceil). Without pagination there is a single page.
     pub fn islands_pages(&self) -> usize {
         if self.islands_rows == 0 {
             return 1;
@@ -594,7 +706,7 @@ impl AppState {
         self.islands.len().div_ceil(self.islands_rows)
     }
 
-    /// Lleva la página a la fila `i` (0-based) para que el ■ se vea (T43).
+    /// Moves the page to row `i` (0-based) so that the ■ is visible (T43).
     fn islands_goto(&mut self, i: usize) {
         if self.islands_rows == 0 {
             return;
@@ -613,6 +725,28 @@ impl AppState {
         self.islands_page = nueva as usize;
     }
 
+    /// One key tick: the whole flow of the menu as a pure function of
+    /// `(state, key)`. Navigation transitions have already moved the state; the
+    /// transitions that run something are only a decision the renderer executes.
+    ///
+    /// ```
+    /// use regrow::menucore::app::{AppState, Key, Mode, Transition};
+    ///
+    /// // every session starts on the target screen, and `q` quits from any
+    /// let mut st = AppState::new(vec![], vec![]);
+    /// assert!(matches!(st.next(Key::Char('q')), Transition::Quit));
+    ///
+    /// // `e` swaps SIMPLE/EXPERT from every screen but the run and the pause
+    /// let mut st = AppState::new(vec![], vec![]);
+    /// assert!(matches!(st.next(Key::Char('e')), Transition::Go(_)));
+    /// assert_eq!(st.mode, Mode::Expert);
+    ///
+    /// // a key with no role here is a NoOp, and it leaves a visible notice
+    /// let mut st = AppState::new(vec![], vec![]);
+    /// st.next(Key::Char('e'));
+    /// assert!(matches!(st.next(Key::Char('z')), Transition::NoOp));
+    /// assert!(st.take_bad_notice());
+    /// ```
     pub fn next(&mut self, key: Key) -> Transition {        use Screen::{
             Tuning, TuningField, Closure, DriveMap, Status, HomeExpert, HomeSimple, Islands,
             IslandsWindow, Launch, Target, Pause, Resume, Run, ViewerFs, ViewerMaps,
@@ -880,29 +1014,32 @@ impl AppState {
     }
 }
 
-/// Pulso de ratón normalizado por el renderer (solo el botón izquierdo
-/// tiene paridad; lo demás se ignora).
+/// Mouse pulse normalized by the renderer (only the left button has parity;
+/// the rest is ignored).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct MouseTap {
+    /// Terminal column of the tap
     pub col: u16,
+    /// Terminal row of the tap
     pub row: u16,
 }
 
-/// Layout del frame pintado: las filas de SU cuerpo (ya envueltas, tal y
-/// como salieron a la terminal) y la fila de terminal donde empieza el
-/// cuerpo (el borde superior ocupa la 0).
+/// Layout of the painted frame: the rows of ITS body (already wrapped, as they
+/// came out to the terminal) and the terminal row where the body starts (the
+/// top border occupies row 0).
 #[derive(Clone, Debug)]
 pub struct FrameLayout {
+    /// Body rows as they were printed
     pub body: Vec<String>,
+    /// Terminal row where the body starts
     pub body_top: u16,
 }
 
-/// Click ≡ tecla (RF-3): una pulsación sobre una fila de opción numerada
-/// equivale a la tecla de esa opción. Una fila de opción es `N.` al
-/// principio (con o sin marca de selección ▶, ■ o □). Cualquier otra fila
-/// —títulos, frases con números como «10.5 Gb» o «128/256», o
-/// continuaciones de envoltura— no es clicable: NINGÚN flujo requiere
-/// ratón, el teclado siempre basta.
+/// Click ≡ key (RF-3): a tap on a numbered option row equals that option's key.
+/// An option row starts with `N.` (with or without a selection mark ▶, ■ or □).
+/// Any other row —titles, phrases with numbers like "10.5 Gb" or "128/256", or
+/// wrap continuations— is not clickable: NO flow requires the mouse, the
+/// keyboard is always enough.
 pub fn from_mouse(ev: &MouseTap, layout: &FrameLayout) -> Option<Key> {
     let body_row = (ev.row >= layout.body_top).then(|| ev.row - layout.body_top)? as usize;
     let raw = layout.body.get(body_row)?.trim();
