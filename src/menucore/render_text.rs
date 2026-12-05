@@ -1564,11 +1564,11 @@ pub fn objetivo_lines(state: &AppState) -> Vec<String> {
 
 pub fn reanudar_lines(state: &AppState) -> Vec<String> {
     let mut v = vec![textos::t("resume_title")];
-    if state.pendientes.is_empty() {
+    if state.pending.is_empty() {
         v.push(textos::t("resume_none"));
     }
-    for (i, p) in state.pendientes.iter().enumerate() {
-        v.push(textos::tf("resume_row", &[&(i + 1), &(p.unit), &(action_label(p.accion))]));
+    for (i, p) in state.pending.iter().enumerate() {
+        v.push(textos::tf("resume_row", &[&(i + 1), &(p.unit), &(action_label(p.action))]));
     }
     v.push(textos::t("resume_keys"));
     v
@@ -2252,10 +2252,10 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                 }
                 let before = state.objetivo;
                 let tr = state.next(key);
-                if matches!(tr, Transition::Salir) {
+                if matches!(tr, Transition::Quit) {
                     return ExitCode::SUCCESS;
                 }
-                if matches!(tr, Transition::Volver) && state.objetivo != before {
+                if matches!(tr, Transition::Back) && state.objetivo != before {
                     let sel = state.objetivos[state.objetivo].objective.clone();
                     view.with_plain(&mut |_v| try_change_target(&mut o, &mut ctx, sel.clone()));
                 }
@@ -2271,7 +2271,7 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                     None => return ExitCode::SUCCESS,
                 };
                 let tr = state.next(key);
-                if matches!(tr, Transition::Salir) {
+                if matches!(tr, Transition::Quit) {
                     return ExitCode::SUCCESS;
                 }
                 if state.take_aviso_bad() {
@@ -2287,7 +2287,7 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                     None => return ExitCode::SUCCESS,
                 };
                 let tr = state.next(key);
-                if matches!(tr, Transition::Salir) {
+                if matches!(tr, Transition::Quit) {
                     return ExitCode::SUCCESS;
                 }
                 if state.take_aviso_bad() {
@@ -2307,40 +2307,40 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                     view.nota(&textos::t("rt_bad_option"));
                 }
                 match tr {
-                    Transition::Ejecutar(a2) => {
+                    Transition::Execute(a2) => {
                         view.with_plain(&mut |v| {
                             launch_action(io, v, &mut o, &mut ctx, &mut state, a2, &mut ultimo)
                         });
                     }
-                    Transition::PedirPalabra { accion: _, es, en } => {
+                    Transition::AskWord { action: _, es, en } => {
                         let prompt = textos::tf("rt_word_q", &[&(es), &(en)]);
                         let Some(word) = ask(io, &prompt) else {
                             return ExitCode::SUCCESS;
                         };
                         match state.confirmar(&word) {
-                            Transition::Ejecutar(a2) => view.with_plain(&mut |v| {
+                            Transition::Execute(a2) => view.with_plain(&mut |v| {
                                 launch_action(io, v, &mut o, &mut ctx, &mut state, a2, &mut ultimo)
                             }),
                             _ => println_safe!("{}", textos::t("rt_no_confirm")),
                         }
                     }
-                    Transition::PedirSobreescritura(_) => {
+                    Transition::AskOverwrite(_) => {
                         let Some(ans) = ask(io, &textos::t("rt_overwrite_q")) else {
                             return ExitCode::SUCCESS;
                         };
                         let yes = ans.trim().eq_ignore_ascii_case("y");
-                        if let Transition::Ejecutar(a2) = state.confirmar_sobreescritura(yes) {
+                        if let Transition::Execute(a2) = state.confirmar_sobreescritura(yes) {
                             view.with_plain(&mut |v| {
                                 launch_action(io, v, &mut o, &mut ctx, &mut state, a2, &mut ultimo)
                             });
                         }
                     }
-                    Transition::Salir => return ExitCode::SUCCESS,
+                    Transition::Quit => return ExitCode::SUCCESS,
                     _ => {}
                 }
             }
             Screen::Resume => {
-                state.pendientes = pendientes_from(&o);
+                state.pending = pendientes_from(&o);
                 let mut lines = vec![objective_bar(&ctx)];
                 lines.extend(reanudar_lines(&state));
                 view.show_screen(&textos::t("scr_reanudar"), &lines);
@@ -2349,10 +2349,10 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                     None => return ExitCode::SUCCESS,
                 };
                 let tr = state.next(key);
-                if matches!(tr, Transition::Salir) {
+                if matches!(tr, Transition::Quit) {
                     return ExitCode::SUCCESS;
                 }
-                if matches!(tr, Transition::Ir(Screen::Launch(Action::Reanudar))) {
+                if matches!(tr, Transition::Go(Screen::Launch(Action::Reanudar))) {
                     // cambiar de unidad si el checkpoint es de otra
                     if let Some(u) = state.reanudar_unit {
                         if u != o.id {
@@ -2489,14 +2489,14 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                         None => return ExitCode::SUCCESS,
                     };
                     match state.next(key) {
-                        Transition::EjecutarLigero(super::app::Action::Surfmap) => {
+                        Transition::ExecuteLight(super::app::Action::Surfmap) => {
                             view.with_plain(&mut |_v| {
                                 let _ = run_maps_view(io, &o, super::app::MapsItem::Surfmap);
                                 pause_view(io);
                             });
                             state.next(Key::Esc);
                         }
-                        Transition::Salir => return ExitCode::SUCCESS,
+                        Transition::Quit => return ExitCode::SUCCESS,
                         _ => {}
                     }
                 } else {
@@ -2539,13 +2539,13 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                         None => return ExitCode::SUCCESS,
                     };
                     match state.next(key) {
-                        Transition::EjecutarLigero(Action::Selftest(k)) => {
+                        Transition::ExecuteLight(Action::Selftest(k)) => {
                             view.with_plain(&mut |_v| {
                                 let _ = run_selftest_view(&o, Some(k));
                                 pause_view(io);
                             });
                         }
-                        Transition::Salir => return ExitCode::SUCCESS,
+                        Transition::Quit => return ExitCode::SUCCESS,
                         _ => {}
                     }
                 }
@@ -2572,7 +2572,7 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                         // Enter enmarca la ventana del lanzamiento que sigue;
                         // Esc la descarta antes de que se escriba un solo byte.
                         state.ventana = (key == Key::Enter).then_some(v);
-                        if matches!(state.next(key), Transition::Salir) {
+                        if matches!(state.next(key), Transition::Quit) {
                             return ExitCode::SUCCESS;
                         }
                     }
@@ -2584,7 +2584,7 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                         match io.read_key(&textos::t("esc_back_q")) {
                             Some(k) => {
                                 state.ventana = None;
-                                if matches!(state.next(k), Transition::Salir) {
+                                if matches!(state.next(k), Transition::Quit) {
                                     return ExitCode::SUCCESS;
                                 }
                             }
@@ -2603,7 +2603,7 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                         match io.read_key(&textos::t("esc_back_q")) {
                             Some(k) => {
                                 state.ventana = None;
-                                if matches!(state.next(k), Transition::Salir) {
+                                if matches!(state.next(k), Transition::Quit) {
                                     return ExitCode::SUCCESS;
                                 }
                             }
@@ -2697,7 +2697,7 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                         // «q» es salida desde TODAS las pantallas (flujo §4): una
                         // sección que la descarta repinta y vuelve a esperar, que es
                         // lo que hacía «q» en ISLOTES (campo D).
-                        if matches!(state.next(tecleo), Transition::Salir) {
+                        if matches!(state.next(tecleo), Transition::Quit) {
                             return ExitCode::SUCCESS;
                         }
                         // Campo D: el tropiezo se cuece en el frame siguiente (T41)
@@ -2722,7 +2722,7 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                         );
                         match io.read_key(&textos::t("esc_back_q")) {
                             Some(k) => {
-                                if matches!(state.next(k), Transition::Salir) {
+                                if matches!(state.next(k), Transition::Quit) {
                                     return ExitCode::SUCCESS;
                                 }
                             }
@@ -2736,7 +2736,7 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                         view.show_screen(&textos::t("scr_islotes"), &lines);
                         match io.read_key(&textos::t("esc_back_q")) {
                             Some(k) => {
-                                if matches!(state.next(k), Transition::Salir) {
+                                if matches!(state.next(k), Transition::Quit) {
                                     return ExitCode::SUCCESS;
                                 }
                             }
@@ -2767,7 +2767,7 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                 // imprimió) y conserva el flujo de teclas de siempre.
                 match view.show_cierre(&textos::t("scr_cierre"), &cierre_lines(ultimo.as_ref(), pendientes)) {
                     Some(k) => {
-                        if matches!(state.next(k), Transition::Salir) {
+                        if matches!(state.next(k), Transition::Quit) {
                             return ExitCode::SUCCESS;
                         }
                         // la máquina ya encamina: con pendientes → ISLOTES
@@ -2944,12 +2944,12 @@ pub fn objetivos_for(o: &CommonOpts, ctx: &Ctx) -> Vec<super::model::MediaInfo> 
     list
 }
 
-pub fn pendientes_from(o: &CommonOpts) -> Vec<super::app::Pendiente> {
+pub fn pendientes_from(o: &CommonOpts) -> Vec<super::app::PendingRun> {
     list_pending(&o.log_dir)
         .into_iter()
-        .map(|(unit, cp)| super::app::Pendiente {
+        .map(|(unit, cp)| super::app::PendingRun {
             unit,
-            accion: Action::from_run_mode(cp.mode),
+            action: Action::from_run_mode(cp.mode),
         })
         .collect()
 }
