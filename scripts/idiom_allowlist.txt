@@ -1,0 +1,34 @@
+# Allowlist del auditor idiomático (spec 007, RNF-4). Una regla por línea con
+# su justificación tras #. Formatos: `seg:x` exenta el segmento x en cualquier
+# nombre; `prefix:x` exenta nombres que empiezan por x; línea pelada = nombre
+# exacto. Vaciar esta lista sin justificación rompe RNF-4.
+
+# — Homógrafos legítimos: la misma palabra existe en inglés con el mismo
+#   significado; renombrarlos sería renombrar inglés por inglés —
+seg:sector   # sector
+seg:media    # media (MediaKind, sync_to_media)
+seg:panel    # panel (PanelBridge, pie_panel…)
+seg:cursor   # cursor
+seg:total    # total
+seg:real     # real (fd_real, real_size)
+seg:simple   # simple (HomeSimple, home_simple_lines)
+seg:delta    # delta
+
+# — Término técnico universal del dominio (no es inglés ni español) —
+seg:mapfile  # mapfile (mapa de rescate; también raíz de artefactos)
+
+# — Helpers monosilábicos del catálogo bilingüe: nombre neutro de una letra,
+#   no código en español (exención declarada por honestidad, no por necesidad:
+#   el auditor jamás los marca) —
+# t
+# tf
+
+# — Claves del catálogo bilingüe (isl_*, wnd_*, rp_*, rt_*, fs_*, menu_*…) y
+#   claves serializadas de manifiesto/DFXML/log ("ruta", "huecos", "dueo",
+#   "tambien_toca", "firma", "byte_runs"…): son DATOS del producto, no
+#   identificadores declarados; el auditor no recorre cadenas. Declaradas aquí
+#   para que la exención esté escrita y justificada (RF-8). —
+
+# — FFI Win32: los nombres vienen impuestos por la API (DeviceIoControl,
+#   dw_*…); no son traducibles —
+# (sin entradas hoy: el auditor no marca ninguno; sección declarada)
