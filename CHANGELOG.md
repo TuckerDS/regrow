@@ -6,6 +6,15 @@ y el versionado sigue [Semantic Versioning](https://semver.org/lang/es/).
 
 ## [Unreleased]
 
+### Fixed
+
+- Importar un mapfile de ddrescue ya no pasa en silencio sobre su leyenda:
+  en ddrescue 1.29 `/` significa «aún sin rascar 1:1» (zonas que su
+  estrategia de saltos dejó sin intentar sector a sector), no «probado y
+  agotado». ReGrow los mantiene agotados por seguridad (jamás escribe sobre
+  ellos a ciegas), pero ahora avisa cuántos son y sugiere `--requeue` para
+  darles su primera pasada fina cuando la pasada no la trae ya.
+
 ## [0.8.1] - 2026-12-04
 
 ### Fixed

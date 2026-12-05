@@ -1032,6 +1032,9 @@ fn cli_rescue(o: &CommonOpts) -> ExitCode {
         let n = map.requeue_scraped();
         println_safe!("{}", textos::tf("requeue_note", &[&(n)]));
     }
+    if let Some(h) = import_scraped_hint(&map, o.import_map.is_some(), o.requeue) {
+        eprintln_safe!("{}", h);
+    }
     println_safe!("{}", textos::tf("rescue_start", &[&(display), &(total), &(o.start), &(end), &(dest.display()), &(map_path.display())]));
     let ropts = rescue::RescueOptions {
         start: o.start as u64,
@@ -1312,6 +1315,9 @@ fn cli_clone(o: &CommonOpts) -> ExitCode {
     if o.requeue {
         let n = map.requeue_scraped();
         println_safe!("{}", textos::tf("requeue_note", &[&(n)]));
+    }
+    if let Some(h) = import_scraped_hint(&map, o.import_map.is_some(), o.requeue) {
+        eprintln_safe!("{}", h);
     }
 
     println_safe!("{}", textos::tf("clone_start", &[&(from.display()), &(dst_label), &(o.start), &(end), &(total), &(dst.sector_count()), &(src.media().label()), &(if dst.sector_count() < total {
@@ -2470,6 +2476,23 @@ pub(crate) fn jobs_decision(
         None if continuous_scan => Ok((engine::resolve_jobs(media, None).unwrap_or(1), None)),
         None => Ok((1, None)),
     }
+}
+
+/// Aviso sobre mapfiles importados (lección del caso de campo, diciembre
+/// 2026): ddrescue 1.29 usa `/` para «aún sin rascar 1:1» — zonas que su
+/// estrategia de saltos (`-a` de lentitud y `-K` de salto) dejó sin intentar
+/// sector a sector. Importarlas como `Scraped` es conservador (nunca se
+/// escribe sobre ellas a ciegas), pero puede esconder una masa jamás raspada
+/// 1:1. Se avisa salvo que la pasada ya las reencole con `--requeue`.
+fn import_scraped_hint(map: &mapfile::MapFile, imported: bool, requeued: bool) -> Option<String> {
+    if !imported || requeued {
+        return None;
+    }
+    let scraped = map.stats().2;
+    if scraped == 0 {
+        return None;
+    }
+    Some(textos::tf("import_scraped_hint", &[&scraped]))
 }
 
 // El puente lo consume la capa viva (`ui`). En el build de campo, sin feature,
@@ -4070,6 +4093,21 @@ mod tests {
             "un rechazo no deja checkpoint ni estado"
         );
         fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Regresión del caso de campo (MEMORY §126): el `/` de un mapfile
+    /// ddrescue 1.29 llega como agotado pero puede ser masa jamás raspada
+    /// 1:1; la pasada debe decirlo claro salvo que ya se haya reencolado.
+    #[test]
+    fn el_mapfile_importado_con_agotados_avisa_del_rascado_pendiente() {
+        let mut m = mapfile::MapFile::new(10);
+        m.set(1, 4, mapfile::MapStatus::Scraped, 2);
+        let h = import_scraped_hint(&m, true, false);
+        assert!(h.is_some(), "import con `/` heredado: hay aviso");
+        assert!(h.unwrap().contains("--requeue"), "el aviso nombra la corrección");
+        assert!(import_scraped_hint(&m, true, true).is_none(), "con --requeue no hace falta avisar");
+        assert!(import_scraped_hint(&m, false, false).is_none(), "mapa propio de regrow: no se avisa");
+        assert!(import_scraped_hint(&mapfile::MapFile::new(10), true, false).is_none(), "import sin agotados: silencio");
     }
 
     #[test]
