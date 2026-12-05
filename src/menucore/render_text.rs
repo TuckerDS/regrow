@@ -578,7 +578,7 @@ pub fn launch_lines(
     match model::confirmacion_requerida(
         a,
         &model::ConfirmCtx {
-            destino_existe: state.destino_rescue_existe,
+            destino_existe: state.rescue_dest_exists,
         },
     ) {
         model::Confirmacion::Palabra { es, en } => {
@@ -1819,8 +1819,8 @@ pub fn ajuste_edit(
             };
             match (b.parse::<usize>(), r.parse::<u32>()) {
                 (Ok(b), Ok(r)) => {
-                    state.set_bloque(b);
-                    state.set_reintentos(r);
+                    state.set_block_cap(b);
+                    state.set_retries(r);
                     Ok(())
                 }
                 _ => Err(textos::t("adj_err_block_nums")),
@@ -1828,11 +1828,11 @@ pub fn ajuste_edit(
         }
         "7" => match (args.first(), args.get(1)) {
             (None, None) => {
-                state.set_ventana(None, None, dominio);
+                state.set_window(None, None, dominio);
                 Ok(())
             }
             (Some(s), Some(e)) => match (s.parse::<u64>(), e.parse::<u64>()) {
-                (Ok(s), Ok(e)) if state.set_ventana(Some(s), Some(e), dominio) => Ok(()),
+                (Ok(s), Ok(e)) if state.set_window(Some(s), Some(e), dominio) => Ok(()),
                 (Ok(s), Ok(e)) => Err(textos::tf("adj_err_window", &[&(s), &(e), &(dominio)])),
                 _ => Err(textos::t("adj_err_range")),
             },
@@ -2082,7 +2082,7 @@ pub fn run(o: &CommonOpts) -> ExitCode {
 
 pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> ExitCode {
     let mut o = o0.clone();
-    let mut state = AppState::nuevo(vec![], pendientes_from(&o));
+    let mut state = AppState::new(vec![], pendientes_from(&o));
     // El panel de ajuste arranca mostrando exactamente lo que la CLI fijó
     // para esta sesión («lo que ves es lo que se aplica»).
     state.tuning = super::app::Tuning::desde_opts(&o);
@@ -2200,7 +2200,7 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
     }
     if model::from_opts(o0).is_some() || desde_selector {
         // Objetivo ya fijado: entrada directa al menú; OBJETIVO queda 'o'.
-        state.ir_a_casa();
+        state.go_home();
     }
     // Lo que dejó la última pasada, para que el cierre pueda decirlo.
     let mut ultimo: Option<ResumenCierre> = None;
@@ -2274,7 +2274,7 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                 if matches!(tr, Transition::Quit) {
                     return ExitCode::SUCCESS;
                 }
-                if state.take_aviso_bad() {
+                if state.take_bad_notice() {
                     view.nota(&textos::t("rt_bad_option"));
                 }
             }
@@ -2290,7 +2290,7 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                 if matches!(tr, Transition::Quit) {
                     return ExitCode::SUCCESS;
                 }
-                if state.take_aviso_bad() {
+                if state.take_bad_notice() {
                     view.nota(&textos::t("rt_bad_option"));
                 }
             }
@@ -2303,7 +2303,7 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                     None => return ExitCode::SUCCESS,
                 };
                 let tr = state.next(key);
-                if state.take_aviso_bad() {
+                if state.take_bad_notice() {
                     view.nota(&textos::t("rt_bad_option"));
                 }
                 match tr {
@@ -2317,7 +2317,7 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                         let Some(word) = ask(io, &prompt) else {
                             return ExitCode::SUCCESS;
                         };
-                        match state.confirmar(&word) {
+                        match state.confirm(&word) {
                             Transition::Execute(a2) => view.with_plain(&mut |v| {
                                 launch_action(io, v, &mut o, &mut ctx, &mut state, a2, &mut ultimo)
                             }),
@@ -2329,7 +2329,7 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                             return ExitCode::SUCCESS;
                         };
                         let yes = ans.trim().eq_ignore_ascii_case("y");
-                        if let Transition::Execute(a2) = state.confirmar_sobreescritura(yes) {
+                        if let Transition::Execute(a2) = state.confirm_overwrite(yes) {
                             view.with_plain(&mut |v| {
                                 launch_action(io, v, &mut o, &mut ctx, &mut state, a2, &mut ultimo)
                             });
@@ -2354,7 +2354,7 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                 }
                 if matches!(tr, Transition::Go(Screen::Launch(Action::Reanudar))) {
                     // cambiar de unidad si el checkpoint es de otra
-                    if let Some(u) = state.reanudar_unit {
+                    if let Some(u) = state.resume_unit {
                         if u != o.id {
                             let t = Objective::Raw(PathBuf::from(crate::source::RawDisk::native_name(u)));
                             view.with_plain(&mut |_v| try_change_target(&mut o, &mut ctx, t.clone()));
@@ -2363,7 +2363,7 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                         }
                     }
                 }
-                if state.take_aviso_bad() {
+                if state.take_bad_notice() {
                     view.nota(&textos::t("rt_bad_option"));
                 }
             }
@@ -2394,7 +2394,7 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                 // pantalla intermedia de opciones; ya no es un error.
                 if args.is_empty() {
                     if let Some(nn) = ajuste_campo_numero(campo) {
-                        state.ir(Screen::TuningField(nn));
+                        state.go(Screen::TuningField(nn));
                         nota_ajuste = None;
                         continue;
                     }
@@ -2667,7 +2667,7 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                         }
                         let acompañan: Vec<&str> =
                             acompañantes.iter().map(|s| s.as_str()).collect();
-                        state.ajustar_islotes(view.filas_para(&acompañan).unwrap_or(0));
+                        state.fit_islands(view.filas_para(&acompañan).unwrap_or(0));
                         let mut lines = vec![acompañantes[0].clone()];
                         if let Some(m) = &heredado {
                             lines.push(textos::tf("rt_map_adopted", &[&(m.display())]));
@@ -2703,7 +2703,7 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                         // Campo D: el tropiezo se cuece en el frame siguiente (T41)
                         // y, si fue un número, dice qué filas existen en lugar del
                         // «invalid option» genérico.
-                        nota_islotes = match (state.take_aviso_bad(), tecleo) {
+                        nota_islotes = match (state.take_bad_notice(), tecleo) {
                             (true, Key::Num(n)) => {
                                 Some(textos::tf("isl_bad_num", &[&(n), &(state.islands.len())]))
                             }
@@ -2836,7 +2836,7 @@ fn launch_action(
         _ => {
             // T33: si la pausa pidió cambiar rango, este lanzamiento pregunta el
             // rango (con el cursor como default); la promesa es de una vuelta.
-            let reprogramar = std::mem::take(&mut state.reprogramar_rango);
+            let reprogramar = std::mem::take(&mut state.replan_range);
             let intencion = IntencionLanzamiento {
                 action: a,
                 tuning: &state.tuning,
@@ -2858,7 +2858,7 @@ fn launch_action(
             });
             // Si la pausa pidió cambiar rango o modo, el checkpoint YA lo escribió
             // el motor al abortar: lo único que cambia es adónde vuelve el menú.
-            if state.pausa_salida(vista.post).is_some() {
+            if state.pause_quit(vista.post).is_some() {
                 return;
             }
             // El cierre dice la verdad del maestro: la pasada-ventana reparó su
@@ -2878,7 +2878,7 @@ fn launch_action(
                     view.nota(&textos::tf("rt_map_adopted", &[&(m.display())]));
                 }
             }
-            state.fin_pasada(ctx.pending.is_some() || maestro_con_islas);
+            state.finish_run(ctx.pending.is_some() || maestro_con_islas);
         }
     }
 }
@@ -3429,7 +3429,7 @@ mod tests {
         let dir = temp_dir("panel_scan");
         let (_, ctx) = ctx_imagen(&dir, "img.raw", 8);
         let o = opts(dir.join("img.raw"), &dir, 77);
-        let state = AppState::nuevo(vec![], vec![]);
+        let state = AppState::new(vec![], vec![]);
         let v = launch_lines(&state, &ctx, &o, Action::Scan, None);
         assert!(v.iter().any(|l| l.contains("IS actually applied")));
         // cada ajuste del motor aparece con su valor y su motivo
@@ -3464,7 +3464,7 @@ mod tests {
         let dir = temp_dir("panel_gate");
         let (_, ctx) = ctx_imagen(&dir, "img.raw", 8);
         let o = opts(dir.join("img.raw"), &dir, 78);
-        let state = AppState::nuevo(vec![], vec![]);
+        let state = AppState::new(vec![], vec![]);
 
         // battery: el panel dice qué palabra hay que teclear
         let v = launch_lines(&state, &ctx, &o, Action::Testwrite, None);
@@ -3511,7 +3511,7 @@ mod tests {
         assert_eq!(home_expert_lines()[0], "EXPERT MENU");
         assert_eq!(group_lines(Group::Runs)[0], "GROUP · PASSES");
         assert_eq!(group_lines(Group::Media)[3], " 3. Multipattern battery († WRITE: writes 00/AA/55/FF and restores)");
-        let state = AppState::nuevo(vec![], vec![]);
+        let state = AppState::new(vec![], vec![]);
         assert!(objetivo_lines(&state)[0].starts_with("OBJECTIVE SELECTION"));
         assert!(reanudar_lines(&state)[0].starts_with("RESUME"));
         assert!(ajuste_lines(&state, false)[0].starts_with("PASS SETTING"));
@@ -3519,7 +3519,7 @@ mod tests {
 
     #[test]
     fn el_panel_de_ajuste_muestra_cada_campo_con_su_puerta_real() {
-        let mut state = AppState::nuevo(vec![], vec![]);
+        let mut state = AppState::new(vec![], vec![]);
         let sin_solido = ajuste_lines(&state, false);
         // jobs: inhabilitado CON MOTIVO cuando no hay sólido detectado (RF-5)
         let jobs = sin_solido.iter().find(|l| l.contains("jobs")).expect("fila jobs");
@@ -3555,7 +3555,7 @@ mod tests {
 
     #[test]
     fn la_edicion_del_panel_aplica_lo_que_la_cli_acepta_y_rechaza_lo_demás() {
-        let mut st = AppState::nuevo(vec![], vec![]);
+        let mut st = AppState::new(vec![], vec![]);
         // 1 bulk: solo la lista del motor
         assert!(ajuste_edit(&mut st, "1", &["384"], false, 100).is_err());
         assert_eq!(st.tuning.bulk, 1024, "un rechazo no cambia nada");
@@ -3619,7 +3619,7 @@ mod tests {
 
     #[test]
     fn las_filas_del_subpanel_resaltan_el_actual_y_la_puerta() {
-        let mut st = AppState::nuevo(vec![], vec![]);
+        let mut st = AppState::new(vec![], vec![]);
         ajuste_edit(&mut st, "1", &["256"], false, 100).unwrap();
         let v = ajuste_campo_lines(&st, 1, false, 100);
         assert!(v.iter().any(|l| l.contains("128")), "{v:#?}");
@@ -3636,7 +3636,7 @@ mod tests {
         // campo A3 (2026-12-03): la intuición del operador es escribir el
         // nombre, no el número (la pista del panel ya muestra ambos). Los
         // nombres aceptan los MISMOS valores y validaciones que los números.
-        let mut st = AppState::nuevo(vec![], vec![]);
+        let mut st = AppState::new(vec![], vec![]);
         assert!(ajuste_edit(&mut st, "bulk", &["256"], false, 100).is_ok());
         assert_eq!(st.tuning.bulk, 256);
         assert!(ajuste_edit(&mut st, "PREFETCH", &["off"], false, 100).is_ok());
@@ -3741,7 +3741,7 @@ mod tests {
         let mp = mapa_de_islotes(&dir, "i.map");
         let m = crate::mapfile::MapFile::load(&mp).unwrap();
         let islas = m.islands();
-        let mut st = AppState::nuevo(vec![], vec![]);
+        let mut st = AppState::new(vec![], vec![]);
         st.islands = islas
             .iter()
             .map(|i| super::super::app::Island {
@@ -3776,7 +3776,7 @@ mod tests {
         // la fila sigue dentro del ancho útil del frame (75) porque una fila
         // partida en dos desplazaría las siguientes y rompería click≡tecla. Lo
         // que se acorta es la situación, jamás el nº, el rango ni el tamaño.
-        let mut st = AppState::nuevo(vec![], vec![]);
+        let mut st = AppState::new(vec![], vec![]);
         let islas = vec![
             crate::mapfile::Island {
                 start: 939_860_792,
@@ -3841,7 +3841,7 @@ mod tests {
 
     /// Campo D (2026-12-04, con el mapa real de 972 islotes): teclear «4000»
     /// en ISLOTES no marcaba nada y la pantalla NO decía por qué — la máquina
-    /// avisaba (aviso_bad) pero esta pantalla no consumía el aviso. Rojo aquí.
+    /// avisaba (bad_notice) pero esta pantalla no consumía el aviso. Rojo aquí.
     #[test]
     fn un_numero_fuera_de_lista_en_islotes_lo_dice_y_no_mueve_la_pagina() {
         struct VistaFrame {
@@ -3936,7 +3936,7 @@ mod tests {
     fn sin_mapfile_islotes_dice_lo_que_hay_en_lugar_de_pedir_a_ciegas() {
         // T34: el aviso tiene que reflejar lo que la pasada dejó, no una frase
         // fija. Sin daño registrado la palabra honesta; con daño, dónde vive.
-        let mut st = AppState::nuevo(vec![], vec![]);
+        let mut st = AppState::new(vec![], vec![]);
         st.danos_registrados = Some(false);
         let v = islotes_sin_mapfile(&st);
         assert!(
@@ -3973,7 +3973,7 @@ mod tests {
         // T43 (campo C: «no hay scroll y el número es de un dígito»): la
         // lista ofrece páginas y la fila n sigue siendo la fila n, con su
         // número completo impreso (click≡tecla sobre 141..160 sigue valiendo).
-        let mut st = AppState::nuevo(vec![], vec![]);
+        let mut st = AppState::new(vec![], vec![]);
         let islas: Vec<crate::mapfile::Island> = (0..941u64)
             .map(|i| crate::mapfile::Island {
                 start: i * 10,
@@ -3990,7 +3990,7 @@ mod tests {
                 end: i.start + i.len,
             })
             .collect();
-        st.ajustar_islotes(20);
+        st.fit_islands(20);
         st.islands_page = 7;
         let v = islotes_lines(&st, &islas);
         // título + nota de fusión (T47) + 20 filas + paginador + nota del maestro
@@ -4016,7 +4016,7 @@ mod tests {
     fn sin_paginacion_la_lista_de_islotes_sale_entera_sin_teclas_de_pagina() {
         // El plano no tiene altura que respetar: imprime la lista completa y
         // no promete teclas de página que no puede cumplir.
-        let mut st = AppState::nuevo(vec![], vec![]);
+        let mut st = AppState::new(vec![], vec![]);
         let islas: Vec<crate::mapfile::Island> = (0..941u64)
             .map(|i| crate::mapfile::Island {
                 start: i * 10,
@@ -4059,7 +4059,7 @@ mod tests {
     fn los_subpaneles_de_valor_libre_no_repiten_su_pregunta() {
         // T38: el frame de los subpaneles SIN opciones cerradas incluía la
         // pregunta y el ask libre la imprimía otra vez: fila duplicada.
-        let st = AppState::nuevo(vec![], vec![]);
+        let st = AppState::new(vec![], vec![]);
         for campo in [6u8, 7u8] {
             let v = ajuste_campo_lines(&st, campo, false, 1000);
             assert!(
@@ -4081,7 +4081,7 @@ mod tests {
     /// pendiente, 900..910 agotado) con sus islotes ya listados como en la
     /// pantalla.
     fn state_con_islotes(mapa: &crate::mapfile::MapFile) -> AppState {
-        let mut st = AppState::nuevo(vec![], vec![]);
+        let mut st = AppState::new(vec![], vec![]);
         st.islands = mapa
             .islands()
             .iter()
@@ -4190,7 +4190,7 @@ mod tests {
         assert_eq!(v.spans, 2, "la pasada visita solo los tramos pendientes: {v:?}");
 
         // Coordenadas por encima de lo que esta versión maneja: rechazo honesto.
-        let mut st_grande = AppState::nuevo(vec![], vec![]);
+        let mut st_grande = AppState::new(vec![], vec![]);
         st_grande.islands = vec![super::super::app::Island {
             start: 4_294_967_200,
             end: 4_294_967_300,
@@ -4688,7 +4688,7 @@ mod tests {
         let mut o = opts(img.clone(), &dir, 10);
         o.map_path = Some(mp.clone());
 
-        let mut a = AppState::nuevo(vec![], vec![]);
+        let mut a = AppState::new(vec![], vec![]);
         a.screen = Screen::Launch(Action::Recover);
         assert_eq!(a.recover_mode, RecoverMode::Metadata);
         a.next(Key::Char('c'));
@@ -4752,7 +4752,7 @@ mod tests {
         let dir = temp_dir("panel_recover");
         let (_, ctx) = ctx_imagen(&dir, "img.raw", 8);
         let o = opts(dir.join("img.raw"), &dir, 77);
-        let mut state = AppState::nuevo(vec![], vec![]);
+        let mut state = AppState::new(vec![], vec![]);
         state.screen = Screen::Launch(Action::Recover);
         let v = launch_lines(&state, &ctx, &o, Action::Recover, None);
         assert!(
