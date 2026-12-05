@@ -14,6 +14,9 @@ y el versionado sigue [Semantic Versioning](https://semver.org/lang/es/).
   agotado». ReGrow los mantiene agotados por seguridad (jamás escribe sobre
   ellos a ciegas), pero ahora avisa cuántos son y sugiere `--requeue` para
   darles su primera pasada fina cuando la pasada no la trae ya.
+- La cabecera del surfmap usa GiB, la misma unidad binaria que `maps status`
+  y las anotaciones: un mismo disco ya no parece de dos tamaños distintos
+  según el visor que se consulte.
 
 ## [0.8.1] - 2026-12-04
 

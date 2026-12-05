@@ -218,8 +218,11 @@ impl MapCell {
     }
 }
 
-fn fmt_gb(sectors: u64) -> String {
-    format!("{:.2} GB", sectors as f64 * 512.0 / 1e9)
+/// Tamaño legible en GiB, la misma unidad binaria que usan `maps status` y
+/// `annotate` (T42: el header del surfmap usaba GB decimal y se leía como
+/// un disco distinto del que describían los demás visores).
+fn fmt_gib(sectors: u64) -> String {
+    format!("{:.2} GiB", sectors as f64 * 512.0 / (1024.0 * 1024.0 * 1024.0))
 }
 
 /// Renderiza el mapa desde un `MapFile` (dominio = su `sector_count`). Con un
@@ -289,12 +292,12 @@ pub fn render_mapfile(map: &MapFile, cells: usize, from: u64, to: u64) -> Result
     html.push_str(".c{width:9px;height:9px}\n");
     html.push_str("table{border-collapse:collapse;margin-top:12px}td{padding:2px 10px;border:1px solid #2c3e50;font-size:13px}\n");
     html.push_str("</style></head><body>\n");
-    html.push_str(&textos::tf("surf_h2_state", &[&(from), &(to), &(fmt_gb(from)), &(fmt_gb(to)), &(fmt_gb(win)), &(cells), &(span)]));
+    html.push_str(&textos::tf("surf_h2_state", &[&(from), &(to), &(fmt_gib(from)), &(fmt_gib(to)), &(fmt_gib(win)), &(cells), &(span)]));
     html.push_str("<div class=\"map\">");
     for (i, sev) in worst.iter().enumerate() {
         let a = from + i as u64 * span;
         let b = (a + span).min(to);
-        html.push_str(&textos::tf("surf_cell_div", &[&(sev.css()), &(a), &(b), &(fmt_gb(a)), &(fmt_gb(b)), &(sev.label())]));
+        html.push_str(&textos::tf("surf_cell_div", &[&(sev.css()), &(a), &(b), &(fmt_gib(a)), &(fmt_gib(b)), &(sev.label())]));
     }
     html.push_str(&textos::t("surf_tbl_state"));
     for sev in [MapCell::Failed, MapCell::Scraped, MapCell::Good, MapCell::Untried] {
