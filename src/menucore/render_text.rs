@@ -485,10 +485,10 @@ fn ajuste_row(r: &model::OptRow) -> String {
     while key.chars().count() < 18 {
         key.push(' ');
     }
-    if r.disponible {
-        format!("  {} {} · {}", key, r.valor, r.reason)
+    if r.available {
+        format!("  {} {} · {}", key, r.value, r.reason)
     } else {
-        format!("✗ {} {} · {}", key, r.valor, r.reason)
+        format!("✗ {} {} · {}", key, r.value, r.reason)
     }
 }
 
