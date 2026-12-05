@@ -601,15 +601,94 @@ pub fn launch_lines(
 /// lo declarado en él ES lo que recibe el motor, no solo lo que muestra el
 /// panel de lanzamiento. `None` = se declinó o bloqueó ANTES de correr el motor
 /// (el menú vuelve atrás, como el `continue` de 0.7.0).
+/// Rango del lanzamiento: la ventana derivada manda sobre el rango (coordenadas
+/// absolutas, lo que la máquina anunció en ISLOTES); el checkpoint reanudable
+/// es donde el bisturí vuelve, nunca antes; el rango fijado por AJUSTE se reusa
+/// tal cual… salvo tras el «cambiar rango» de la pausa (T33): entonces se
+/// pregunta DIRECTAMENTE, con el cursor como default de la respuesta vacía —
+/// aceptar es preservar, cambiar es teclear.
+fn rango_de_lanzamiento(
+    io: &mut dyn KeyIO,
+    ventana: Option<&VentanaIslotes>,
+    resume_from: Option<&super::super::state::ResumePlan>,
+    opciones: &CommonOpts,
+    total64: u64,
+    reprogramar: bool,
+) -> Option<(u64, u64)> {
+    match (ventana, resume_from) {
+        (Some(w), Some(p)) => Some((
+            (w.start as u64).max(p.start as u64),
+            (w.end as u64).min(p.end as u64),
+        )),
+        (Some(w), None) => Some((w.start as u64, w.end as u64)),
+        (None, Some(p)) => {
+            if reprogramar {
+                let start = ask_sector(
+                    io,
+                    &textos::tf("rt_replan_first_q", &[&(p.start)]),
+                    p.start as u64,
+                    total64,
+                )?;
+                let end = ask_sector(
+                    io,
+                    &textos::tf("rt_replan_last_q", &[&(p.end)]),
+                    p.end as u64,
+                    total64,
+                )?;
+                Some((start, end))
+            } else {
+                Some((p.start as u64, p.end as u64))
+            }
+        }
+        (None, None) => {
+            let fijo = opciones.start != 0 || opciones.end.is_some();
+            if fijo && !reprogramar {
+                let e = opciones
+                    .end
+                    .map(|e| (e as u64).min(total64))
+                    .unwrap_or(total64);
+                Some((opciones.start as u64, e))
+            } else {
+                let d_first = opciones.start as u64;
+                let d_last = opciones.end.map(|e| (e as u64).min(total64)).unwrap_or(total64);
+                let start = if reprogramar {
+                    ask_sector(io, &textos::tf("rt_replan_first_q", &[&d_first]), d_first, total64)?
+                } else {
+                    ask_sector(io, &textos::t("rt_first_q"), 0, total64)?
+                };
+                let end = if reprogramar {
+                    ask_sector(io, &textos::tf("rt_replan_last_q", &[&d_last]), d_last, total64)?
+                } else {
+                    ask_sector(io, &textos::t("rt_last_q"), total64, total64)?
+                };
+                Some((start, end))
+            }
+        }
+    }
+}
+
+/// Lo que el operador trae del menú al lanzamiento de una pasada: la acción
+/// elegida, el ajuste del panel, la ventana derivada en trámite y la promesa
+/// de reprogramar rango (T33). Viaja junta porque viaja junta: las cuatro
+/// nacen en la pantalla.
+struct IntencionLanzamiento<'a> {
+    action: Action,
+    ajuste: &'a super::app::Ajuste,
+    ventana: Option<&'a VentanaIslotes>,
+    reprogramar: bool,
+}
+
 fn run_pipeline(
     io: &mut dyn KeyIO,
     view: &mut dyn View,
     o: &mut CommonOpts,
     ctx: &mut Ctx,
-    ajuste: &super::app::Ajuste,
-    action: Action,
-    ventana: Option<&VentanaIslotes>,
+    intencion: &IntencionLanzamiento,
 ) -> Option<PasadaVista> {
+    let action = intencion.action;
+    let ajuste = intencion.ajuste;
+    let ventana = intencion.ventana;
+    let reprogramar = intencion.reprogramar;
     // Reanudar: el checkpoint manda (unidad y modo).
     let cp = if action == Action::Reanudar {
         let unit = o.id;
@@ -731,35 +810,14 @@ fn run_pipeline(
     }
     let opciones = opts_efectivos(o, ajuste, ventana);
     let total64 = ctx.total as u64;
-    let (start, end) = match (ventana, resume_from) {
-        // La ventana derivada manda sobre el rango: sus coordenadas son
-        // absolutas (lo que la máquina anunció en ISLOTES). Si hay checkpoint
-        // reanudable, el bisturí vuelve donde lo dejó, nunca antes.
-        (Some(w), Some(p)) => (
-            (w.start as u64).max(p.start as u64),
-            (w.end as u64).min(p.end as u64),
-        ),
-        (Some(w), None) => (w.start as u64, w.end as u64),
-        (None, Some(p)) => (p.start as u64, p.end as u64),
-        (None, None) => {
-            if opciones.start != 0 || opciones.end.is_some() {
-                let e = opciones
-                    .end
-                    .map(|e| (e as u64).min(total64))
-                    .unwrap_or(total64);
-                (opciones.start as u64, e)
-            } else {
-                let start = ask_sector(io, &textos::t("rt_first_q"), 0, total64)?;
-                let end = ask_sector(
-                    io,
-                    &textos::t("rt_last_q"),
-                    total64,
-                    total64,
-                )?;
-                (start, end)
-            }
-        }
-    };
+    let (start, end) = rango_de_lanzamiento(
+        io,
+        ventana,
+        resume_from.as_ref(),
+        &opciones,
+        total64,
+        reprogramar,
+    )?;
     if start >= end {
         println_safe!("{}", textos::tf("rt_range_empty", &[&(start), &(end), &(ctx.total)]));
         return None;
@@ -2764,7 +2822,16 @@ fn launch_action(
             state.next(Key::Esc);
         }
         _ => {
-            let vista = match run_pipeline(io, view, o, ctx, &state.ajuste, a, state.ventana.as_ref()) {
+            // T33: si la pausa pidió cambiar rango, este lanzamiento pregunta el
+            // rango (con el cursor como default); la promesa es de una vuelta.
+            let reprogramar = std::mem::take(&mut state.reprogramar_rango);
+            let intencion = IntencionLanzamiento {
+                action: a,
+                ajuste: &state.ajuste,
+                ventana: state.ventana.as_ref(),
+                reprogramar,
+            };
+            let vista = match run_pipeline(io, view, o, ctx, &intencion) {
                 Some(v) => v,
                 None => {
                     // declinado o interrumpido antes de ejecutar: volver al menú,
@@ -3980,6 +4047,37 @@ mod tests {
         // T44: con la UI inglesa el artefacto salía con nombre español.
         assert_eq!(sufijo_ventana(textos::Lang::En), ".window.map");
         assert_eq!(sufijo_ventana(textos::Lang::Es), ".ventana.map");
+    }
+
+    #[test]
+    fn cambiar_rango_desde_la_pausa_pregunta_con_el_cursor_como_default() {
+        // T33: tras «cambiar rango (keeps checkpoint)» el rango se pregunta
+        // DIRECTO: vacío = retomar donde quedó la pasada; teclear = cambiarlo.
+        let dir = temp_dir("replanrango");
+        let img = dir.join("i.img");
+        fs::write(&img, vec![0u8; 8 * 512]).unwrap();
+        let o = opts(img.clone(), &dir, 24);
+        let plan = crate::state::ResumePlan { start: 500, end: 1000, done: 400 };
+        // Vacío preserva el cursor exacto donde la pasada lo dejó.
+        let mut io = ScriptIO::new(vec!["", ""]);
+        assert_eq!(
+            rango_de_lanzamiento(&mut io, None, Some(&plan), &o, 1000, true),
+            Some((500, 1000))
+        );
+        // Teclear cambia el rango con la misma pregunta.
+        let mut io = ScriptIO::new(vec!["600", "900"]);
+        assert_eq!(
+            rango_de_lanzamiento(&mut io, None, Some(&plan), &o, 1000, true),
+            Some((600, 900))
+        );
+        // Sin la promesa, reanudar sigue siendo silencioso: no consume teclas.
+        let io_vacio: Vec<String> = Vec::new();
+        let mut io = ScriptIO::new(io_vacio);
+        assert_eq!(
+            rango_de_lanzamiento(&mut io, None, Some(&plan), &o, 1000, false),
+            Some((500, 1000))
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

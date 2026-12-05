@@ -336,6 +336,10 @@ pub struct AppState {
     /// con `take_aviso_bad` y la traduce en un aviso visible (campo C: el
     /// silencio ante el tropiezo era el defecto)
     pub aviso_bad: bool,
+    /// «cambiar rango» prometido por la pausa (T33, opción 3): el siguiente
+    /// lanzamiento pregunta el rango directamente, con el cursor de reanudación
+    /// como default de la respuesta vacía
+    pub reprogramar_rango: bool,
 }
 
 impl AppState {
@@ -362,6 +366,7 @@ impl AppState {
             speed_seek: false,
             recover_mode: RecoverMode::Metadatos,
             aviso_bad: false,
+            reprogramar_rango: false,
         }
     }
 
@@ -442,6 +447,9 @@ impl AppState {
     fn lanzar(&mut self, a: Action) -> Transition {
         self.ejecutando = Some(a);
         self.confirmacion = None;
+        // T33: la promesa de reprogramar rango es de UNA vuelta; un lanzamiento
+        // limpio no la hereda.
+        self.reprogramar_rango = false;
         Transition::Ejecutar(a)
     }
 
@@ -464,6 +472,9 @@ impl AppState {
         match post {
             PostPasada::CambiarRango => match self.ejecutando {
                 Some(a) => {
+                    // T33: la opción 3 promete CAMBIAR el rango: se marca la
+                    // promesa y el lanzamiento la pregunta con el cursor por default.
+                    self.reprogramar_rango = true;
                     let s = Screen::Launch(a);
                     if self.screen == s {
                         // El menú ya estaba en este lanzamiento: NO se duplica en
@@ -988,6 +999,21 @@ mod tests {
         a.next(Key::Num(2));
         assert_eq!(a.next(Key::Esc), Transition::Volver);
         assert_eq!(a.screen, Screen::HomeSimple);
+    }
+
+    #[test]
+    fn cambiar_rango_en_la_pausa_deja_la_promesa_de_preguntar_el_rango() {
+        // T33: la opción 3 de la pausa promete CAMBIAR el rango; la promesa viaja
+        // al siguiente lanzamiento y un lanzamiento limpio no la hereda.
+        let mut a = app();
+        a.screen = Screen::HomeSimple;
+        a.next(Key::Num(2));
+        assert_eq!(a.next(Key::Enter), Transition::Ejecutar(Action::Scan));
+        assert!(!a.reprogramar_rango);
+        a.pausa_salida(PostPasada::CambiarRango);
+        assert!(a.reprogramar_rango, "la pausa deja la promesa de preguntar el rango");
+        assert_eq!(a.next(Key::Enter), Transition::Ejecutar(Action::Scan));
+        assert!(!a.reprogramar_rango, "lanzamiento limpio: promesa consumida");
     }
 
     #[test]

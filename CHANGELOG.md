@@ -29,6 +29,10 @@ y el versionado sigue [Semantic Versioning](https://semver.org/lang/es/).
 - Durante una pasada en pausa el reloj del panel se congela: `elapsed` y la
   ETA dejan de contar mientras el motor está parado. El tiempo en pausa no
   es tiempo trabajando sobre el disco.
+- «Cambiar rango (conserva el checkpoint)» durante la pausa ahora pregunta el
+  rango nuevo de verdad: dejar la respuesta vacía retoma exactamente donde
+  quedó la pasada, y teclear un número lo cambia. Antes el menú volvía al
+  lanzamiento con el rango viejo sin preguntar nada.
 
 ## [0.8.1] - 2026-12-04
 
