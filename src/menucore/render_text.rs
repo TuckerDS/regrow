@@ -444,7 +444,7 @@ fn ficha(ctx: &Ctx) -> model::MediaInfo {
     }
 }
 
-/// El panel se siembra con lo que fijó la CLI (`Tuning::desde_opts`) y el
+/// El panel se siembra con lo que fijó la CLI (`Tuning::from_opts`) y el
 /// operador lo edita: estos valores son exactamente los que se materializan
 /// en las opciones del pipeline (así `effective_options` y el motor ven lo
 /// mismo que ve el panel — «lo que ves es lo que se aplica»).
@@ -2085,7 +2085,7 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
     let mut state = AppState::new(vec![], pendientes_from(&o));
     // El panel de ajuste arranca mostrando exactamente lo que la CLI fijó
     // para esta sesión («lo que ves es lo que se aplica»).
-    state.tuning = super::app::Tuning::desde_opts(&o);
+    state.tuning = super::app::Tuning::from_opts(&o);
 
     // Objetivo inicial (T28, campo A1 2026-12-03): los argumentos lo fijan y la
     // ficha/avisos se imprimen en plano; en terminal viva el selector es la
@@ -2912,7 +2912,7 @@ pub fn mapa_heredado(target: &super::model::Objective) -> Option<PathBuf> {
 /// recorded»); quedó daño → se dice cómo señalar el mapa; sin pasada reciente
 /// no se afirma nada y queda la pista de siempre.
 pub fn islotes_sin_mapfile(state: &AppState) -> Vec<String> {
-    match state.danos_registrados {
+    match state.damage_logged {
         Some(false) => vec![textos::t("isl_no_damage")],
         _ => vec![textos::t("isl_need_map")],
     }
@@ -3937,7 +3937,7 @@ mod tests {
         // T34: el aviso tiene que reflejar lo que la pasada dejó, no una frase
         // fija. Sin daño registrado la palabra honesta; con daño, dónde vive.
         let mut st = AppState::new(vec![], vec![]);
-        st.danos_registrados = Some(false);
+        st.damage_logged = Some(false);
         let v = islotes_sin_mapfile(&st);
         assert!(
             v.iter().any(|l| l.contains("no damage recorded")),
@@ -3945,7 +3945,7 @@ mod tests {
             v[1],
             v.get(2)
         );
-        st.danos_registrados = Some(true);
+        st.damage_logged = Some(true);
         let v = islotes_sin_mapfile(&st);
         assert!(v.iter().any(|l| l.contains("--map")), "{:#?}", v);
         assert!(
@@ -3953,7 +3953,7 @@ mod tests {
             "con daño registrado no se puede afirmar que no lo hay: {}",
             v[1]
         );
-        st.danos_registrados = None;
+        st.damage_logged = None;
         let v = islotes_sin_mapfile(&st);
         assert!(v.iter().any(|l| l.contains("--map")), "{:#?}", v);
     }

@@ -247,7 +247,7 @@ pub struct IslandWindow {
 }
 
 /// Ajuste global de la pasada (lo que el panel muestra ES lo que se aplica).
-/// Se siembra desde la CLI (`desde_opts`) y el panel lo edita; ningún setter
+/// Se siembra desde la CLI (`from_opts`) y el panel lo edita; ningún setter
 /// acepta lo que la CLI rechazaría ni salta sus topes. Las puertas REALES
 /// (qué puede activarse para este medio) las calcula `effective_options`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -280,7 +280,7 @@ impl Default for Tuning {
 impl Tuning {
     /// Semilla del panel: exactamente los valores que la CLI fijó para esta
     /// sesión («lo que ves es lo que se aplica», RF-5).
-    pub fn desde_opts(o: &crate::CommonOpts) -> Tuning {
+    pub fn from_opts(o: &crate::CommonOpts) -> Tuning {
         Tuning {
             bulk: o.bulk.unwrap_or(1024),
             prefetch: !o.no_prefetch,
@@ -294,7 +294,7 @@ impl Tuning {
     }
 }
 
-pub fn bulk_valido(n: usize) -> bool {
+pub fn is_bulk_valid(n: usize) -> bool {
     matches!(n, 128 | 256 | 512 | 1024)
 }
 
@@ -317,7 +317,7 @@ pub struct AppState {
     /// Qué dejó la última pasada cerrada (T43/T34): `Some(false)` = cerró sin
     /// pendientes (no hay daño que señalar), `Some(true)` = quedó daño, `None`
     /// = todavía no hubo pasada y no se puede afirmar nada.
-    pub danos_registrados: Option<bool>,
+    pub damage_logged: Option<bool>,
     /// Ventana derivada de los islotes marcados, en trámite del anuncio al
     /// lanzamiento (la deriva el renderer; `None` = no hay ventana pendiente).
     pub window: Option<IslandWindow>,
@@ -327,7 +327,7 @@ pub struct AppState {
     confirmation: Option<(Action, &'static str, &'static str)>,
     pub resume_unit: Option<u32>,
     /// pasada larga en curso (la pausa la usa para cambiar rango/modo)
-    pub ejecutando: Option<Action>,
+    pub running: Option<Action>,
     /// modo elegido en el lanzamiento de speedtest (false = lineal, true = seek)
     pub speed_seek: bool,
     /// modo elegido en el lanzamiento de recover (default: metadatos guiados)
@@ -357,12 +357,12 @@ impl AppState {
             marked: Vec::new(),
             islands_page: 0,
             islands_rows: 0,
-            danos_registrados: None,
+            damage_logged: None,
             window: None,
             rescue_dest_exists: false,
             confirmation: None,
             resume_unit: None,
-            ejecutando: None,
+            running: None,
             speed_seek: false,
             recover_mode: RecoverMode::Metadata,
             bad_notice: false,
@@ -425,7 +425,7 @@ impl AppState {
         if let Some((a, es, en)) = self.confirmation {
             if t == es || t == en {
                 self.confirmation = None;
-                self.ejecutando = Some(a);
+                self.running = Some(a);
                 return Transition::Execute(a);
             }
         }
@@ -435,7 +435,7 @@ impl AppState {
     /// Respuesta a PedirSobreescritura (rescue con destino existente).
     pub fn confirm_overwrite(&mut self, yes: bool) -> Transition {
         if yes {
-            self.ejecutando = Some(Action::Rescue);
+            self.running = Some(Action::Rescue);
             Transition::Execute(Action::Rescue)
         } else {
             Transition::NoOp
@@ -445,7 +445,7 @@ impl AppState {
     /// Decisión de lanzar una pasada larga: registra qué está en curso
     /// (la pausa lo necesita para ofrecer cambiar rango/modo).
     fn lanzar(&mut self, a: Action) -> Transition {
-        self.ejecutando = Some(a);
+        self.running = Some(a);
         self.confirmation = None;
         // T33: la promesa de reprogramar rango es de UNA vuelta; un lanzamiento
         // limpio no la hereda.
@@ -458,7 +458,7 @@ impl AppState {
         // T34: el cierre deja constancia de lo que la pasada registró, porque
         // ISLOTES tiene que poder decir «no hay daño registrado» en lugar de
         // pedir un --map que nadie pidió.
-        self.danos_registrados = Some(pendientes);
+        self.damage_logged = Some(pendientes);
         let s = Screen::Closure { pending: pendientes };
         self.screen = s;
         Transition::Go(s)
@@ -470,7 +470,7 @@ impl AppState {
     /// (cambiar modo). `None` = que decida el cierre de la pasada.
     pub fn pause_quit(&mut self, post: PostRun) -> Option<Transition> {
         match post {
-            PostRun::ChangeRange => match self.ejecutando {
+            PostRun::ChangeRange => match self.running {
                 Some(a) => {
                     // T33: la opción 3 promete CAMBIAR el rango: se marca la
                     // promesa y el lanzamiento la pregunta con el cursor por default.
@@ -502,7 +502,7 @@ impl AppState {
 
     /// Ajuste: valor bulk solo se acepta si es de la lista del motor.
     pub fn set_bulk(&mut self, n: usize) -> bool {
-        if bulk_valido(n) {
+        if is_bulk_valid(n) {
             self.tuning.bulk = n;
             true
         } else {
@@ -767,7 +767,7 @@ impl AppState {
                 Key::Char('p') => self.go(Pause),
                 // Esc: checkpoint ≤60 s garantizado y al menú (flujo §2)
                 Key::Esc => {
-                    self.ejecutando = None;
+                    self.running = None;
                     self.confirmation = None;
                     self.back.clear();
                     self.screen = home_of(self.mode);
@@ -778,7 +778,7 @@ impl AppState {
             Pause => match key {
                 Key::Num(1) | Key::Esc => self.back(),
                 Key::Num(2) => self.go(DriveMap),
-                Key::Num(3) => match self.ejecutando {
+                Key::Num(3) => match self.running {
                     Some(a) => self.go(Launch(a)), // cambiar rango, mantiene checkpoint
                     None => Transition::NoOp,
                 },
@@ -870,7 +870,7 @@ impl AppState {
                         self.screen = Islands;
                         Transition::Go(Islands)
                     } else {
-                        self.ejecutando = None;
+                        self.running = None;
                         self.go(home_of(self.mode))
                     }
                 }
@@ -1130,7 +1130,7 @@ mod tests {
             Some(Transition::Go(Screen::Launch(Action::Regenerate))),
         );
         assert_eq!(
-            a.ejecutando,
+            a.running,
             Some(Action::Regenerate),
             "la pausa no descarta la pasada en curso"
         );
@@ -1406,7 +1406,7 @@ mod tests {
             "--end".into(),
             "200".into(),
         ]);
-        let aj = Tuning::desde_opts(&o);
+        let aj = Tuning::from_opts(&o);
         assert_eq!(aj.bulk, 256);
         assert!(!aj.prefetch);
         assert_eq!(aj.jobs, Some(2));
@@ -1417,7 +1417,7 @@ mod tests {
         assert_eq!(aj.window, Some((100, 200)));
         // sin flags, el panel muestra exactamente los defaults del motor
         let d = crate::parse_common(&["img.raw".into(), "--id".into(), "7".into()]);
-        let ad = Tuning::desde_opts(&d);
+        let ad = Tuning::from_opts(&d);
         assert_eq!(ad.bulk, 1024);
         assert!(ad.prefetch);
         assert_eq!(ad.jobs, None);
@@ -1435,14 +1435,14 @@ mod tests {
         let mut a = app();
         a.screen = Screen::Run;
         a.finish_run(false);
-        assert_eq!(a.danos_registrados, Some(false), "cierre sin pendientes");
+        assert_eq!(a.damage_logged, Some(false), "cierre sin pendientes");
         let mut a = app();
         a.screen = Screen::Run;
         a.finish_run(true);
         assert_eq!(a.next(Key::Enter), Transition::Go(Screen::Islands));
-        assert_eq!(a.danos_registrados, Some(true), "con pendientes sí quedó daño");
+        assert_eq!(a.damage_logged, Some(true), "con pendientes sí quedó daño");
         assert_eq!(
-            app().danos_registrados,
+            app().damage_logged,
             None,
             "sin pasada reciente no se puede afirmar nada"
         );
@@ -1785,11 +1785,11 @@ mod tests {
         assert_eq!(a.confirm("ESCRIBIRX"), Transition::NoOp);
         assert_eq!(a.confirm("escríbo"), Transition::NoOp);
         assert_eq!(a.confirm(""), Transition::NoOp);
-        assert_eq!(a.ejecutando, None, "una palabra que no coincide jamás ejecuta");
+        assert_eq!(a.running, None, "una palabra que no coincide jamás ejecuta");
         // la palabra válida en cualquiera de los dos idiomas y en cualquier caso
         assert_eq!(a.confirm(" Escribir "), Transition::Execute(Action::Testwrite));
         assert_eq!(a.confirmation, None, "la puerta ya no está pendiente");
-        assert_eq!(a.ejecutando, Some(Action::Testwrite));
+        assert_eq!(a.running, Some(Action::Testwrite));
 
         // rescue con destino existente: pregunta de sobrescritura, no palabra
         let mut b = app();
@@ -1797,7 +1797,7 @@ mod tests {
         b.screen = Screen::Launch(Action::Rescue);
         assert_eq!(b.next(Key::Enter), Transition::AskOverwrite(Action::Rescue));
         assert_eq!(b.confirm_overwrite(false), Transition::NoOp);
-        assert_eq!(b.ejecutando, None, "un «no» no sobrescribe nada");
+        assert_eq!(b.running, None, "un «no» no sobrescribe nada");
         assert_eq!(b.confirm_overwrite(true), Transition::Execute(Action::Rescue));
 
         // rescue sin destino: se lanza directo (las advertencias se LEEN, no se teclean)
