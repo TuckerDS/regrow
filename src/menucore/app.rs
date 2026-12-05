@@ -660,6 +660,23 @@ impl AppState {
 
     /// Run window, validated against the map: end inside it and after the
     /// start; (None, None) = the whole map.
+    ///
+    /// ```
+    /// use regrow::menucore::app::AppState;
+    ///
+    /// let mut st = AppState::new(vec![], vec![]);
+    /// // a window that fits the map is taken as given
+    /// assert!(st.set_window(Some(100), Some(260), 1000));
+    /// assert_eq!(st.tuning.window, Some((100, 260)));
+    /// // an end outside the map is refused: the state does not move
+    /// assert!(!st.set_window(Some(900), Some(1200), 1000));
+    /// assert_eq!(st.tuning.window, Some((100, 260)));
+    /// // an empty window (start >= end) is refused too
+    /// assert!(!st.set_window(Some(300), Some(300), 1000));
+    /// // (None, None) is the whole map
+    /// assert!(st.set_window(None, None, 1000));
+    /// assert_eq!(st.tuning.window, None);
+    /// ```
     pub fn set_window(&mut self, start: Option<u64>, end: Option<u64>, dominio: u64) -> bool {
         match (start, end) {
             (None, None) => {

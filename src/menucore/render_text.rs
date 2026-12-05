@@ -1,17 +1,17 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // SPDX-FileCopyrightText: 2026 TuckerDS
-//! Menú de sesión compartida (sucesor del `menu::run` 0.7.0): el bucle de
-//! screens y el pipeline de lanzamientos viven AQUÍ una sola vez; dos
-//! renderers los consumen:
-//! - `TextRenderer` (texto plano; build de campo o terminal no capaz), y
-//! - la vista viva de `ui::live` (pantalla alternativa crossterm), que solo
-//!   aporta cómo se leen las teclas y cómo se pinta cada pantalla.
+//! Shared session menu (successor of the 0.7.0 `menu::run`): the screen loop
+//! and the launch pipeline live HERE exactly once; two renderers consume them:
+//! - `TextRenderer` (plain text; field build or a terminal that cannot do
+//!   more), and
+//! - the live view in `ui::live` (crossterm alternate screen), which only adds
+//!   how keys are read and how each screen is painted.
 //!
-//! Lo que NO cambia (spec 003): llamadas al motor (`process_run` con el
-//! mismo `RunMode` y `CommonOpts`), puertas y confirmaciones (palabras
-//! tecleadas), gramática log/mapfile/state, reanudación por detección y
-//! checkpoint al salir.
+//! What does NOT change (spec 003): engine calls (`process_run` with the same
+//! `RunMode` and `CommonOpts`), gates and confirmations (typed words), the
+//! log/mapfile/state grammar, resumption by detection and the checkpoint on exit.
 
+#![warn(missing_docs)]
 use std::fs;
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
@@ -32,69 +32,69 @@ use super::app::{
 };
 use super::model::{self, Objective};
 
-/// 1 Mb = 1048576 B / 512 B por sector. Los rangos aceptan sufijo M/m para
-/// megabytes (equivale a ×2048 sectores).
+/// 1 Mb = 1048576 B / 512 B per sector. Ranges accept the M/m suffix for
+/// megabytes (which means ×2048 sectors).
 pub const SECTORS_PER_MB: u64 = 1048576 / 512; // 2048
 
-/// Celdas del mapa visual de una unidad.
+/// Cells of the visual map of a unit.
 const MAP_CELLS: usize = 0x208;
 
 // ---------- interfaz del renderer ----------
 
-/// Cómo el bucle lee: una tecla de menú o una línea de texto libre.
-/// El renderer de texto responde con líneas; la vista viva con eventos.
+/// How the loop reads: a menu key or a free-text line. The text renderer
+/// answers with lines; the live view with events.
 pub trait KeyIO {
-    /// Tecla de menú. `prompt` se muestra antes de leer. None = EOF/cierre.
+    /// Menu key. `prompt` is shown before reading. None = EOF/closed.
     fn read_key(&mut self, prompt: &str) -> Option<Key>;
-    /// Línea de texto libre (rangos, rutas, palabras †). None = EOF.
+    /// Free-text line (ranges, paths, † words). None = EOF.
     fn ask_line(&mut self, prompt: &str) -> Option<String>;
-    /// Número EMPEZADO (T43): `primero` es el dígito ya pulsado. El vivo
-    /// sigue aceptando dígitos en la fila del prompt —Enter cierra el número,
-    /// Esc lo abandona y señala declinación, sin Enter—. El plano lo devuelve
-    /// tal cual: su lectura ya es la línea entera.
+    /// A number STARTED (T43): `primero` is the digit already pressed. The live
+    /// view keeps accepting digits on the prompt row —Enter closes the number,
+    /// Esc abandons it and signals a refusal, without Enter—. The flat renderer
+    /// returns it as is: its reading is already the whole line.
     fn read_number_from(&mut self, _prompt: &str, primero: usize) -> Option<usize> {
         Some(primero)
     }
-    /// La última tecla vino de un click (paridad click≡tecla, RF-3): el click
-    /// ya es un número completo y no abre la fila de número (T43).
+    /// The last key came from a click (click≡key parity, RF-3): a click is
+    /// already a complete number and does not open the number row (T43).
     fn tras_clic(&self) -> bool {
         false
     }
 }
 
-/// Cómo el bucle pinta una pantalla completa (título + filas).
+/// How the loop paints a whole screen (title + rows).
 pub trait View {
+    /// Paint a whole screen: its title and its rows.
     fn show_screen(&mut self, title: &str, lines: &[String]);
-    /// El renderer vivo (alt-screen) elige el objetivo en su propia pantalla
-    /// OBJETIVO (RF-1, T28); el de texto conserva el selector plano cocido.
+    /// The live renderer (alternate screen) picks the target on its own TARGET
+    /// screen (RF-1, T28); the text one keeps the baked-in flat selector.
     fn is_live(&self) -> bool {
         false
     }
-    /// Filas que quedan para los datos de una lista tras las líneas que la
-    /// acompañan (T43). El vivo la mide en caliente y cuenta el envoltorio
-    /// real de cada acompañante (una barra de objetivo con ruta larga son
-    /// tres filas, no una); None = sin límite conocido, que es el plano: allí
-    /// las listas salen enteras y no se promete paginación.
+    /// Rows left for a list's data after the lines that accompany it (T43).
+    /// The live view measures it hot and counts each companion's real wrapping
+    /// (a target bar with a long path is three rows, not one); None = no known
+    /// limit, which is the flat renderer: there lists come out whole and no
+    /// pagination is promised.
     fn rows_for(&self, _otras: &[&str]) -> Option<usize> {
         None
     }
-    /// Nota breve que el operador debe ver DESPUÉS de la sección en curso
-    /// (T41): el renderer de texto la imprime tal cual; el vivo la retiene y
-    /// la pinta DENTRO del siguiente frame — su repintada con `Clear(All)`
-    /// borraría cualquier impresión suelta, que es el silencio que el campo
-    /// C 2026-12-04 convirtió en defecto.
+    /// Short note the operator must see AFTER the section in progress (T41):
+    /// the text renderer prints it as is; the live view holds it and paints it
+    /// INSIDE the next frame — its repaint with `Clear(All)` would erase any
+    /// loose print, which is the silence field C 2026-12-04 turned into a defect.
     fn nota(&mut self, text: &str) {
         println_safe!("{}", text);
     }
-    /// Secciones cuya salida es del motor o un listado largo: el renderer de
-    /// texto las imprime tal cual; el vivo baja de la pantalla alternativa
-    /// para que salgan en pantalla normal (barra `\r` y Ctrl+C intactos).
-    /// El cierre recibe el MISMO renderer para poder lanzar dentro una pasada
-    /// con panel (`run_pass`).
+    /// Sections whose output is the engine's or a long listing: the text
+    /// renderer prints them as is; the live view drops out of the alternate
+    /// screen so they come out on the normal screen (`\r` bar and Ctrl+C intact).
+    /// The closure gets the SAME renderer so a run with a panel can be launched
+    /// inside it (`run_pass`).
     fn with_plain(&mut self, f: &mut dyn FnMut(&mut dyn View));
-    /// Pasada larga. El renderer de texto la corre tal cual (el camino de
-    /// siempre); la interfaz viva la corre en un hilo propio mientras pinta el
-    /// panel de ejecución. `rango` es el tramo real que recorre el motor.
+    /// Long run. The text renderer runs it as is (the usual path); the live
+    /// interface runs it on its own thread while it paints the execution panel.
+    /// `rango` is the range the engine actually walks.
     fn run_pass(
         &mut self,
         job: Box<dyn FnOnce() -> ExitCode + Send>,
@@ -110,19 +110,19 @@ pub trait View {
             post: PostRun::Nothing,
         }
     }
-    /// Cierre de pasada. El vivo pinta su panel con el resumen y devuelve la
-    /// tecla con que el usuario lo cerró (la máquina decide qué significa).
-    /// El renderer de texto no añade pantalla: su resumen ya se imprimió y su
-    /// flujo de teclas es el de siempre. El título viene del catálogo (como
-    /// el de cualquier pantalla): el vivo jamás cocina idioma.
+    /// Run closure. The live view paints its panel with the summary and returns
+    /// the key the user closed it with (the machine decides what it means). The
+    /// text renderer adds no screen: its summary was already printed and its key
+    /// flow is the usual one. The title comes from the catalog (like any other
+    /// screen): the live view never invents language.
     fn show_closure(&mut self, title: &str, lines: &[String]) -> Option<Key> {
         let _ = (title, lines);
         None
     }
 }
 
-/// Convierte una línea leída en la tecla de la máquina: número → Num,
-/// una letra → Char, línea vacía → Enter, «esc» → Esc.
+/// Turns a read line into the machine's key: number → Num, one letter → Char,
+/// empty line → Enter, "esc" → Esc.
 pub fn key_from_line(line: &str) -> Key {
     let s = line.trim();
     if s.is_empty() {
@@ -140,25 +140,27 @@ pub fn key_from_line(line: &str) -> Key {
     Key::Char('?')
 }
 
-/// Renderer de texto plano: stdin/stdout de toda la vida, barra de estado
-/// `\r` o líneas (la que emite el motor, inalterada).
+/// Plain-text renderer: the usual stdin/stdout, `\r` status bar or lines
+/// (whatever the engine emits, untouched).
 pub struct TextIO {
     reader: Box<dyn BufRead>,
 }
 
 impl TextIO {
+    /// Reads the real stdin (the flat menu path).
     pub fn from_stdin() -> Self {
         TextIO { reader: Box::new(io::stdin().lock()) }
     }
+    /// Test-only: reads from an in-memory cursor (scripted key sequence).
     #[cfg(test)]
     pub fn from_cursor(data: std::io::Cursor<&'static [u8]>) -> Self {
         TextIO { reader: Box::new(data) }
     }
 }
 
-/// Hueco garantizado entre el texto fijo de un prompt y la respuesta del
-/// operador (campo A4 2026-12-04: «empty or Esc: back without changing0
-/// 2621440» salía pegado y era ilegible). Nunca doble hueco.
+/// Guaranteed gap between a prompt's fixed text and the operator's answer
+/// (field A4 2026-12-04: "empty or Esc: back without changing0 2621440" came out
+/// glued together and was unreadable). Never a double gap.
 pub fn prompt_gap(prompt: &str) -> String {
     if prompt.ends_with(' ') {
         prompt.to_string()
@@ -187,6 +189,7 @@ impl KeyIO for TextIO {
     }
 }
 
+/// The flat renderer: every screen goes to stdout as text.
 pub struct TextRenderer;
 
 impl View for TextRenderer {
@@ -205,10 +208,10 @@ impl View for TextRenderer {
     }
 }
 
-/// ¿El texto tecleado significa «retroceder»?: la palabra `esc` o la tecla
-/// ESC física, que en un prompt de línea llega como byte `\x1b` suelto
-/// (T39: los prompts planos prometen ESC; si el byte se toma por valor se
-/// fabrican rutas y números fantasma).
+/// Does the typed text mean "go back"? The word `esc` or the physical ESC key,
+/// which arrives in a line prompt as a loose `\x1b` byte (T39: the flat prompts
+/// promise ESC; if that byte is taken as a value it manufactures ghost paths and
+/// numbers).
 pub fn is_back_request(s: &str) -> bool {
     let s = s.trim();
     s.eq_ignore_ascii_case("esc") || s == "\u{1b}"
@@ -218,10 +221,10 @@ fn ask(io: &mut dyn KeyIO, prompt: &str) -> Option<String> {
     io.ask_line(prompt)
 }
 
-/// (campo A2 2026-12-03) Salidas breves de visores: quedan a la vista en la
-/// pantalla normal hasta que el operador pulse Enter. Si la interfaz viva
-/// sube demasiado pronto, tapa la salida y parece que no pasó nada.
-/// Llamar SIEMPRE dentro de una sección `with_plain`.
+/// (field A2 2026-12-03) Short viewer outputs: they stay visible on the normal
+/// screen until the operator presses Enter. If the live interface comes back up
+/// too early it covers the output and it looks like nothing happened. ALWAYS
+/// call it inside a `with_plain` section.
 fn pause_view(io: &mut dyn KeyIO) {
     println_safe!();
     println_safe!("{}", textos::t("rt_viewer_pause"));
@@ -243,7 +246,8 @@ fn ask_sector(io: &mut dyn KeyIO, prompt: &str, default: u64, total: u64) -> Opt
     }
 }
 
-/// Sector dado como número o Mb con sufijo M/m (×2048); saturado al total.
+/// A sector given as a number or as Mb with the M/m suffix (×2048); saturated
+/// to the total.
 pub fn parse_sector(s: &str, total: u64) -> Option<u64> {
     let s = s.trim();
     if s.is_empty() {
@@ -259,18 +263,23 @@ pub fn parse_sector(s: &str, total: u64) -> Option<u64> {
 
 // ---------- objetivo activo ----------
 
-/// Contexto del objetivo abierto: lo que el menú 0.7.0 guardaba en sus
-/// variables de bucle, ahora explícito.
+/// Context of the opened objective: what the 0.7.0 menu kept in its loop
+/// variables, now explicit.
 pub struct Ctx {
+    /// What the session reads and writes
     pub target: Objective,
+    /// sectors of the objective
     pub total: u32,
+    /// detected kind of medium (it drives the gates)
     pub media: MediaKind,
+    /// device path when the target is a native node
     pub dev_path: Option<PathBuf>,
+    /// checkpoint with pending sectors, if the unit has one
     pub pending: Option<Checkpoint>,
 }
 
-/// Abre el objetivo (lectura), deriva la unidad de registros como el menú de
-/// siempre y carga el checkpoint pendiente. Imprime la ficha y los avisos.
+/// Opens the objective (reading), derives the record unit the way the menu
+/// always did and loads the pending checkpoint. Prints the sheet and the notices.
 pub fn open_ctx(o: &mut CommonOpts, target: &Objective) -> Result<Ctx, ExitCode> {
     if !o.id_explicit {
         if let Objective::Raw(p) = &target {
@@ -339,9 +348,9 @@ pub fn open_ctx(o: &mut CommonOpts, target: &Objective) -> Result<Ctx, ExitCode>
     })
 }
 
-/// El menú delega en `process_run` exactamente como el CLI: trabaja por
-/// rangos continuos y nunca aporta plan quirúrgico. (Espeja la firma del
-/// motor, de ahí el permiso de argumentos.)
+/// The menu delegates to `process_run` exactly like the CLI: it works through
+/// continuous ranges and never supplies a surgical plan. (It mirrors the engine's
+/// signature, hence the many-arguments allowance.)
 #[allow(clippy::too_many_arguments)]
 fn process_run_menu(
     src: &mut dyn SectorSource,
@@ -357,6 +366,8 @@ fn process_run_menu(
     process_run(src, display, dev_path, o, start, end, mode, prev, plan)
 }
 
+/// Lists the native units in human form: the TARGET screen and the option
+/// help share this list.
 pub fn print_native_disks() -> Vec<NativeDisk> {
     let disks = list_native_disks();
     if disks.is_empty() {
@@ -379,7 +390,7 @@ pub fn print_native_disks() -> Vec<NativeDisk> {
     disks
 }
 
-/// Tamaño humano a partir de sectores (para el listado de unidades).
+/// Human-readable size from a sector count (for the unit listing).
 pub fn format_size(sectors: u64) -> String {
     let mb = sectors >> 11;
     if mb < 0x2800 {
@@ -391,6 +402,7 @@ pub fn format_size(sectors: u64) -> String {
 
 // ---------- acciones y panel de lanzamiento ----------
 
+/// Catalog label of an action (screen titles and panel headers).
 pub fn action_label(a: Action) -> String {
     match a {
         Action::Repair => textos::t("rt_act_repair"),
@@ -410,8 +422,8 @@ pub fn action_label(a: Action) -> String {
     }
 }
 
-/// Acción → modo del motor (Reanudar toma el modo del checkpoint). Idéntico
-/// al despacho de verbos del CLI.
+/// Action → engine mode (Resume takes the checkpoint's mode). Identical to the
+/// CLI's verb dispatch.
 pub fn mode_of_action(a: Action, cp: Option<&Checkpoint>) -> Option<RunMode> {
     match a {
         Action::Repair => Some(RunMode::Repair),
@@ -424,10 +436,10 @@ pub fn mode_of_action(a: Action, cp: Option<&Checkpoint>) -> Option<RunMode> {
     }
 }
 
-/// Panel de lanzamiento: objetivo, ajuste que REALMENTE se aplica (con los
-/// motivos de cada puerta) y cómo ejecutar. Las advertencias fuertes de cada
-/// modo se muestran aquí, igual que en el menú 0.7.0.
-/// Ficha del objetivo activo, para las decisiones puras del modelo.
+/// Launch panel: target, the setting that is REALLY applied (with the reason of
+/// every gate) and how to execute. Each mode's strong warnings are shown here, as
+/// in the 0.7.0 menu.
+/// Sheet of the active objective, for the model's pure decisions.
 fn media_sheet(ctx: &Ctx) -> model::MediaInfo {
     model::MediaInfo {
         objective: ctx.target.clone(),
@@ -444,13 +456,13 @@ fn media_sheet(ctx: &Ctx) -> model::MediaInfo {
     }
 }
 
-/// El panel se siembra con lo que fijó la CLI (`Tuning::from_opts`) y el
-/// operador lo edita: estos valores son exactamente los que se materializan
-/// en las opciones del pipeline (así `effective_options` y el motor ven lo
-/// mismo que ve el panel — «lo que ves es lo que se aplica»).
-/// Con ventana derivada (`ventana`), la pasada se convierte en quirúrgica:
-/// recibe el ARTIFACTO como mapfile ajeno (`--import-map`) y su resultado se
-/// anota en `<artefacto>.regrow.map`, jamás en el maestro (`map_path = None`).
+/// The panel is seeded with what the CLI fixed (`Tuning::from_opts`) and the
+/// operator edits it: these values are exactly what gets materialized in the
+/// pipeline's options (so `effective_options` and the engine see what the panel
+/// shows — "what you see is what gets applied").
+/// With a derived window (`ventana`) the run becomes surgical: it takes the
+/// ARTIFACT as a foreign mapfile (`--import-map`) and its result is annotated in
+/// `<artefacto>.regrow.map`, never in the master (`map_path = None`).
 fn effective_options(
     o: &CommonOpts,
     a: &super::app::Tuning,
@@ -477,9 +489,8 @@ fn effective_options(
     v
 }
 
-/// Fila del panel: marca de puerta apagada + clave alineada + valor + motivo.
-/// El motivo NUNCA se recorta aquí: el frame lo envuelve (jamás trunca un
-/// motivo de puerta).
+/// Panel row: gate-off mark + aligned key + value + reason. The reason is NEVER
+/// trimmed here: the frame wraps it (a gate reason is never truncated).
 fn tuning_row(r: &model::OptRow) -> String {
     let mut key: String = textos::t(r.key).chars().collect();
     while key.chars().count() < 18 {
@@ -492,6 +503,8 @@ fn tuning_row(r: &model::OptRow) -> String {
     }
 }
 
+/// Rows of the launch panel for one action: target, effective setting,
+/// gates and how to go.
 pub fn launch_lines(
     state: &AppState,
     ctx: &Ctx,
@@ -595,18 +608,17 @@ pub fn launch_lines(
 
 // ---------- ejecución de la pasada ----------
 
-/// Pipeline idéntico al bucle 0.7.0: oferta de reanudación → rango → apertura
-/// en modo escritura → pasada (`run_pass`) → relectura del checkpoint.
-/// El ajuste del panel (`ajuste`, sembrado desde la CLI) se materializa aquí:
-/// lo declarado en él ES lo que recibe el motor, no solo lo que muestra el
-/// panel de lanzamiento. `None` = se declinó o bloqueó ANTES de correr el motor
-/// (el menú vuelve atrás, como el `continue` de 0.7.0).
-/// Rango del lanzamiento: la ventana derivada manda sobre el rango (coordenadas
-/// absolutas, lo que la máquina anunció en ISLOTES); el checkpoint reanudable
-/// es donde el bisturí vuelve, nunca antes; el rango fijado por AJUSTE se reusa
-/// tal cual… salvo tras el «cambiar rango» de la pausa (T33): entonces se
-/// pregunta DIRECTAMENTE, con el cursor como default de la respuesta vacía —
-/// aceptar es preservar, cambiar es teclear.
+/// Pipeline identical to the 0.7.0 loop: resumption offer → range → opening in
+/// write mode → run (`run_pass`) → checkpoint re-read.
+/// The panel's setting (`ajuste`, seeded from the CLI) is materialized here: what
+/// it declares IS what the engine receives, not only what the launch panel shows.
+/// `None` = it was declined or blocked BEFORE the engine ran (the menu goes back,
+/// like the 0.7.0 `continue`).
+/// Launch range: the derived window overrides the range (absolute coordinates, what
+/// the machine announced in ISLANDS); the resumable checkpoint is where the scalpel
+/// comes back to, never before; the range fixed by AJUSTE is reused as is... except
+/// after the pause's "change range" (T33): then it is asked DIRECTLY, with the cursor
+/// as the default of an empty answer — accepting preserves, changing means typing.
 fn launch_range(
     io: &mut dyn KeyIO,
     ventana: Option<&IslandWindow>,
@@ -667,10 +679,10 @@ fn launch_range(
     }
 }
 
-/// Lo que el operador trae del menú al lanzamiento de una pasada: la acción
-/// elegida, el ajuste del panel, la ventana derivada en trámite y la promesa
-/// de reprogramar rango (T33). Viaja junta porque viaja junta: las cuatro
-/// nacen en la pantalla.
+/// What the operator brings from the menu to a launch: the chosen action, the
+/// panel setting, the derived window in transit and the promise to replan the
+/// range (T33). They travel together because they belong together: all four are
+/// born on the screen.
 struct LaunchIntent<'a> {
     action: Action,
     tuning: &'a super::app::Tuning,
@@ -915,18 +927,18 @@ fn run_pipeline(
     Some(vista)
 }
 
-/// Lo que la última pasada dejó dicho, para que su cierre pueda mostrarse.
+/// What the last run said before leaving, so its closure can show it.
 #[derive(Debug)]
 pub struct ClosureSummary {
-    /// Filas del resumen, tomadas de los contadores con que el motor cerró.
+    /// Summary rows, taken from the counters the engine closed with.
     pub lines: Vec<String>,
-    /// La pasada no llegó al final (lo abortó el operador o falló sola).
+    /// The run did not reach the end (the operator aborted it or it failed alone).
     pub aborted: bool,
 }
 
-/// Filas del panel de cierre (mockup CIERRE): el veredicto, el resumen desde el
-/// reporte de la pasada y lo que queda pendiente. Sin pasada previa no inventa
-/// números: dice solo lo que sabe.
+/// Rows of the closure panel (CLOSURE mockup): the verdict, the summary from the
+/// run's report and what is left pending. Without a previous run it invents no
+/// numbers: it says only what it knows.
 pub fn closure_lines(ultima: Option<&ClosureSummary>, pendientes: bool) -> Vec<String> {
     let mut v = Vec::new();
     match ultima {
@@ -954,12 +966,11 @@ pub fn closure_lines(ultima: Option<&ClosureSummary>, pendientes: bool) -> Vec<S
 
 // ---------- forense de solo lectura (visor fs vivo) -------------------------
 
-/// Forense · fs: visor interactivo de la capa lógica. Cada vuelta pinta el
-/// directorio actual con las filas de `regrow fs ls` numeradas; nº selecciona,
-/// d entra, u sube, v vuelca hex (tope 4 sectores por entrada) y Esc sale.
-/// Toda la navegación es local: la máquina solo ve el Esc final ( ViewerFs →
-/// Volver ). El medio jamás se escribe: la manija es la misma apertura
-/// de solo lectura del CLI.
+/// Forensics · fs: interactive viewer of the logical layer. Every turn paints the
+/// current directory with the numbered rows of `regrow fs ls`; a number selects,
+/// d enters, u goes up, v dumps hex (up to 4 sectors per entry) and Esc leaves.
+/// All navigation is local: the machine only sees the final Esc (ViewerFs → Back).
+/// The medium is never written: the handle is the CLI's own read-only opening.
 pub fn run_fs_viewer(io: &mut dyn KeyIO, o: &CommonOpts) {
     let mut args: Vec<String> = Vec::new();
     if let Some(p) = &o.image {
@@ -1041,7 +1052,7 @@ pub fn run_fs_viewer(io: &mut dyn KeyIO, o: &CommonOpts) {
 
 // ---------- MEDIO: smart / selftest / speedtest (los tres de solo lectura) --
 
-/// Target del runner: como lo abriría la CLI (crudo, dev o imagen).
+/// Runner's target: opened the way the CLI would open it (raw, dev or image).
 fn target_args(o: &CommonOpts, head: &[&str]) -> Vec<String> {
     let mut args: Vec<String> = head.iter().map(|s| s.to_string()).collect();
     if let Some(n) = o.raw {
@@ -1057,16 +1068,16 @@ fn target_args(o: &CommonOpts, head: &[&str]) -> Vec<String> {
     args
 }
 
-/// MEDIO · smart: la pantalla ES el resultado, con la MISMA salida (y el
-/// mismo código) que `regrow smart`: SMART si hay dispositivo, forense ATA
-/// cuando el paso directo existe, y la palabra honesta cuando no.
+/// MEDIUM · smart: the screen IS the result, with the SAME output (and the same
+/// code) as `regrow smart`: SMART when there is a device, forensic ATA when the
+/// direct path exists, and the honest word when it does not.
 pub fn run_smart_view(o: &CommonOpts) -> ExitCode {
     crate::cli_smart(&target_args(o, &[]))
 }
 
-/// MEDIO · selftest: `None` imprime el registro; una variante inicia o
-/// aborta el mandato smartctl correspondiente. Sobre imagen, la CLI dice la
-/// verdad (rc 2) y nada se inicia.
+/// MEDIUM · selftest: `None` prints the record; a variant starts or aborts the
+/// matching smartctl mandate. On an image the CLI tells the truth (rc 2) and
+/// nothing is started.
 pub fn run_selftest_view(o: &CommonOpts, kind: Option<SelftestKind>) -> ExitCode {
     let head: &[&str] = match kind {
         None => &["status"],
@@ -1078,9 +1089,9 @@ pub fn run_selftest_view(o: &CommonOpts, kind: Option<SelftestKind>) -> ExitCode
     crate::cli_selftest(&target_args(o, head))
 }
 
-/// PASADAS · speedtest: línea o seek, por el MISMO camino que la CLI
-/// (`cli_speedtest` con sus `build_opts` dentro). No escribe datos: sin log
-/// y sin checkpoint.
+/// PASSES · speedtest: linear or seek, through the SAME path as the CLI
+/// (`cli_speedtest` with its `build_opts` inside). It writes no data: no log and
+/// no checkpoint.
 pub fn run_speedtest_view(o: &mut CommonOpts, seek: bool) -> ExitCode {
     o.seek = seek;
     crate::cli_speedtest(o)
@@ -1123,9 +1134,9 @@ fn run_recover_view(io: &mut dyn KeyIO, o: &CommonOpts, modo: RecoverMode) {
 
 // ---------- MAPAS: viewers de resultado corto sobre el mapfile -------------
 
-/// Validación de la resolución de surfmap en el menú: vacío = la de siempre,
-/// y solo se acepta 16..=8192; lo demás es None (el llamador anuncia la nota
-/// honesta y sigue con el default). El tope coincide con el del CLI.
+/// Validation of the surfmap resolution in the menu: empty = the usual one, and
+/// only 16..=8192 is accepted; anything else is None (the caller announces the
+/// honest note and goes on with the default). The ceiling matches the CLI's.
 pub fn surfmap_cells(line: &str) -> Option<usize> {
     let s = line.trim();
     if s.is_empty() {
@@ -1139,9 +1150,9 @@ pub fn surfmap_cells(line: &str) -> Option<usize> {
     }
 }
 
-/// Los cinco viewers vivos de MAPAS (más la declinación honesta de annotate)
-/// reutilizan los verbos y la gramática de `regrow maps`: stats, diff, export,
-/// import y surfmap. El menú solo pregunta rutas; jamás reimplementa formatos.
+/// The five live MAPS viewers (plus annotate's honest refusal) reuse the verbs
+/// and grammar of `regrow maps`: stats, diff, export, import and surfmap. The menu
+/// only asks for paths; it never re-implements formats.
 pub fn run_maps_view(io: &mut dyn KeyIO, o: &CommonOpts, item: super::app::MapsItem) -> ExitCode {
     let Some(map) = &o.map_path else {
         println_safe!("{}", textos::t("rt_maps_need_map"));
@@ -1246,8 +1257,8 @@ pub fn run_maps_view(io: &mut dyn KeyIO, o: &CommonOpts, item: super::app::MapsI
 
 // ---------- panel de estadísticas por unidad ----------
 
-/// Una entrada del mapa de unidades: archivo DISK*.LOG (o legacy HDD*.LOG)
-/// del directorio de registros.
+/// An entry of the unit map: a DISK*.LOG file (or the legacy HDD*.LOG) in the
+/// records directory.
 struct MapEntry {
     unit: u32,
     path: PathBuf,
@@ -1287,11 +1298,11 @@ fn drive_map(dir: &Path) -> io::Result<Vec<MapEntry>> {
     Ok(out)
 }
 
-/// Mapa visual del estado de una unidad: 520 celdas '░'; los glifos B/R y las
-/// bandas de lentitud T/U/V/D (legacy A/N→B, C/D→R, P→X) se pintan por
-/// corrida; R y B mandan sobre las bandas, y entre bandas manda la peor
-/// . El span S…L pinta '█' solo donde la celda aún está '░'.
-/// span = (fin−inicio)/520.
+/// Visual map of a unit's state: 520 '░' cells; the B/R glyphs and the slowness
+/// bands T/U/V/D (legacy A/N→B, C/D→R, P→X) are painted per run; R and B rule over
+/// the bands, and among bands the worst one rules. The S…L span paints '█' only
+/// where the cell is still '░'.
+/// span = (end − start) / 520.
 pub fn render_map(span_start: u64, span_end: u64, records: &[Record]) -> Vec<char> {
     let mut cells = vec!['\u{2591}'; MAP_CELLS];
     let span = span_end.saturating_sub(span_start);
@@ -1351,6 +1362,7 @@ pub fn render_map(span_start: u64, span_end: u64, records: &[Record]) -> Vec<cha
     cells
 }
 
+/// STATUS screen: the records directory listed with each unit's map.
 pub fn statistics(io: &mut dyn KeyIO, o: &CommonOpts) {
     let entries = match drive_map(&o.log_dir) {
         Ok(v) => v,
@@ -1465,10 +1477,12 @@ fn list_flag(entries: &[MapEntry], flags: &[Flag]) {
 
 // ---------- filas de pantalla ----------
 
+/// One-line bar with the open objective's path and medium kind.
 pub fn objective_bar(ctx: &Ctx) -> String {
     textos::tf("rt_bar", &[&(ctx.target.path().display()), &(ctx.media.label())])
 }
 
+/// Rows of the SIMPLE menu.
 pub fn home_simple_lines() -> Vec<String> {
     vec![
         textos::t("menu_simple"),
@@ -1482,6 +1496,7 @@ pub fn home_simple_lines() -> Vec<String> {
     ]
 }
 
+/// Rows of the EXPERT menu (the groups).
 pub fn home_expert_lines() -> Vec<String> {
     vec![
         textos::t("menu_expert"),
@@ -1497,6 +1512,7 @@ pub fn home_expert_lines() -> Vec<String> {
     ]
 }
 
+/// Rows of one group's item list.
 pub fn group_lines(g: Group) -> Vec<String> {
     match g {
         Group::Runs => vec![
@@ -1542,6 +1558,7 @@ pub fn group_lines(g: Group) -> Vec<String> {
     }
 }
 
+/// Rows of the TARGET screen: the detected units, the chosen one marked.
 pub fn target_lines(state: &AppState) -> Vec<String> {
     let mut v = vec![textos::t("obj_title")];
     for (i, m) in state.targets.iter().enumerate() {
@@ -1562,6 +1579,8 @@ pub fn target_lines(state: &AppState) -> Vec<String> {
     v
 }
 
+/// Rows of the RESUME screen: checkpoints found on disk that left sectors
+/// pending.
 pub fn resume_lines(state: &AppState) -> Vec<String> {
     let mut v = vec![textos::t("resume_title")];
     if state.pending.is_empty() {
@@ -1574,6 +1593,8 @@ pub fn resume_lines(state: &AppState) -> Vec<String> {
     v
 }
 
+/// Rows of the AJUSTE panel: every setting with the value the engine will
+/// use and the reason of its gate (`solido` is what opens the jobs gate).
 pub fn tuning_lines(state: &AppState, solido: bool) -> Vec<String> {
     let a = &state.tuning;
     let durabilidad = match a.sync {
@@ -1617,8 +1638,8 @@ pub fn tuning_lines(state: &AppState, solido: bool) -> Vec<String> {
     ]
 }
 
-/// Campo del panel AJUSTE a partir del número o del nombre tal cual se
-/// muestra (T29): `1`/`bulk`, `7`/`window`/`ventana`… None = no es campo.
+/// An AJUSTE panel field from its number or from the name exactly as it is shown
+/// (T29): `1`/`bulk`, `7`/`window`/`ventana`… None = it is not a field.
 pub fn tuning_field_number(campo: &str) -> Option<u8> {
     match campo.trim().to_ascii_lowercase().as_str() {
         "1" | "bulk" => Some(1),
@@ -1632,9 +1653,9 @@ pub fn tuning_field_number(campo: &str) -> Option<u8> {
     }
 }
 
-/// Valores cerrados que el subpanel puede ofrecer (T29): exactamente los que
-/// la CLI aceptaría (RF-4). Vacío = campo de valor libre (entrada inline) o
-/// puerta cerrada (jobs sin sólido: la puerta es la respuesta).
+/// Closed values the subpanel may offer (T29): exactly the ones the CLI would
+/// accept (RF-4). Empty = a free-value field (inline entry) or a closed gate
+/// (jobs without solid media: the gate is the answer).
 pub fn tuning_options(campo: u8, solido: bool) -> Vec<String> {
     match campo {
         1 => ["128", "256", "512", "1024"].iter().map(|s| s.to_string()).collect(),
@@ -1673,9 +1694,9 @@ fn tuning_current(state: &AppState, campo: u8) -> String {
     }
 }
 
-/// Filas del subpanel AJUSTE·CAMPO (T29): opciones numeradas con el actual
-/// resaltado (click≡tecla sobre la fila), puerta con motivo si está cerrada,
-/// o la gramática inline del CLI para los campos de valor libre.
+/// Rows of the AJUSTE·FIELD subpanel (T29): numbered options with the current one
+/// highlighted (click≡key on the row), a gate with its reason when it is closed, or
+/// the CLI's inline grammar for the free-value fields.
 pub fn tuning_field_lines(state: &AppState, campo: u8, solido: bool, _dominio: u64) -> Vec<String> {
     let nombre = textos::t(match campo {
         1 => "adj_n1",
@@ -1716,9 +1737,9 @@ pub fn tuning_field_lines(state: &AppState, campo: u8, solido: bool, _dominio: u
     v
 }
 
-/// Edición del panel de ajuste: una fila «campo valor…» del operador, con las
-/// MISMAS validaciones y topes que aplicaría la CLI (reject igual, clamp
-/// igual). Err = el motivo honesto que ve el operador; el estado no cambia.
+/// Editing the setting panel: one "field value…" row from the operator, with the
+/// SAME validations and caps the CLI would apply (same rejection, same clamp).
+/// Err = the honest reason the operator sees; the state does not change.
 pub fn tuning_edit(
     state: &mut AppState,
     campo: &str,
@@ -1842,17 +1863,16 @@ pub fn tuning_edit(
     }
 }
 
-/// Lista numerada de islotes (filas del mockup): marca ■/□, nº, rango
-/// [inicio, fin), sectores, MiB y situación honesta salida de los datos
-/// del propio islote. La fila n corresponde a `state.islotes[n-1]`; el
-/// click sobre la fila equivale a su nº (paridad de siempre), así que cada
-/// islote debe ser UNA fila física: el frame envuelve lo que desborde y una
-/// fila partida desplazaría las siguientes, rompiendo esa paridad. Por eso la
-/// situación se acorta cuando hace falta — jamás se acortan el nº, el rango
-/// ni el tamaño, que son lo que permite atacar el islote.
-/// Con la altura conocida (`state.islotes_filas`, T43) la lista sale por
-/// páginas y una línea dice cuáles muestra y de cuántas; sin altura que
-/// respetar sale entera y no se promete ninguna tecla de página.
+/// Numbered list of islands (rows of the mockup): ■/□ mark, number, range
+/// [start, end), sectors, MiB and the honest situation derived from the island's own
+/// data. Row n corresponds to `state.islands[n-1]`; a click on the row equals its
+/// number (the usual parity), so every island must be ONE physical row: the frame
+/// wraps what overflows and a split row would shift the ones after it, breaking that
+/// parity. That is why the situation is shortened when needed — the number, the range
+/// and the size are never shortened: they are what makes an island attackable.
+/// With a known height (`state.islands_rows`, T43) the list comes out in pages and a
+/// line says which ones it shows and of how many; with no height to respect it comes
+/// out whole and no page key is promised.
 pub fn islands_lines(state: &AppState, islas: &[crate::mapfile::Island]) -> Vec<String> {
     // Ancho útil máximo del frame: ANCHO_MAX (78) − 2 bordes − 1 margen tras ║.
     const ANCHO_FILA: usize = 75;
@@ -1958,8 +1978,8 @@ fn file_name(p: &Path) -> String {
         .unwrap_or_else(|| p.display().to_string())
 }
 
-/// Sufijo del artefacto de ventana derivada: sigue el idioma de la interfaz
-/// (T44: con la UI inglesa el artefacto salía con nombre español).
+/// Suffix of the derived-window artifact: it follows the interface language
+/// (T44: with the English UI the artifact used to come out with a Spanish name).
 fn window_suffix(l: textos::Lang) -> &'static str {
     match l {
         textos::Lang::Es => ".ventana.map",
@@ -1967,9 +1987,39 @@ fn window_suffix(l: textos::Lang) -> &'static str {
     }
 }
 
-/// Deriva la ventana de los islotes marcados. Rechaza con su palabra lo que no
-/// puede lanzarse: nada marcado, ninguna entrada pendiente dentro de la
-/// ventana, o coordenadas por encima del dominio que esta versión maneja.
+/// Derives the window from the marked islands. It refuses with its own word what
+/// cannot be launched: nothing marked, no pending entry inside the window, or
+/// coordinates above the domain this version handles.
+///
+/// ```
+/// use regrow::mapfile::{MapFile, MapStatus};
+/// use regrow::menucore::app::{AppState, Island};
+/// use regrow::menucore::render_text::derived_window;
+/// use std::path::Path;
+///
+/// let maestro = Path::new("maestro.map");
+/// let mut mapa = MapFile::new(1000);
+/// mapa.set(100, 40, MapStatus::Failed, 0);
+/// mapa.set(200, 60, MapStatus::Failed, 0);
+///
+/// // two marked islands become one envelope: the healthy ground in between
+/// // is a map hole, and a hole counts as pending, so the run walks three spans
+/// let mut st = AppState::new(vec![], vec![]);
+/// st.islands = vec![Island { start: 100, end: 140 }, Island { start: 200, end: 260 }];
+/// st.marked = vec![0, 1];
+/// let w = derived_window(&st, maestro, &mapa).unwrap();
+/// assert_eq!((w.start, w.end, w.sectors, w.marked, w.spans), (100, 260, 160, 2, 3));
+///
+/// // nothing marked: refused, not a silently empty window
+/// st.marked.clear();
+/// assert!(derived_window(&st, maestro, &mapa).is_err());
+///
+/// // an envelope whose map left nothing pending inside is refused too
+/// st.marked = vec![0];
+/// let mut sano = MapFile::new(1000);
+/// sano.set(100, 40, MapStatus::Good, 0);
+/// assert!(derived_window(&st, maestro, &sano).is_err());
+/// ```
 pub fn derived_window(
     state: &AppState,
     maestro: &Path,
@@ -2006,9 +2056,9 @@ pub fn derived_window(
     })
 }
 
-/// Anuncio de la ventana derivada (ISLOTES → LANZAMIENTO-VENTANA). Como toda
-/// fila de pantalla, cada línea cabe en el ancho útil del frame: aquí no hay
-/// filas numeradas que el click traduzca, pero el envoltado desalinea el frame.
+/// Announcement of the derived window (ISLANDS → LAUNCH-WINDOW). Like every screen
+/// row, each line fits the frame's useful width: there are no numbered rows for the
+/// click to translate here, but wrapping would misalign the frame.
 pub fn window_lines(v: &IslandWindow, maestro: &Path) -> Vec<String> {
     let marcados = if v.marked == 1 {
         textos::t("wnd_marked1")
@@ -2033,14 +2083,13 @@ fn pending_spans_menu(n: usize) -> String {
     }
 }
 
-/// Escribe el artefacto derivado: el maestro RECORTADO a la ventana, con la
-/// gramática golden de `export_text` (mismos estados, ningún invento). Lo que
-/// el maestro declaraba sano sigue declarado sano dentro de la ventana — así
-/// el bisturí no barre el terreno sano que quede entre dos islotes marcados.
-/// Los huecos del maestro dentro de la ventana se declaran PENDIENTES: es la
-/// misma regla con la que ISLOTES los contó (un hueco vale por pendiente);
-/// dejarlos sin declarar dejaría un artefacto que el motor rechazaría con
-/// razón («sin rangos utilizables»).
+/// Writes the derived artifact: the master CUT TO the window, with the golden
+/// grammar of `export_text` (the same states, no invention). What the master declared
+/// healthy stays declared healthy inside the window — that is how the scalpel does not
+/// sweep the healthy ground left between two marked islands.
+/// The master's holes inside the window are declared PENDING: the same rule ISLANDS
+/// used to count them (a hole counts as pending); leaving them undeclared would leave
+/// an artifact the engine would rightly refuse ("no usable ranges").
 pub fn write_window_artifact(
     mapa: &crate::mapfile::MapFile,
     v: &IslandWindow,
@@ -2074,12 +2123,16 @@ pub fn write_window_artifact(
 
 // ---------- bucle principal de sesión (compartido por los dos renderers) ----------
 
+/// Entry point of the flat menu: the shared loop over stdin/stdout.
 pub fn run(o: &CommonOpts) -> ExitCode {
     let mut io = TextIO::from_stdin();
     let mut view = TextRenderer;
     run_with(&mut io, &mut view, o)
 }
 
+/// The session loop, shared by both renderers: keys come from `io`,
+/// painting goes to `view`, and every decision is the pure machine of
+/// [`super::app`].
 pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> ExitCode {
     let mut o = o0.clone();
     let mut state = AppState::new(vec![], pending_from(&o));
@@ -2790,8 +2843,8 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
     }
 }
 
-/// Ejecuta la decisión Ejecutar(action): forenses aparte y pasadas por el
-/// pipeline idéntico al 0.7.0.
+/// Executes the Execute(action) decision: forensics apart and runs through the
+/// pipeline identical to the 0.7.0 one.
 fn launch_action(
     io: &mut dyn KeyIO,
     view: &mut dyn View,
@@ -2883,16 +2936,15 @@ fn launch_action(
     }
 }
 
-/// ¿El mapa maestro sigue declarando islotes pendientes? La pasada-ventana
-/// annotate en su artefacto, jamás en el maestro, así que lo que el maestro
-/// declaraba sigue ahí: el cierre necesita saberlo para no decir «no queda nada
-/// pendiente» mientras el trabajo del maestro continúa. Sin maestro legible no
-/// se puede afirmar nada: se ofrece ISLOTES, que dice la palabra honesta.
-/// El mapfile que la pasada dejó para este objetivo (T34): las mismas
-/// convenciones de nombre que la CLI (`<imagen-destino>.map` del rescate y el
-/// relleno, `<imagen>.clone.map` de la copia). Solo se hereda el que EXISTE
-/// junto al objetivo: un mapa jamás se inventa. Un disco crudo no tiene
-/// convención de nombre, así que ahí no hay nada que heredar.
+/// Does the master map still declare pending islands? The window-run annotates its
+/// artifact, never the master, so whatever the master declared is still there: the
+/// closure needs to know it in order not to say "no damage recorded" while the
+/// master's work goes on. With no readable master nothing can be claimed: ISLANDS is
+/// offered, and it says the honest word.
+/// The mapfile the run left for this objective (T34): the same naming conventions as
+/// the CLI (`<destination-image>.map` for rescue and fill, `<image>.clone.map` for the
+/// copy). Only the one that EXISTS next to the objective is inherited: a map is never
+/// invented. A raw disk has no naming convention, so there is nothing to inherit there.
 pub fn inherited_map(target: &super::model::Objective) -> Option<PathBuf> {
     let p = match target {
         Objective::Image(p) => p,
@@ -2907,10 +2959,10 @@ pub fn inherited_map(target: &super::model::Objective) -> Option<PathBuf> {
     None
 }
 
-/// Lo que ISLOTES dice cuando no tiene mapfile que leer (T34): depende de lo
-/// que la pasada registró. Cerró limpia → la palabra honesta («no damage
-/// recorded»); quedó daño → se dice cómo señalar el mapa; sin pasada reciente
-/// no se afirma nada y queda la pista de siempre.
+/// What ISLANDS says when it has no mapfile to read (T34): it depends on what the
+/// run recorded. It closed clean → the honest word ("no damage recorded"); damage
+/// remained → it says how to point at the map; with no recent run nothing is claimed
+/// and the usual trail is left.
 pub fn islands_without_map(state: &AppState) -> Vec<String> {
     match state.damage_logged {
         Some(false) => vec![textos::t("isl_no_damage")],
@@ -2918,6 +2970,8 @@ pub fn islands_without_map(state: &AppState) -> Vec<String> {
     }
 }
 
+/// Does the master map still declare pending islands? An unreadable master
+/// answers true: without evidence nothing may be claimed as finished.
 pub fn master_pending(ventana: Option<&IslandWindow>) -> bool {
     ventana
         .map(|w| match crate::mapfile::MapFile::load(&w.master) {
@@ -2934,6 +2988,8 @@ fn try_change_target(o: &mut CommonOpts, ctx: &mut Ctx, t: Objective) {
     }
 }
 
+/// Sheets for the TARGET screen: the detected units, guaranteeing the open
+/// objective is among them even when it did not come from the options.
 pub fn targets_for(o: &CommonOpts, ctx: &Ctx) -> Vec<super::model::MediaInfo> {
     let natives = list_native_disks();
     let mut list = model::detect_list(&natives, o);
@@ -2944,6 +3000,7 @@ pub fn targets_for(o: &CommonOpts, ctx: &Ctx) -> Vec<super::model::MediaInfo> {
     list
 }
 
+/// Resumable runs found in the records directory, as the machine's data.
 pub fn pending_from(o: &CommonOpts) -> Vec<super::app::PendingRun> {
     list_pending(&o.log_dir)
         .into_iter()
