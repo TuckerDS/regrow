@@ -32,7 +32,7 @@ use crate::ui::vigia::{self, Bomba};
 /// cadencia solo acota cuánto espera antes de decir «quieto, sigo esperando».
 const LECTURA_CADENCIA: Duration = Duration::from_millis(100);
 
-use crate::menucore::app::{from_mouse, PasadaVista, FrameLayout, Key, MouseTap};
+use crate::menucore::app::{from_mouse, RunReport, FrameLayout, Key, MouseTap};
 use crate::menucore::render_text::{key_from_line, prompt_gap, KeyIO, View};
 use crate::CommonOpts;
 
@@ -455,7 +455,7 @@ impl View for ScreenPainter {
         job: Box<dyn FnOnce() -> ExitCode + Send>,
         objetivo: &str,
         rango: (u32, u32),
-    ) -> PasadaVista {
+    ) -> RunReport {
         // El panel vive EN la pantalla alternativa; al terminar se baja y el
         // texto de la pasada (cabecera, avisos y resumen) se imprime tal cual,
         // con el terminal ya restaurado.
@@ -473,7 +473,7 @@ impl View for ScreenPainter {
         // terminal caída el fd 1 murió con ella y un `println!` normal
         // entraría en pánico (exit 101); aquí la nota simplemente no llega,
         // que es lo honesto: el registro completo ya vive en el log.
-        for l in &vista.notas {
+        for l in &vista.notes {
             let _ = writeln!(io::stdout(), "{l}");
         }
         let _ = io::stdout().flush();

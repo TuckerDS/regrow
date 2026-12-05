@@ -159,27 +159,27 @@ pub enum Key {
 /// interrumpe. El motor SIEMPRE escribe su checkpoint al abortar: lo único que
 /// estas variantes deciden es adónde vuelve el menú.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum PostPasada {
+pub enum PostRun {
     /// La pasada terminó sola (o falló por su cuenta).
-    Ninguna,
+    Nothing,
     /// El operador la detuvo: ESC, q, Ctrl+C o «salir» de la pausa.
-    Abortada,
+    Aborted,
     /// Pausa → «cambiar rango»: checkpoint intacto, se reabre el lanzamiento.
-    CambiarRango,
+    ChangeRange,
     /// Pausa → «cambiar modo de pasada»: checkpoint intacto, se vuelve a la lista.
-    CambiarModo,
+    ChangeMode,
 }
 
 /// Qué se hizo con una pasada larga, dicho por quien la ejecutó. El texto de la
-/// pasada viaja intacto (`notas`): la interfaz no reescribe el resumen del motor.
+/// pasada viaja intacto (`notes`): la interfaz no reescribe el resumen del motor.
 #[derive(Debug)]
-pub struct PasadaVista {
+pub struct RunReport {
     pub code: std::process::ExitCode,
     /// TODO el texto que la pasada produjo, en su orden.
-    pub notas: Vec<String>,
+    pub notes: Vec<String>,
     /// Filas del resumen con que cerró la pasada (desde sus contadores finales).
-    pub resumen: Vec<String>,
-    pub post: PostPasada,
+    pub summary: Vec<String>,
+    pub post: PostRun,
 }
 
 /// Decisión pura que la máquina entrega al renderer.
@@ -468,9 +468,9 @@ impl AppState {
     /// el motor al abortar; lo que la pausa elige es adónde vuelve el menú SIN
     /// perder la acción en curso (cambiar rango) ni obligar a rehacer la cola
     /// (cambiar modo). `None` = que decida el cierre de la pasada.
-    pub fn pausa_salida(&mut self, post: PostPasada) -> Option<Transition> {
+    pub fn pausa_salida(&mut self, post: PostRun) -> Option<Transition> {
         match post {
-            PostPasada::CambiarRango => match self.ejecutando {
+            PostRun::ChangeRange => match self.ejecutando {
                 Some(a) => {
                     // T33: la opción 3 promete CAMBIAR el rango: se marca la
                     // promesa y el lanzamiento la pregunta con el cursor por default.
@@ -488,7 +488,7 @@ impl AppState {
                 }
                 None => None,
             },
-            PostPasada::CambiarModo => {
+            PostRun::ChangeMode => {
                 let s = Screen::Group(Group::Runs);
                 if self.screen == s {
                     Some(Transition::Ir(s))
@@ -496,7 +496,7 @@ impl AppState {
                     Some(self.ir(s))
                 }
             }
-            PostPasada::Ninguna | PostPasada::Abortada => None,
+            PostRun::Nothing | PostRun::Aborted => None,
         }
     }
 
@@ -1010,7 +1010,7 @@ mod tests {
         a.next(Key::Num(2));
         assert_eq!(a.next(Key::Enter), Transition::Ejecutar(Action::Scan));
         assert!(!a.reprogramar_rango);
-        a.pausa_salida(PostPasada::CambiarRango);
+        a.pausa_salida(PostRun::ChangeRange);
         assert!(a.reprogramar_rango, "la pausa deja la promesa de preguntar el rango");
         assert_eq!(a.next(Key::Enter), Transition::Ejecutar(Action::Scan));
         assert!(!a.reprogramar_rango, "lanzamiento limpio: promesa consumida");
@@ -1126,7 +1126,7 @@ mod tests {
         // pausa 3: volver al lanzamiento de la MISMA acción. El checkpoint ya lo
         // escribió el motor al abortar; lo que se reabre es la elección de rango.
         assert_eq!(
-            a.pausa_salida(PostPasada::CambiarRango),
+            a.pausa_salida(PostRun::ChangeRange),
             Some(Transition::Ir(Screen::Launch(Action::Regenerate))),
         );
         assert_eq!(
@@ -1136,12 +1136,12 @@ mod tests {
         );
         // pausa 4: cambiar el modo de pasada ⇒ la lista de pasadas
         assert_eq!(
-            a.pausa_salida(PostPasada::CambiarModo),
+            a.pausa_salida(PostRun::ChangeMode),
             Some(Transition::Ir(Screen::Group(Group::Runs))),
         );
         // pausa 5 / ESC: eso lo decide el cierre de la pasada, no la pausa
-        assert_eq!(a.pausa_salida(PostPasada::Abortada), None);
-        assert_eq!(a.pausa_salida(PostPasada::Ninguna), None);
+        assert_eq!(a.pausa_salida(PostRun::Aborted), None);
+        assert_eq!(a.pausa_salida(PostRun::Nothing), None);
     }
 
     #[test]

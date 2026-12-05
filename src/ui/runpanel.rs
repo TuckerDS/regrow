@@ -23,7 +23,7 @@ use super::vigia::{self, Bomba};
 
 use crate::engine::{Cell, EngineStats, GRID_CELLS};
 use crate::textos;
-use crate::menucore::app::{PasadaVista, PostPasada};
+use crate::menucore::app::{RunReport, PostRun};
 use crate::{
     panel_install, panel_remove, PanelBridge, PanelFin, PanelMsg, PanelTick, PANEL_REFRESCO_MS,
 };
@@ -336,10 +336,10 @@ enum Vista {
 fn detener(
     est: &mut EstadoPanel,
     vista: &mut Vista,
-    post: &mut PostPasada,
+    post: &mut PostRun,
     pause: &Arc<AtomicBool>,
     cancel: &Arc<AtomicBool>,
-    what: PostPasada,
+    what: PostRun,
 ) {
     *post = what;
     est.cancelado = true;
@@ -362,7 +362,7 @@ pub fn run_pass(
     job: Box<dyn FnOnce() -> ExitCode + Send>,
     objetivo: &str,
     rango: (u32, u32),
-) -> PasadaVista {
+) -> RunReport {
     let cancel = Arc::new(AtomicBool::new(false));
     let pause = Arc::new(AtomicBool::new(false));
     let (tx, rx) = channel::<PanelMsg>();
@@ -382,7 +382,7 @@ pub fn run_pass(
 
     let mut est = EstadoPanel::default();
     let mut fin: Option<PanelFin> = None;
-    let mut post = PostPasada::Ninguna;
+    let mut post = PostRun::Nothing;
     let mut vista = Vista::Ejecucion;
     // T32: bajo PAUSA el reloj de trabajo se congela. `pausado` acumula las
     // pausas cerradas y `pausa_activa` marca la en curso: el tiempo en pausa
@@ -455,7 +455,7 @@ pub fn run_pass(
                         &mut post,
                         &pause,
                         &cancel,
-                        PostPasada::Abortada,
+                        PostRun::Aborted,
                     );
                     None
                 }
@@ -476,7 +476,7 @@ pub fn run_pass(
                             &mut post,
                             &pause,
                             &cancel,
-                            PostPasada::Abortada,
+                            PostRun::Aborted,
                         ),
                         KeyCode::Char('p') => {
                             pause.store(true, Ordering::SeqCst);
@@ -502,7 +502,7 @@ pub fn run_pass(
                             &mut post,
                             &pause,
                             &cancel,
-                            PostPasada::CambiarRango,
+                            PostRun::ChangeRange,
                         ),
                         KeyCode::Char('4') => detener(
                             &mut est,
@@ -510,7 +510,7 @@ pub fn run_pass(
                             &mut post,
                             &pause,
                             &cancel,
-                            PostPasada::CambiarModo,
+                            PostRun::ChangeMode,
                         ),
                         _ if salir => detener(
                             &mut est,
@@ -518,7 +518,7 @@ pub fn run_pass(
                             &mut post,
                             &pause,
                             &cancel,
-                            PostPasada::Abortada,
+                            PostRun::Aborted,
                         ),
                         _ => {}
                     },
@@ -530,7 +530,7 @@ pub fn run_pass(
                             &mut post,
                             &pause,
                             &cancel,
-                            PostPasada::CambiarRango,
+                            PostRun::ChangeRange,
                         ),
                         KeyCode::Char('4') => detener(
                             &mut est,
@@ -538,7 +538,7 @@ pub fn run_pass(
                             &mut post,
                             &pause,
                             &cancel,
-                            PostPasada::CambiarModo,
+                            PostRun::ChangeMode,
                         ),
                         _ if salir => detener(
                             &mut est,
@@ -546,7 +546,7 @@ pub fn run_pass(
                             &mut post,
                             &pause,
                             &cancel,
-                            PostPasada::Abortada,
+                            PostRun::Aborted,
                         ),
                         _ => {}
                     },
@@ -570,10 +570,10 @@ pub fn run_pass(
     }
     let code = handle.join().unwrap_or_else(|_| ExitCode::from(1));
     let resumen = fin.as_ref().map(resumen_lines).unwrap_or_default();
-    PasadaVista {
+    RunReport {
         code,
-        notas: est.notes,
-        resumen,
+        notes: est.notes,
+        summary: resumen,
         post,
     }
 }

@@ -27,7 +27,7 @@ use crate::state::{
 use crate::{process_run, CommonOpts};
 
 use super::app::{
-    Action, AppState, Group, Key, PasadaVista, PostPasada, RecoverMode, Screen, SelftestKind,
+    Action, AppState, Group, Key, RunReport, PostRun, RecoverMode, Screen, SelftestKind,
     Transition, VentanaIslotes,
 };
 use super::model::{self, Objective};
@@ -100,14 +100,14 @@ pub trait View {
         job: Box<dyn FnOnce() -> ExitCode + Send>,
         objetivo: &str,
         rango: (u32, u32),
-    ) -> PasadaVista {
+    ) -> RunReport {
         let _ = (objetivo, rango);
         // Camino de siempre: la pasada corre aquí y su texto ya se imprimió.
-        PasadaVista {
+        RunReport {
             code: job(),
-            notas: Vec::new(),
-            resumen: Vec::new(),
-            post: PostPasada::Ninguna,
+            notes: Vec::new(),
+            summary: Vec::new(),
+            post: PostRun::Nothing,
         }
     }
     /// Cierre de pasada. El vivo pinta su panel con el resumen y devuelve la
@@ -684,7 +684,7 @@ fn run_pipeline(
     o: &mut CommonOpts,
     ctx: &mut Ctx,
     intencion: &IntencionLanzamiento,
-) -> Option<PasadaVista> {
+) -> Option<RunReport> {
     let action = intencion.action;
     let ajuste = intencion.ajuste;
     let ventana = intencion.ventana;
@@ -2853,7 +2853,7 @@ fn launch_action(
                 }
             };
             *ultimo = Some(ResumenCierre {
-                lineas: vista.resumen,
+                lineas: vista.summary,
                 abortada: vista.code != ExitCode::SUCCESS,
             });
             // Si la pausa pidió cambiar rango o modo, el checkpoint YA lo escribió
