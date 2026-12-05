@@ -1,10 +1,11 @@
-//! Objetivos y fichas de medio para el selector (spec 006, RF-1).
-//! Std puro y sin feature: la misma ficha sirve al renderer vivo y al
-//! degradado. La gramática máquina (log/mapfile/state/tokens) jamás pasa
-//! por aquí.
+//! Objectives and medium sheets for the selector (spec 006, RF-1).
+//! Pure std, no feature gates: the same sheet serves the live renderer and the
+//! degraded one. The machine grammar (log/mapfile/state/tokens) never passes
+//! through here.
 
 // La máquina de estados y los renderers (bloques B/C) consumen estas fichas
 // en el binario; hasta entonces solo las usan los tests.
+#![warn(missing_docs)]
 #![allow(dead_code)]
 
 use std::path::{Path, PathBuf};
@@ -16,17 +17,18 @@ use crate::state::{load_pending, resume_plan};
 use crate::textos;
 use crate::CommonOpts;
 
-/// Destino de sectores crudos: unidad nativa o imagen de archivo
-/// (el mismo alfabeto que el selector del menú 0.7.0).
+/// Where the raw sectors come from: a native unit or a file image.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Objective {
+    /// Native raw unit (`rdiskN`, `\\.\PhysicalDriveN`, `/dev/sdX`)
     Raw(PathBuf),
+    /// File image
     Image(PathBuf),
 }
 
 impl Objective {
-    /// Abre el objetivo: (etiqueta visible, fuente). `write` solo para
-    /// operaciones destructivas ya autorizadas.
+    /// Opens the objective: (visible label, source). `write` is only for
+    /// destructive operations already authorized.
     pub fn open(&self, write: bool) -> std::io::Result<(String, Box<dyn SectorSource>)> {
         match self {
             Objective::Raw(p) => {
@@ -44,7 +46,7 @@ impl Objective {
         }
     }
 
-    /// Ruta de dispositivo si el objetivo es crudo (para smartctl).
+    /// Device path when the objective is raw (what smartctl needs).
     pub fn raw_path(&self) -> Option<PathBuf> {
         match self {
             Objective::Raw(p) => Some(p.clone()),
@@ -52,7 +54,7 @@ impl Objective {
         }
     }
 
-    /// Ruta del objetivo (cruda o de imagen).
+    /// Path of the objective (raw node or image).
     pub fn path(&self) -> &PathBuf {
         match self {
             Objective::Raw(p) | Objective::Image(p) => p,
@@ -60,10 +62,10 @@ impl Objective {
     }
 }
 
-/// Número de unidad crudo a partir del nombre del nodo :
-/// `rdiskN` y `PhysicalDriveN` usan el número directamente; `/dev/sdX`
-/// (Linux, letra = índice como genera `native_name`) por la letra. None si
-/// no se reconoce (el menú deja el id por defecto; `--id` lo fija).
+/// Raw unit number derived from the node's name: `rdiskN` and `PhysicalDriveN`
+/// carry the number directly; `/dev/sdX` (Linux, letter = index as `native_name`
+/// generates it) through the letter. None when it is not recognized (the menu
+/// keeps the default id; `--id` fixes it).
 pub fn raw_unit_number(path: &Path) -> Option<u32> {
     let name = path.file_name()?.to_str()?;
     if let Some(rest) = name.strip_prefix("rdisk") {
@@ -81,8 +83,8 @@ pub fn raw_unit_number(path: &Path) -> Option<u32> {
     None
 }
 
-/// Resuelve la entrada del selector: número solo → disco crudo nativo;
-/// /dev/… o \\.\… → crudo explícito; cualquier otra cosa → imagen.
+/// Resolves a selector entry: a bare number → native raw disk; `/dev/…` or
+/// `\\.\…` → explicit raw; anything else → image.
 pub fn parse_objective(line: &str) -> Option<Objective> {
     let s = line.trim();
     if s.is_empty() {
@@ -97,8 +99,8 @@ pub fn parse_objective(line: &str) -> Option<Objective> {
     Some(Objective::Image(PathBuf::from(s)))
 }
 
-/// Resuelve la entrada del selector: índice de la lista mostrada (1..len)
-/// sobre las nativas detectadas; si no, `parse_objective`.
+/// Resolves a selector entry: an index of the shown list (1..len) over the
+/// detected native units; otherwise `parse_objective`.
 pub fn resolve_objective(line: &str, natives: &[NativeDisk]) -> Option<Objective> {
     let s = line.trim();
     if let Ok(k) = s.parse::<usize>() {
@@ -109,7 +111,7 @@ pub fn resolve_objective(line: &str, natives: &[NativeDisk]) -> Option<Objective
     parse_objective(s)
 }
 
-/// Objetivo fijado por argumentos (igual que el `target_from_opts` 0.7.0).
+/// Objective fixed by the arguments (what the CLI's target resolution does).
 pub fn from_opts(o: &crate::CommonOpts) -> Option<Objective> {
     if let Some(n) = o.raw {
         Some(Objective::Raw(PathBuf::from(crate::source::RawDisk::native_name(n))))
@@ -120,33 +122,35 @@ pub fn from_opts(o: &crate::CommonOpts) -> Option<Objective> {
     }
 }
 
-/// Todo lo que la interfaz debe saber de un objetivo ANTES de preguntar:
-/// tipo detectado, gate G (imagen ⇒ aviso, no bloqueo) y reanudabilidad.
+/// Everything the interface must know about an objective BEFORE asking: detected
+/// type, gate G (image ⇒ notice, never a block) and resumability.
 #[derive(Clone, Debug)]
 pub struct MediaInfo {
+    /// What the run reads and writes
     pub objective: Objective,
+    /// Path backing it (raw node or image)
     pub path: PathBuf,
-    /// Etiqueta corta para la lista (p. ej. "rdisk1", "sda", "fase3.img").
+    /// Short label for the list (e.g. "rdisk1", "sda", "fase3.img").
     pub label: String,
-    /// Sectores lógicos; None si el objetivo no se pudo abrir.
+    /// Logical sectors; None when the objective could not be opened.
     pub sectors: Option<u64>,
-    /// Tipo de medio; imagen de archivo ⇒ Unknown (igual que hoy).
+    /// Kind of medium; a file image means Unknown (it is not a physical drive).
     pub media: MediaKind,
-    /// checkpoint `DISKn.state` que DEJA sectores pendientes (D12).
+    /// A `DISKn.state` checkpoint that LEFT sectors pending.
     pub resumable: bool,
 }
 
 impl MediaInfo {
-    /// Gate G: imagen de archivo (no medio físico) ⇒ aviso, nunca bloqueo
-    /// (semántica actual de spec 003).
+    /// Gate G: a file image (not a physical medium) ⇒ notice, never a block
+    /// (spec 003 semantics).
     pub fn gate_image(&self) -> bool {
         matches!(self.objective, Objective::Image(_))
     }
 }
 
-/// ¿Hay checkpoint reanudable para esta unidad? Sin unidad conocida no hay
-/// forma de buscarlo. `total` `u64::MAX` ⇒ se valida solo el rango del
-/// checkpoint (objetivo aún no abierto o no abrible).
+/// Is there a resumable checkpoint for this unit? Without a known unit there is
+/// no way to look for one. `total` `u64::MAX` validates only the checkpoint's
+/// range (objective not opened yet, or not openable).
 fn is_resumable(unit: Option<u32>, total: u64, log_dir: &Path) -> bool {
     let Some(u) = unit else {
         return false;
@@ -159,8 +163,8 @@ fn is_resumable(unit: Option<u32>, total: u64, log_dir: &Path) -> bool {
     }
 }
 
-/// Ficha de una unidad nativa ya enumerada (no se reabre:
-/// `list_native_disks` ya la abrió en solo lectura).
+/// Sheet of a native unit already enumerated (it is not opened again:
+/// `list_native_disks` opened it in read-only mode).
 pub fn native_entry(d: &NativeDisk, log_dir: &Path) -> MediaInfo {
     MediaInfo {
         objective: Objective::Raw(d.path.clone()),
@@ -172,7 +176,7 @@ pub fn native_entry(d: &NativeDisk, log_dir: &Path) -> MediaInfo {
     }
 }
 
-/// Ficha completa de un objetivo explicito (ruta `r` del selector).
+/// Full sheet of an explicit objective (the `r` path of the selector).
 pub fn describe(obj: &Objective, unit: Option<u32>, log_dir: &Path) -> MediaInfo {
     let (sectors, media) = match obj.open(false) {
         Ok((_, src)) => (Some(src.sector_count()), src.media()),
@@ -197,9 +201,9 @@ pub fn describe(obj: &Objective, unit: Option<u32>, log_dir: &Path) -> MediaInfo
     }
 }
 
-/// Lista detectada del selector: unidades nativas accesibles + la imagen
-/// de la invocación (si `--dev`/`--raw` fijan crudo, la ficha cruda ya está
-/// en los nativos o en su `describe` aparte).
+/// Detected list for the selector: accessible native units plus the invocation's
+/// image (when `--dev`/`--raw` fix a raw target, its sheet is already among the
+/// natives or comes from its own `describe`).
 pub fn detect_list(natives: &[NativeDisk], o: &crate::CommonOpts) -> Vec<MediaInfo> {
     let mut out: Vec<MediaInfo> = natives.iter().map(|d| native_entry(d, &o.log_dir)).collect();
     if let Some(p) = &o.image {
@@ -208,23 +212,27 @@ pub fn detect_list(natives: &[NativeDisk], o: &crate::CommonOpts) -> Vec<MediaIn
     out
 }
 
-/// Fila del panel de lanzamiento: un ajuste con el valor que el motor va a
-/// usar REALMENTE, si está disponible para este objetivo y acción, y el
-/// motivo legible (jamás un ajuste apagado sin decir por qué).
-/// Las decisiones vienen del motor (`resolve_prescan`, `resolve_jobs`,
-/// `resolve_compare`, `resolve_sync`, `bulk_write_enabled`): esta capa solo
-/// las presenta, nunca duplica la regla.
+/// Row of the launch panel: a setting with the value the engine is REALLY going
+/// to use, whether it is available for this objective and action, and the
+/// legible reason (never a setting turned off without saying why).
+/// The decisions come from the engine (`resolve_prescan`, `resolve_jobs`,
+/// `resolve_compare`, `resolve_sync`, `bulk_write_enabled`): this layer only
+/// presents them, it never duplicates the rule.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OptRow {
+    /// Catalog key of the setting
     pub key: &'static str,
+    /// Value the engine will use, as text
     pub value: String,
+    /// Whether this medium and action can turn it on
     pub available: bool,
+    /// Why it is off, or why it takes that value
     pub reason: String,
 }
 
-/// Ajustes efectivos de una pasada del motor (RF-4, RF-5). `mode` es el modo
-/// que la acción resuelve (Reanudar toma el del checkpoint) y `surgical` dice
-/// si la pasada visita tramos del mapa (bisturí).
+/// Effective settings of an engine run (RF-4, RF-5). `mode` is the mode the
+/// action resolves to (Resume takes the checkpoint's) and `surgical` says
+/// whether the run walks spans of the map (scalpel).
 pub fn effective_options(
     a: Action,
     info: &MediaInfo,
@@ -367,27 +375,54 @@ pub fn effective_options(
     rows
 }
 
-/// Contexto que decide la puerta (no la acción): qué existe YA en el mundo.
+/// Context that decides the gate (not the action): what ALREADY exists out there.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct ConfirmCtx {
-    /// la imagen destino de rescue ya existe ⇒ hay que preguntar sobrescritura
+    /// The rescue destination image already exists ⇒ the overwrite question
     pub dest_exists: bool,
 }
 
-/// Lo que hay que conseguir ANTES de ejecutar una acción (flujo §2). Ninguna
-/// acción destructiva se lanza sin su puerta, y ninguna puerta se inventa.
+/// What must be settled BEFORE an action may execute (flow §2). No destructive
+/// action is launched without its gate, and no gate is invented.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Confirmation {
-    /// se ejecuta directo (no hay nada que confirmar)
+    /// Executes directly (there is nothing to confirm)
     Nothing,
-    /// hay advertencias que LEER en el panel, pero nada que teclear
+    /// Warnings to READ in the panel, nothing to type
     Warnings,
-    /// teclear la palabra (española o inglesa) antes de ejecutar
-    Word { es: &'static str, en: &'static str },
-    /// pregunta sí/no de sobrescritura del destino
+    /// Type the word (Spanish or English) before executing
+    Word {
+        /// Word the operator must type (Spanish)
+        es: &'static str,
+        /// Accepted English equivalent
+        en: &'static str,
+    },
+    /// Yes/no question about overwriting the destination
     Overwrite,
 }
 
+/// Gate a run needs before it may execute: a pure function of the action and
+/// what already exists. It is the single place where the † live: the machine
+/// asks here, the CLI checks here, and no renderer invents its own gate.
+///
+/// ```
+/// use regrow::menucore::app::Action;
+/// use regrow::menucore::model::{confirmation_required, Confirmation, ConfirmCtx};
+///
+/// // cloning a medium is gated by a word the operator types (in either language)
+/// assert_eq!(confirmation_required(Action::Clone, &ConfirmCtx::default()),
+///            Confirmation::Word { es: "COPIAR", en: "COPY" });
+///
+/// // rescue asks the overwrite question ONLY when the destination is already there
+/// assert_eq!(confirmation_required(Action::Rescue, &ConfirmCtx::default()),
+///            Confirmation::Warnings);
+/// assert_eq!(confirmation_required(Action::Rescue, &ConfirmCtx { dest_exists: true }),
+///            Confirmation::Overwrite);
+///
+/// // reading needs no gate at all
+/// assert_eq!(confirmation_required(Action::Scan, &ConfirmCtx::default()),
+///            Confirmation::Nothing);
+/// ```
 pub fn confirmation_required(a: Action, ctx: &ConfirmCtx) -> Confirmation {
     use Confirmation::*;
     match a {
