@@ -22,7 +22,7 @@ use super::model::{confirmacion_requerida, Confirmacion, ConfirmCtx, MediaInfo};
 use crate::engine::RunMode;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Modo {
+pub enum Mode {
     Simple,
     Expert,
 }
@@ -42,7 +42,7 @@ pub enum Action {
     Testwrite,  // † ESCRIBIR
     Sanitize,   // † BORRAR
     Surfmap,    // lanzamiento ligero (no pasa por EJECUCIÓN VIVA)
-    Reanudar,   // desde DISKn.state detectado
+    Resume,   // desde DISKn.state detectado
     /// MEDIO: mandato selftest de smartctl (ligero, sin escritura de datos).
     Selftest(SelftestKind),
 }
@@ -301,9 +301,9 @@ pub fn bulk_valido(n: usize) -> bool {
 #[derive(Clone, Debug)]
 pub struct AppState {
     pub screen: Screen,
-    pub modo: Modo,
-    pub objetivos: Vec<MediaInfo>,
-    pub objetivo: usize, // índice en objetivos
+    pub mode: Mode,
+    pub targets: Vec<MediaInfo>,
+    pub target: usize, // índice en objetivos
     back: Vec<Screen>,
     pub tuning: Tuning,
     pub pending: Vec<PendingRun>,
@@ -347,9 +347,9 @@ impl AppState {
     pub fn new(objetivos: Vec<MediaInfo>, pendientes: Vec<PendingRun>) -> Self {
         AppState {
             screen: Screen::Target,
-            modo: Modo::Simple,
-            objetivos,
-            objetivo: 0,
+            mode: Mode::Simple,
+            targets: objetivos,
+            target: 0,
             back: vec![Screen::HomeSimple],
             tuning: Tuning::default(),
             pending: pendientes,
@@ -371,7 +371,7 @@ impl AppState {
     }
 
     pub fn current_target(&self) -> Option<&MediaInfo> {
-        self.objetivos.get(self.objetivo)
+        self.targets.get(self.target)
     }
 
     /// Tecla sin papel en la pantalla en curso (T41): Nada + marca de aviso.
@@ -394,7 +394,7 @@ impl AppState {
     /// degradado al entrar con objetivo prefijado y al degradar cierre).
     pub fn go_home(&mut self) {
         self.back.clear();
-        self.screen = home_of(self.modo);
+        self.screen = home_of(self.mode);
     }
 
     pub fn go(&mut self, s: Screen) -> Transition {
@@ -411,7 +411,7 @@ impl AppState {
             }
             // pila vacía (defensivo): volver al menú del modo actual
             None => {
-                let home = home_of(self.modo);
+                let home = home_of(self.mode);
                 self.screen = home;
                 Transition::Go(home)
             }
@@ -637,19 +637,19 @@ impl AppState {
             match self.screen {
                 Run | Pause => return Transition::NoOp,
                 _ => {
-                    self.modo = match self.modo {
-                        Modo::Simple => Modo::Expert,
-                        Modo::Expert => Modo::Simple,
+                    self.mode = match self.mode {
+                        Mode::Simple => Mode::Expert,
+                        Mode::Expert => Mode::Simple,
                     };
                     self.confirmation = None;
-                    return self.go(home_of(self.modo));
+                    return self.go(home_of(self.mode));
                 }
             }
         }
         match self.screen {
             Target => match key {
-                Key::Num(n) if n >= 1 && n <= self.objetivos.len() => {
-                    self.objetivo = n - 1;
+                Key::Num(n) if n >= 1 && n <= self.targets.len() => {
+                    self.target = n - 1;
                     self.back()
                 }
                 Key::Char('r') => Transition::AskPath,
@@ -666,7 +666,7 @@ impl AppState {
                 Key::Num(4) => self.go(Status),
                 Key::Num(5) => self.go(Resume),
                 Key::Num(9) => {
-                    self.modo = Modo::Expert;
+                    self.mode = Mode::Expert;
                     self.go(HomeExpert)
                 }
                 Key::Num(0) => Transition::Quit,
@@ -682,7 +682,7 @@ impl AppState {
                 Key::Num(6) => self.go(Tuning),
                 Key::Num(7) => self.go(Islands),
                 Key::Num(9) => {
-                    self.modo = Modo::Simple;
+                    self.mode = Mode::Simple;
                     self.go(HomeSimple)
                 }
                 Key::Num(0) => Transition::Quit,
@@ -770,7 +770,7 @@ impl AppState {
                     self.ejecutando = None;
                     self.confirmation = None;
                     self.back.clear();
-                    self.screen = home_of(self.modo);
+                    self.screen = home_of(self.mode);
                     Transition::FinishCheckpoint
                 }
                 _ => Transition::NoOp,
@@ -827,7 +827,7 @@ impl AppState {
             Resume => match key {
                 Key::Num(n) if n >= 1 && n <= self.pending.len() => {
                     self.resume_unit = Some(self.pending[n - 1].unit);
-                    self.go(Launch(Action::Reanudar))
+                    self.go(Launch(Action::Resume))
                 }
                 Key::Esc => self.back(),
                 _ => self.invalida(key),
@@ -866,12 +866,12 @@ impl AppState {
                         // lanzamiento) queda atrás. Si el cierre se queda en la
                         // pila, Esc desde ISLOTES devuelve al mismo cierre y
                         // cierre↔islotes se persiguen sin salida al menú.
-                        self.back = vec![home_of(self.modo)];
+                        self.back = vec![home_of(self.mode)];
                         self.screen = Islands;
                         Transition::Go(Islands)
                     } else {
                         self.ejecutando = None;
-                        self.go(home_of(self.modo))
+                        self.go(home_of(self.mode))
                     }
                 }
                 _ => Transition::NoOp,
@@ -921,10 +921,10 @@ pub fn from_mouse(ev: &MouseTap, layout: &FrameLayout) -> Option<Key> {
     Some(Key::Num(digits.parse().ok()?))
 }
 
-fn home_of(m: Modo) -> Screen {
+fn home_of(m: Mode) -> Screen {
     match m {
-        Modo::Simple => Screen::HomeSimple,
-        Modo::Expert => Screen::HomeExpert,
+        Mode::Simple => Screen::HomeSimple,
+        Mode::Expert => Screen::HomeExpert,
     }
 }
 
@@ -966,12 +966,12 @@ mod tests {
     fn entrada_objetivo_y_menu_simple_sin_recordar() {
         let mut a = app();
         assert_eq!(a.screen, Screen::Target, "toda sesión abre en OBJETIVO");
-        assert_eq!(a.modo, Modo::Simple, "el modo no se recuerda: simple");
+        assert_eq!(a.mode, Mode::Simple, "el modo no se recuerda: simple");
         // `r` pide ruta explicita (desde el propio selector)
         assert_eq!(a.next(Key::Char('r')), Transition::AskPath);
         // elegir el segundo objetivo con su número y volver
         assert_eq!(a.next(Key::Num(2)), Transition::Back);
-        assert_eq!(a.objetivo, 1);
+        assert_eq!(a.target, 1);
         assert_eq!(a.current_target().unwrap().label, "fase3.img");
         assert_eq!(a.screen, Screen::HomeSimple);
         // Esc también vuelve
@@ -1034,9 +1034,9 @@ mod tests {
         let mut a = app();
         a.screen = Screen::HomeSimple;
         assert_eq!(a.next(Key::Num(9)), Transition::Go(Screen::HomeExpert));
-        assert_eq!(a.modo, Modo::Expert);
+        assert_eq!(a.mode, Mode::Expert);
         assert_eq!(a.next(Key::Char('e')), Transition::Go(Screen::HomeSimple));
-        assert_eq!(a.modo, Modo::Simple);
+        assert_eq!(a.mode, Mode::Simple);
         // 0 sale desde ambas casas; q también
         assert_eq!(a.next(Key::Num(0)), Transition::Quit);
         let mut b = app();
@@ -1292,9 +1292,9 @@ mod tests {
         );
         a.screen = Screen::HomeSimple;
         assert_eq!(a.next(Key::Num(5)), Transition::Go(Screen::Resume));
-        assert_eq!(a.next(Key::Num(1)), Transition::Go(Screen::Launch(Action::Reanudar)));
+        assert_eq!(a.next(Key::Num(1)), Transition::Go(Screen::Launch(Action::Resume)));
         assert_eq!(a.resume_unit, Some(9), "la pasada a reanudar queda fijada");
-        assert_eq!(a.next(Key::Enter), Transition::Execute(Action::Reanudar));
+        assert_eq!(a.next(Key::Enter), Transition::Execute(Action::Resume));
     }
 
     #[test]
@@ -1560,7 +1560,7 @@ mod tests {
         // al MENÚ: si el cierre se queda en la pila, Esc reabre el mismo cierre
         // y cierre↔islotes se persiguen sin salida (destapado en el smoke PTY).
         let mut a = app();
-        a.modo = Modo::Expert;
+        a.mode = Mode::Expert;
         a.screen = Screen::Run;
         a.finish_run(true);
         assert_eq!(a.next(Key::Enter), Transition::Go(Screen::Islands));
@@ -1710,7 +1710,7 @@ mod tests {
         assert_eq!(from_mouse(&tap(4), &l), None);
         let mut a = app();
         assert_eq!(a.next(from_mouse(&tap(3), &l).unwrap()), Transition::Back);
-        assert_eq!(a.objetivo, 1);
+        assert_eq!(a.target, 1);
 
         // Lanzamiento: sin filas numeradas; el click no inventa ejecuciones
         let launch = [
@@ -1763,7 +1763,7 @@ mod tests {
             Action::Scan,
             Action::Repair,
             Action::Refresh,
-            Action::Reanudar,
+            Action::Resume,
             Action::Recover,
             Action::Prescan,
             Action::Speedtest,

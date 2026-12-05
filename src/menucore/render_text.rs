@@ -405,7 +405,7 @@ pub fn action_label(a: Action) -> String {
         Action::Testwrite => textos::t("rt_act_battery"),
         Action::Sanitize => textos::t("rt_act_sanitize"),
         Action::Surfmap => textos::t("rt_act_surfmap"),
-        Action::Reanudar => textos::t("rt_act_resume"),
+        Action::Resume => textos::t("rt_act_resume"),
         Action::Selftest(_) => textos::t("rt_act_selftest"),
     }
 }
@@ -419,7 +419,7 @@ pub fn mode_of_action(a: Action, cp: Option<&Checkpoint>) -> Option<RunMode> {
         Action::Refresh => Some(RunMode::Refresh),
         Action::Regenerate => Some(RunMode::Regenerate),
         Action::Testwrite => Some(RunMode::TestWrite),
-        Action::Reanudar => Some(cp?.mode),
+        Action::Resume => Some(cp?.mode),
         _ => None,
     }
 }
@@ -565,7 +565,7 @@ pub fn launch_lines(
             v.push(textos::t("rt_rec_manifest"));
             v.push(textos::t("rt_rec_never"));
         }
-        Action::Reanudar => {
+        Action::Resume => {
             if let Some(cp) = &ctx.pending {
                 v.push(String::new());
                 v.push(textos::tf("rt_resuming", &[&(resume_note(cp))]));
@@ -690,7 +690,7 @@ fn run_pipeline(
     let ventana = intencion.window;
     let reprogramar = intencion.reprogramar;
     // Reanudar: el checkpoint manda (unidad y modo).
-    let cp = if action == Action::Reanudar {
+    let cp = if action == Action::Resume {
         let unit = o.id;
         match load_pending(&o.log_dir, unit) {
             Ok(Some(cp)) => Some(cp),
@@ -746,7 +746,7 @@ fn run_pipeline(
     let mut reanudar_tramos = false;
     let mut ventana_agotada = false;
     let cp_oferta: Option<Checkpoint> = match action {
-        Action::Reanudar => cp.clone(),
+        Action::Resume => cp.clone(),
         _ => ctx.pending.clone(),
     };
     if let Some(cp) = cp_oferta {
@@ -782,7 +782,7 @@ fn run_pipeline(
             }
         } else if let Some(plan) = resume_plan(&cp, mode, ctx.total as u64) {
             println_safe!("{}", textos::tf("rt_pass_label", &[&(resume_note(&cp))]));
-            let reanudar = if action == Action::Reanudar {
+            let reanudar = if action == Action::Resume {
                 true // el usuario ya eligió reanudar
             } else {
                 match ask(io, &textos::t("rt_resume_q")) {
@@ -1544,8 +1544,8 @@ pub fn group_lines(g: Group) -> Vec<String> {
 
 pub fn objetivo_lines(state: &AppState) -> Vec<String> {
     let mut v = vec![textos::t("obj_title")];
-    for (i, m) in state.objetivos.iter().enumerate() {
-        let sel = if i == state.objetivo { "▶ " } else { "  " };
+    for (i, m) in state.targets.iter().enumerate() {
+        let sel = if i == state.target { "▶ " } else { "  " };
         let gate = if m.gate_image() { textos::t("obj_gate") } else { String::new() };
         let resume = if m.resumable { textos::t("obj_resumable") } else { String::new() };
         v.push(format!(
@@ -2099,10 +2099,10 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
     } else if view.viva() {
         // Bootstrap vivo: el frame OBJETIVO es EL selector. El ctx solo se abre
         // tras la elección — antes no hay unidad que abrir.
-        state.objetivos = model::detect_list(&list_native_disks(), &o);
+        state.targets = model::detect_list(&list_native_disks(), &o);
         loop {
             let mut lines = objetivo_lines(&state);
-            if state.objetivos.is_empty() {
+            if state.targets.is_empty() {
                 lines.insert(1, textos::t("rt_no_native"));
             }
             view.show_screen(&textos::t("scr_objetivo"), &lines);
@@ -2123,8 +2123,8 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                             }
                             match model::parse_objective(&line) {
                                 Some(t) => {
-                                    state.objetivos.push(model::describe(&t, Some(o.id), &o.log_dir));
-                                    state.objetivo = state.objetivos.len() - 1;
+                                    state.targets.push(model::describe(&t, Some(o.id), &o.log_dir));
+                                    state.target = state.targets.len() - 1;
                                     break;
                                 }
                                 None => println_safe!("{}", textos::tf("rt_bad_unit", &[&(line)])),
@@ -2133,15 +2133,15 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                         None => return ExitCode::SUCCESS,
                     }
                 }
-                Key::Num(n) if n >= 1 && n <= state.objetivos.len() => {
-                    state.objetivo = n - 1;
+                Key::Num(n) if n >= 1 && n <= state.targets.len() => {
+                    state.target = n - 1;
                     break;
                 }
                 _ => {}
             }
         }
         desde_selector = true;
-        let sel = state.objetivos[state.objetivo].objective.clone();
+        let sel = state.targets[state.target].objective.clone();
         view.with_plain(&mut |_v| ctx_res = Some(open_ctx(&mut o, &sel)));
     } else {
         let mut salir = false;
@@ -2192,11 +2192,11 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
         None => return ExitCode::SUCCESS, // EOF sin objetivo
     };
 
-    state.objetivos = objetivos_for(&o, &ctx);
+    state.targets = objetivos_for(&o, &ctx);
     // Sincronización única (T28): lo elegido —bootstrap o selector plano— o lo
     // traído por argumentos es el objetivo activo y es el que va marcado con ▶.
-    if let Some(i) = state.objetivos.iter().position(|m| m.objective == ctx.target) {
-        state.objetivo = i;
+    if let Some(i) = state.targets.iter().position(|m| m.objective == ctx.target) {
+        state.target = i;
     }
     if model::from_opts(o0).is_some() || desde_selector {
         // Objetivo ya fijado: entrada directa al menú; OBJETIVO queda 'o'.
@@ -2225,7 +2225,7 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
         }
         match state.screen {
             Screen::Target => {
-                state.objetivos = objetivos_for(&o, &ctx);
+                state.targets = objetivos_for(&o, &ctx);
                 let lines = objetivo_lines(&state);
                 view.show_screen(&textos::t("scr_objetivo"), &lines);
                 let key = match io.read_key(&textos::t("rt_choose_r")) {
@@ -2250,13 +2250,13 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                     }
                     continue;
                 }
-                let before = state.objetivo;
+                let before = state.target;
                 let tr = state.next(key);
                 if matches!(tr, Transition::Quit) {
                     return ExitCode::SUCCESS;
                 }
-                if matches!(tr, Transition::Back) && state.objetivo != before {
-                    let sel = state.objetivos[state.objetivo].objective.clone();
+                if matches!(tr, Transition::Back) && state.target != before {
+                    let sel = state.targets[state.target].objective.clone();
                     view.with_plain(&mut |_v| try_change_target(&mut o, &mut ctx, sel.clone()));
                 }
             }
@@ -2352,7 +2352,7 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                 if matches!(tr, Transition::Quit) {
                     return ExitCode::SUCCESS;
                 }
-                if matches!(tr, Transition::Go(Screen::Launch(Action::Reanudar))) {
+                if matches!(tr, Transition::Go(Screen::Launch(Action::Resume))) {
                     // cambiar de unidad si el checkpoint es de otra
                     if let Some(u) = state.resume_unit {
                         if u != o.id {
@@ -3212,7 +3212,7 @@ mod tests {
             stats: Default::default(),
             unit: 1,
         };
-        assert_eq!(mode_of_action(Action::Reanudar, Some(&cp)), Some(RunMode::Refresh));
+        assert_eq!(mode_of_action(Action::Resume, Some(&cp)), Some(RunMode::Refresh));
     }
 
     #[test]
