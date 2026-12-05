@@ -1,13 +1,13 @@
-//! Panel de ejecución viva (spec 006): el motor de siempre corre en un hilo
-//! propio y el hilo de la interfaz pinta desde sus ticks. El puente
-//! (`crate::PanelBridge`) es la única unión: entrega el progreso y las líneas
-//! de texto que la pasada ya producía, y la cancelación usa la misma puerta
-//! que el ESC del panel de CLI (el hook `ui` devuelve `false` ⇒ el motor
-//! aborta y su llamada final de `progress` escribe el checkpoint).
+//! Live execution panel (spec 006): the usual engine runs on its own thread and
+//! the interface thread paints from its ticks. The bridge (`crate::PanelBridge`)
+//! is the only joint: it delivers the progress and the text lines the run was
+//! already producing, and cancellation uses the same door as the CLI panel's ESC
+//! (the `ui` hook returns `false` ⇒ the engine aborts and its final `progress`
+//! call writes the checkpoint).
 //!
-//! Nada de esto toca el motor: el render nunca bloquea a la pasada (el hook
-//! envía y sigue), y el texto de la pasada se imprime tal cual al bajar de la
-//! pantalla alternativa, con el terminal ya restaurado.
+//! None of this touches the engine: the render never blocks the run (the hook
+//! posts and goes on), and the run's text is printed as is when dropping out of
+//! the alternate screen, with the terminal already restored.
 
 use std::io::Write;
 use std::process::ExitCode;
@@ -30,16 +30,19 @@ use crate::{
 
 use super::layout;
 
-/// Estado visible del panel: lo último que dijo la pasada.
+/// Visible state of the panel: the last thing the run said.
 #[derive(Clone, Debug, Default)]
 pub struct PanelState {
+    /// The last tick the run sent (None until the engine speaks)
     pub tick: Option<PanelTick>,
+    /// Text lines the run already produced, waiting to be painted
     pub notes: Vec<String>,
+    /// The stop door was used: the run will abort with its checkpoint
     pub cancelled: bool,
 }
 
-/// Barra de avance a `ancho` columnas, medida sobre el mapa del motor
-/// (las celdas pintadas sobre el total). Sin tick todavía: barra vacía.
+/// Advance bar `ancho` columns wide, measured on the engine map (the painted
+/// cells over the total). With no tick yet: an empty bar.
 pub fn cell_bar(cells: Option<&[Cell; GRID_CELLS]>, ancho: usize) -> String {
     let (pintadas, total) = match cells {
         Some(c) => (
@@ -56,10 +59,10 @@ pub fn cell_bar(cells: Option<&[Cell; GRID_CELLS]>, ancho: usize) -> String {
     s
 }
 
-/// Barra de avance de la pasada, con la MISMA medida que la línea de estado de
-/// la CLI: sectores recorridos sobre el rango real de la pasada. El mapa del
-/// motor solo pinta hallazgos (en reparar/regenerar un medio sano no pinta
-/// nada), así que la barra de avance no puede salir de él.
+/// The run's advance bar, measured with the SAME measure as the CLI's status
+/// line: sectors walked over the run's real range. The engine map only paints
+/// findings (repairing/regenerating a healthy medium paints nothing), so the
+/// advance bar cannot come from it.
 pub fn progress_bar(done: u64, total: u64, ancho: usize) -> String {
     // u128 en la multiplicación: el avance nunca se pasa del ancho por mucho
     // que el rango sea enorme (y sin desbordar).
@@ -75,33 +78,33 @@ pub fn progress_bar(done: u64, total: u64, ancho: usize) -> String {
     s
 }
 
-/// Pie del panel: lo que las teclas hacen aquí, dicho con la garantía real
-/// (el checkpoint lo escribe el motor al abortar, no el panel).
+/// Panel footer: what the keys do here, said with the real guarantee (the
+/// checkpoint is written by the engine on abort, not by the panel).
 pub fn panel_footer() -> String {
     textos::t("rp_pie_panel")
 }
 
-/// Pie del overlay de pausa (mockup PAUSA DURANTE PASADA).
+/// Footer of the pause overlay (PAUSE DURING RUN mockup).
 pub fn pause_footer() -> String {
     textos::t("rp_pie_pausa")
 }
 
-/// Pie de las estadísticas vistas desde la pausa: decir lo que NO hacen
-/// (abortar la pasada) es tan importante como decir lo que hacen.
+/// Footer of the statistics seen from the pause: saying what they do NOT do
+/// (abort the run) is as important as saying what they do.
 pub fn stats_footer() -> String {
     textos::t("rp_pie_estadisticas")
 }
 
-/// Las cinco opciones de la pausa, en el orden del mockup normativo. El motor
-/// siempre escribe su checkpoint al abortar; lo que la opción elige es adónde
-/// vuelve el menú.
+/// The pause's five options, in the order of the normative mockup. The engine
+/// always writes its checkpoint on abort; what the option chooses is where the
+/// menu goes back to.
 pub fn pause_options() -> Vec<String> {
     ["rp_opt1", "rp_opt2", "rp_opt3", "rp_opt4", "rp_opt5"].iter().map(|k| textos::t(k)).collect()
 }
 
-/// Cabecera + avance + contadores: la medida del motor hasta ahora. La usan el
-/// panel, la pausa y las estadísticas, así que pausar no puede decir un número
-/// distinto del que decía mientras la pasada corría.
+/// Header + advance + counters: the engine's measure so far. The panel, the
+/// pause and the statistics use it, so pausing cannot state a number different
+/// from the one it stated while the run was going.
 fn progress_lines(
     est: &PanelState,
     cabecera: &str,
@@ -164,9 +167,9 @@ fn progress_lines(
     v
 }
 
-/// Si lo ya compuesto no cabe junto con lo reservado, se sueltan filas DESDE EL
-/// FINAL (los contadores, nunca el progreso ni el menú) y se dice cuántas se
-/// perdieron: el recorte nunca es silencioso.
+/// If what is already composed does not fit together with what is reserved,
+/// rows are released FROM THE END (the counters, never the progress nor the
+/// menu) and it says how many were lost: the trim is never silent.
 fn clamp_rows(v: &mut Vec<String>, cuerpo: usize, usable: usize, reservado: usize) {
     let filas = |v: &[String]| v.iter().map(|l| layout::wrapped_rows(l, usable)).sum::<usize>();
     let mut perdidas = 0usize;
@@ -183,14 +186,13 @@ fn clamp_rows(v: &mut Vec<String>, cuerpo: usize, usable: usize, reservado: usiz
     }
 }
 
-/// Filas del panel: avance real de la pasada (sector, barra y ETA medidos sobre
-/// el rango de la pasada, como la línea de estado de la CLI), el mapa del motor
-/// cuando tiene hallazgos, los contadores y el final del texto de la pasada.
-/// `cuerpo`/`usable` son las filas y columnas REALES del cuerpo del frame: las
-/// filas se componen para CABER (el pie y el aviso de lo que queda fuera están
-/// reservados contando sus filas envueltas, no "una por línea"), así que el
-/// frame nunca se ve obligado a sacrificarlas. Las líneas del motor NO se
-/// resumen ni se reescriben: se muestran tal cual.
+/// Panel rows: the run's real advance (sector, bar and ETA measured over the
+/// run's range, like the CLI's status line), the engine map when it has findings,
+/// the counters and the end of the run's text. `cuerpo`/`usable` are the REAL
+/// rows and columns of the frame body: the rows are composed to FIT (the footer
+/// and the notice of what stays out are reserved counting their wrapped rows, not
+/// "one per line"), so the frame is never forced to sacrifice them. Engine lines
+/// are NOT summarized nor rewritten: they are shown as is.
 pub fn panel_lines(
     est: &PanelState,
     objetivo: &str,
@@ -239,9 +241,9 @@ pub fn panel_lines(
     v
 }
 
-/// Overlay de pausa (mockup PAUSA DURANTE PASADA): el mismo progreso que el
-/// panel, congelado, y las cinco opciones. El progreso NO desaparece al pausar:
-/// decirlo es lo que permite decidir con datos.
+/// Pause overlay (PAUSE DURING RUN mockup): the same progress as the panel,
+/// frozen, and the five options. Progress does NOT disappear when pausing: saying
+/// so is what makes it possible to decide with data.
 pub fn pause_lines(
     est: &PanelState,
     objetivo: &str,
@@ -262,8 +264,8 @@ pub fn pause_lines(
     v
 }
 
-/// Estadísticas de la pasada (opción 2 de la pausa): solo lo que el motor midió.
-/// Se ven con la pasada en pausa, sin abortarla ni reescribir nada.
+/// Run statistics (pause option 2): only what the engine measured. They are seen
+/// with the run paused, without aborting it nor rewriting anything.
 pub fn stats_lines(est: &PanelState, cuerpo: usize, usable: usize, rango: (u32, u32)) -> Vec<String> {
     let mut v = vec![textos::t("rp_stats_title")];
     match &est.tick {
@@ -298,8 +300,8 @@ pub fn stats_lines(est: &PanelState, cuerpo: usize, usable: usize, rango: (u32, 
     v
 }
 
-/// Filas de resumen para el cierre: los contadores con los que el motor cerró
-/// la pasada (los MISMOS que usó su resumen impreso), sin reinterpretarlos.
+/// Summary rows for the closure: the counters the engine closed the run with
+/// (the SAME ones its printed summary used), without reinterpreting them.
 pub fn summary_lines(fin: &PanelFin) -> Vec<String> {
     let s = &fin.totals;
     let mut v = vec![textos::tf("rp_fin_inspected", &[&(s.scanned), &(s.bad + s.recovered), &(s.recovered)])];
@@ -322,16 +324,16 @@ pub fn summary_lines(fin: &PanelFin) -> Vec<String> {
     v
 }
 
-/// Qué se está mostrando mientras la pasada vive.
+/// What is being shown while the run lives.
 enum PanelView {
     Running,
     Paused,
     Stats,
 }
 
-/// Detener la pasada desde cualquier vista: la MISMA puerta que el ESC del panel
-/// de CLI. Si el hook está dormido en la pausa hay que soltarlo primero, o no
-/// vería la cancelación (y el checkpoint lo escribe el motor al abortar, no el
+/// Stop the run from any view: the SAME door as the CLI panel's ESC. If the hook
+/// is asleep in the pause it must be released first, or it would not see the
+/// cancellation (and the checkpoint is written by the engine on abort, not by the
 /// panel).
 fn stop(
     est: &mut PanelState,
@@ -348,16 +350,16 @@ fn stop(
     cancel.store(true, Ordering::SeqCst);
 }
 
-/// Conduce la pasada con panel. `rango` es el tramo real que el motor va a
-/// recorrer (lo que el CLI usa para su % y su ETA).
-/// T32: reloj de trabajo del panel = tiempo de pared menos todo lo pasado en
-/// PAUSA (lo cerrado en `pausado`, lo en curso en `pausa_activa`). Mientras el
-/// motor está idle, `elapsed` y la ETA se congelan con el progreso.
+/// T32: panel work clock = wall time minus everything spent in PAUSE (what was
+/// closed in `pausado`, what is in progress in `pausa_activa`). While the engine
+/// is idle, `elapsed` and the ETA freeze along with the progress.
 pub fn engine_clock(el: Duration, pausado: Duration, pausa_activa: Option<Instant>) -> Duration {
     let viva = pausa_activa.map(|p| p.elapsed()).unwrap_or_default();
     el.saturating_sub(pausado.saturating_add(viva))
 }
 
+/// Conducts a run with the panel. `rango` is the real stretch the engine is
+/// going to walk (what the CLI uses for its % and its ETA).
 pub fn run_pass(
     job: Box<dyn FnOnce() -> ExitCode + Send>,
     objetivo: &str,
@@ -578,8 +580,8 @@ pub fn run_pass(
     }
 }
 
-/// Pinta el frame completo. La barra y el pie son FILAS del frame (como en el
-/// mockup normativo), así que nunca pisan el borde ni la fila del prompt.
+/// Paints the complete frame. The bar and the footer are ROWS of the frame (as
+/// in the normative mockup), so they never step on the border nor the prompt row.
 fn pinta(frame: &[String], h: u16) {
     use crossterm::cursor::MoveTo;
     use crossterm::terminal::{Clear, ClearType};
@@ -594,10 +596,10 @@ fn pinta(frame: &[String], h: u16) {
     let _ = out.flush();
 }
 
-/// T35 (RF-12): el panel mide la puerta viva en cada refresco. Con tamaño vivo
-/// pinta el frame (y recupera el panel si había degradación caliente); bajo el
-/// mínimo baja limpio a plano SIN restos y el avance queda visible con la
-/// semántica de la barra de 0.7.0.
+/// T35 (RF-12): the panel measures the live door on every refresh. With live size
+/// it paints the frame (and recovers the panel if there was hot degradation);
+/// below the minimum it drops clean to plain WITHOUT leftovers and the advance
+/// stays visible with the semantics of the 0.7.0 bar.
 fn paint_or_degrade(
     pantalla: (&str, &[String]),
     w: u16,

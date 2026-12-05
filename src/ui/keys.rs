@@ -1,14 +1,14 @@
-//! Tecla normalizada desde eventos de crossterm (spec 006, RF-1/RF-3).
-//! Cada evento de teclado se traduce a la MISMA `Key` que produce el
-//! renderer de texto; el ratón llega en T8 (`from_mouse`). Ningún flujo
-//! requiere ratón: esto es el puente teclado→máquina.
+//! Normalized key from crossterm events (spec 006, RF-1/RF-3).
+//! Every keyboard event translates into the SAME `Key` the text renderer
+//! produces; the mouse arrives in T8 (`from_mouse`). No flow requires a mouse:
+//! this is the keyboard→machine bridge.
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 use crate::menucore::app::Key;
 
-/// Evento de terminal → tecla de la máquina. None = ignorar (mouse hasta
-/// T8, teclas sin papel en el menú, repeticiones y liberaciones).
+/// Terminal event → machine key. None = ignore (mouse until T8, keys with no
+/// role in the menu, repeats and releases).
 pub fn key_from_event(ev: &Event) -> Option<Key> {
     if let Event::Key(k) = ev {
         if k.kind == KeyEventKind::Press {
@@ -18,8 +18,8 @@ pub fn key_from_event(ev: &Event) -> Option<Key> {
     None
 }
 
-/// Tecla física → tecla de la máquina (Ctrl+C equivale a `q`: salir con
-/// checkpoint garantizado por el contrato de la app).
+/// Physical key → machine key (Ctrl+C equals `q`: leave with the checkpoint the
+/// app's contract guarantees).
 pub fn key_from_key_event(k: &KeyEvent) -> Option<Key> {
     if k.modifiers.contains(KeyModifiers::CONTROL) {
         // Ctrl+C: la salida honesta por la puerta de siempre (Salir ⇒
@@ -45,13 +45,13 @@ pub fn key_from_key_event(k: &KeyEvent) -> Option<Key> {
     }
 }
 
-/// Combo cocido por el terminal: si «Esc + tecla» llegaron juntos mientras la
-/// interfaz redibujaba, crossterm los cocina en UN solo evento ALT (ESC+1 →
-/// Alt+1). En regrow ningún Acorde Alt tiene papel de menú, así que el único
-/// sentido posible es el que el operador realmente pulsó: primero Esc, luego
-/// la tecla. La máquina los separa en dos teclas (campo A2 / smoke `el_visor`:
-/// sin separar, la Esc de navegación se tragaba entera y el menú se quedaba
-/// clavado redibujando el mismo grupo). None = combo sin papel (p. ej. Alt+↑).
+/// Combo cooked by the terminal: if "Esc + key" arrived together while the
+/// interface was repainting, crossterm cooks them into ONE ALT event (ESC+1 →
+/// Alt+1). In regrow no Alt chord has a menu role, so the only possible meaning
+/// is what the operator actually pressed: first Esc, then the key. The machine
+/// separates them into two keys (field A2 / smoke `el_visor`: without separating,
+/// the navigation Esc was swallowed whole and the menu stayed stuck repainting
+/// the same group). None = a combo with no role (e.g. Alt+↑).
 pub fn split_alt_combo(k: &KeyEvent) -> Option<(Key, Key)> {
     if !k.modifiers.contains(KeyModifiers::ALT) || k.modifiers.contains(KeyModifiers::CONTROL) {
         return None;

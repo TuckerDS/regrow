@@ -1,12 +1,12 @@
-//! Vista viva (feature `ui`): pantalla alternativa + raw mode, consumiendo
-//! el bucle de sesión compartido de `menucore::render_text` a través de los
-//! rasgos `KeyIO` (eventos crossterm → Key) y `View` (frames de `layout`).
+//! Live view (feature `ui`): alternate screen + raw mode, consuming the shared
+//! session loop of `menucore::render_text` through the `KeyIO` (crossterm
+//! events → Key) and `View` (`layout`'s frames) traits.
 //!
-//! Regla de honestidad (RNF-1/RNF-4): lo que es salida del motor o listado
-//! largo (pasadas, estadísticas, fs) se imprime BAJANDO de la pantalla
-//! alternativa con raw mode apagado: ahí la barra de estado `\r`, la
-//! gramática y el Ctrl+C con checkpoint son exactamente los de 0.7.0. El
-//! panel vivo de progreso con hilo llega en T12/T13.
+//! Honesty rule (RNF-1/RNF-4): whatever is engine output or a long listing
+//! (runs, statistics, fs) is printed DROPPING OUT of the alternate screen with
+//! raw mode off: there the `\r` status bar, the grammar and the Ctrl+C with
+//! checkpoint are exactly those of 0.7.0. The live progress panel with a thread
+//! arrives in T12/T13.
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -27,9 +27,9 @@ use crossterm::{execute, queue};
 
 use crate::ui::watch::{self, Pump};
 
-/// Cadencia de la espera viva con la vigía (T31, RF-13): el paso de bombeo
-/// del lazo de lectura. Una tecla despierta el poll del fd al instante; la
-/// cadencia solo acota cuánto espera antes de decir «quieto, sigo esperando».
+/// Cadence of the live wait with the watch (T31, RF-13): the pumping step of
+/// the read loop. A key wakes the fd's poll at once; the cadence only bounds how
+/// long it waits before saying "quiet, I keep waiting".
 const READ_CADENCE: Duration = Duration::from_millis(100);
 
 use crate::menucore::app::{from_mouse, RunReport, FrameLayout, Key, MouseTap};
@@ -40,26 +40,27 @@ use super::keys::{key_from_event, split_alt_combo};
 use super::layout;
 use super::runpanel;
 
-/// Hay una sección «plana» en curso (fuera de la pantalla alternativa):
-/// los prompts se leen entonces por stdin cocido, como en 0.7.0.
+/// A "plain" section is in progress (outside the alternate screen): prompts are
+/// then read through cooked stdin, as in 0.7.0.
 static PLAIN: AtomicBool = AtomicBool::new(false);
 
-/// La vista está DEGRADADA por tamaño (bajo el mínimo vivo, RF-12). Distingue
-/// un plano caliente de una sección `with_plain`: la sección plana sube al
-/// terminar; la degradada solo sube cuando vuelve el tamaño mínimo.
+/// The view is DEGRADED by size (below the live minimum, RF-12). It tells apart
+/// a hot plain from a `with_plain` section: the plain section goes back up when
+/// it ends; the degraded one only goes back up when the minimum size returns.
 static DEGRADED: AtomicBool = AtomicBool::new(false);
 
-/// El aviso de degradación (RF-2) se dice UNA vez por sesión, no por resize.
+/// The degradation notice (RF-2) is said ONCE per session, not per resize.
 static DEGRADE_SHOWN: AtomicBool = AtomicBool::new(false);
 
+/// Is the session degraded by size (the hot path below the live minimum)?
 pub fn degraded() -> bool {
     DEGRADED.load(Ordering::SeqCst)
 }
 
-/// T35 (RF-12): bajada caliente por debajo del mínimo vivo. Mismo ritual que
-/// el guard (ratón → alt-screen → raw mode, en ese orden) para que no queden
-/// restos, con el aviso de RF-2; la sesión queda con la semántica de terminal
-/// de 0.7.0 (línea canonical, Ctrl+C con checkpoint intacto).
+/// T35 (RF-12): hot drop below the live minimum. Same ritual as the guard (mouse
+/// → alt-screen → raw mode, in that order) so nothing is left behind, with the
+/// RF-2 notice; the session keeps the 0.7.0 terminal semantics (canonical line,
+/// Ctrl+C with checkpoint intact).
 pub(crate) fn bajar_a_plano_hot() {
     let _ = mouse_press_off(&mut io::stdout());
     let _ = execute!(io::stdout(), LeaveAlternateScreen);
@@ -72,8 +73,8 @@ pub(crate) fn bajar_a_plano_hot() {
     }
 }
 
-/// T35 (RF-12): recuperación al volver el tamaño mínimo — subir a la pantalla
-/// viva (espejo del guard::enter). Quien llama repinta acto seguido.
+/// T35 (RF-12): recovery once the minimum size returns — climb back to the live
+/// screen (mirror of guard::enter). The caller repaints right after.
 pub(crate) fn go_live() {
     let _ = watch::raw_on();
     let _ = execute!(io::stdout(), EnterAlternateScreen);
@@ -83,15 +84,18 @@ pub(crate) fn go_live() {
     DEGRADED.store(false, Ordering::SeqCst);
 }
 
-/// Latch del smoke PTY (T27): cuenta trazos emitidos. Solo existe en builds
-/// de debug; en release el disparador no se compila.
+/// PTY-smoke latch (T27): counts emitted strokes. It only exists in debug
+/// builds; in release the trigger is not compiled.
 #[cfg(debug_assertions)]
 static TRAZOS: AtomicUsize = AtomicUsize::new(0);
 
+/// Is the session right now on the plain (non alternate) screen?
 pub fn plain() -> bool {
     PLAIN.load(Ordering::SeqCst)
 }
 
+/// Entry point of the live menu: the relay before anything, then the shared
+/// session loop driven by the live reader and painter.
 pub fn run(o: &CommonOpts) -> ExitCode {
     // T31 (RF-13): el relevo antes que nada — crossterm jamás debe ver el fd
     // real; así una terminal caída no puede dejarlo girando sobre él.
@@ -100,12 +104,16 @@ pub fn run(o: &CommonOpts) -> ExitCode {
     crate::menucore::render_text::run_with(&mut s.keys, &mut s.screen, o)
 }
 
+/// The live renderer: key reader and screen painter, sharing the layout of the
+/// last frame.
 pub struct Live {
     keys: KeyReader,
     screen: ScreenPainter,
 }
 
 impl Live {
+    /// Builds the pair; the click≡key parity needs the layout, so both parts
+    /// share it.
     pub fn new() -> Self {
         // el painter publica el layout del último frame; el lector de
         // teclas lo consulta para la paridad click≡tecla (RF-3)
@@ -122,10 +130,10 @@ impl Live {
 
 struct KeyReader {
     layout: Rc<RefCell<FrameLayout>>,
-    /// Teclas separadas de un combo ALT cocido (Esc+tecla) aún no consumidas.
+    /// Keys split from a cooked ALT combo (Esc+key) that are not consumed yet.
     pending_keys: VecDeque<Key>,
-    /// La última tecla devuelta vino de un click (T43): un click ya trae el
-    /// número completo de su fila y no abre la fila numérica.
+    /// The last key returned came from a click (T43): a click already brings the
+    /// full number of its row and does not open the numeric row.
     last_click: bool,
 }
 
@@ -138,9 +146,9 @@ impl KeyReader {
         }
     }
 
-    /// Lee una tecla de menú en pantalla alternativa. Bloquea hasta que
-    /// llega una tecla con papel (un timeout de poll jamás cierra la
-    /// sesión: eso solo lo hace el cierre real del terminal).
+    /// Reads a menu key on the alternate screen. Blocks until a key with a role
+    /// arrives (a poll timeout never closes the session: only the terminal's real
+    /// close does that).
     fn read_key_live(&mut self, prompt: &str) -> Option<Key> {
         if let Some(k) = self.pending_keys.pop_front() {
             self.last_click = false;
@@ -191,9 +199,9 @@ impl KeyReader {
         }
     }
 
-    /// Línea editable en pantalla alternativa: Enter cierra, Esc cancela
-    /// (devuelve la señal "esc", que todas las puertas interpretan como
-    /// declinación), Ctrl+C cancela igual.
+    /// Editable line on the alternate screen: Enter closes, Esc cancels (it
+    /// returns the "esc" signal, which every gate reads as a refusal), Ctrl+C
+    /// cancels the same way.
     fn ask_line_live(&mut self, prompt: &str, inicial: &str) -> Option<String> {
         // `inicial` llega a la fila ya escrita (T43: el dígito que el
         // operador tecleó antes de pasar a la fila numérica).
@@ -236,7 +244,7 @@ impl KeyReader {
         }
     }
 
-    /// Dibuja el prompt en la fila reservada bajo el frame.
+    /// Draws the prompt on the row reserved under the frame.
     fn draw_prompt(&mut self, prompt: &str, buf: &str) -> Option<()> {
         let (_, h) = watch::size().ok()?;
         let mut out = io::stdout();
@@ -246,13 +254,13 @@ impl KeyReader {
         Some(())
     }
 
-    /// Sección plana: lectura por línea cocida, igual que el renderer de
-    /// texto (la usan las estadísticas y las preguntas dentro de `with_plain`).
-    /// Viaja por los mismos eventos crossterm que la pantalla viva (campo A2
-    /// 2026-12-03): con el terminal cocido la línea llega entera al Enter y el
-    /// eco lo hace el tty; un lector distinto (BufReader sobre el fd) competía
-    /// por los bytes con crossterm y cocía Enter de regalo — la pregunta del
-    /// sector se colgaba esperando una tecla que ya había sido tragada.
+    /// Plain section: cooked line reading, same as the text renderer (statistics
+    /// and the questions inside `with_plain` use it). It travels through the same
+    /// crossterm events as the live screen (field A2 2026-12-03): with the
+    /// terminal cooked, the line arrives whole at Enter and the tty does the echo;
+    /// a different reader (BufReader over the fd) competed with crossterm for the
+    /// bytes and cooked a free Enter — the sector question hung waiting for a key
+    /// that had already been swallowed.
     fn read_line_plain(&mut self, prompt: &str) -> Option<String> {
         let _ = write!(io::stdout(), "{}", prompt_gap(prompt));
         let _ = io::stdout().flush();
@@ -333,9 +341,9 @@ impl KeyIO for KeyReader {
 
 struct ScreenPainter {
     layout: Rc<RefCell<FrameLayout>>,
-    /// nota pendiente (T41): el tropiezo se dice DENTRO del siguiente frame —
-    /// esta misma función repinta con `Clear(All)` y borraría cualquier
-    /// impresión suelta (el silencio que el campo C volvió defecto)
+    /// pending note (T41): the stumble is said INSIDE the next frame — this very
+    /// function repaints with `Clear(All)` and would erase any loose print (the
+    /// silence field C turned into a defect)
     notice: RefCell<Option<String>>,
 }
 
@@ -361,8 +369,8 @@ impl View for ScreenPainter {
         }
         Some(filas)
     }
-    /// T41: en la interfaz viva la nota se retiene y viaja en el cuerpo del
-    /// siguiente frame; el renderer de texto la imprime tal cual (default).
+    /// T41: on the live interface the note is held back and travels inside the
+    /// body of the next frame; the text renderer prints it as is (default).
     fn nota(&mut self, text: &str) {
         *self.notice.borrow_mut() = Some(text.to_string());
     }
@@ -427,11 +435,11 @@ impl View for ScreenPainter {
         let _ = out.flush();
     }
 
-    /// Sección plana: baja de la pantalla alternativa CON raw mode apagado, de
-    /// modo que la barra `\r`, la gramática y el Ctrl+C (checkpoint) se
-    /// comportan exactamente como en 0.7.0; luego sube. El tracking de ratón
-    /// se suelta al bajar (campo A1): si no, la terminal inyecta reportes SGR
-    /// en la línea canonical del prompt — contaminación visible y del input.
+    /// Plain section: drops out of the alternate screen WITH raw mode off, so the
+    /// `\r` bar, the grammar and the Ctrl+C (checkpoint) behave exactly like in
+    /// 0.7.0; then it climbs back. Mouse tracking is released on the way down
+    /// (field A1): if not, the terminal injects SGR reports into the prompt's
+    /// canonical line — visible contamination and input contamination.
     fn with_plain(&mut self, f: &mut dyn FnMut(&mut dyn View)) {
         // orden del guard (RF-7): soltar ratón → salir de alt-screen → salir de raw
         let _ = mouse_press_off(&mut io::stdout());
@@ -486,10 +494,10 @@ impl View for ScreenPainter {
         vista
     }
 
-    /// Cierre de pasada en pantalla alternativa: el panel con el resumen y una
-    /// tecla. La tecla la interpreta la máquina (Enter/Esc cerrar, q salir).
-    /// El título lo trae el renderer desde el catálogo (campo A4: el vivo no
-    /// cocina idioma).
+    /// Run closure on the alternate screen: the panel with the summary and one
+    /// key. The machine interprets the key (Enter/Esc close, q exits). The title
+    /// comes from the renderer's catalog (field A4: the live view does not cook
+    /// language).
     fn show_closure(&mut self, title: &str, lines: &[String]) -> Option<Key> {
         if PLAIN.load(Ordering::SeqCst) && !degraded() {
             // sección plana: el flujo de siempre, sin panel
@@ -519,7 +527,7 @@ impl View for ScreenPainter {
 }
 
 impl ScreenPainter {
-    /// Subir a la pantalla alternativa con raw mode activo (la sesión viva).
+    /// Climb to the alternate screen with raw mode on (the live session).
     fn subir(&mut self) {
         super::live::go_live();
     }

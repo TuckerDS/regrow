@@ -1,23 +1,23 @@
-//! Composición de frames para la interfaz viva (spec 006, RNF-1): una
-//! pantalla por frame, borde simple, ≤78 columnas y ≤ (alto−1) filas; la
-//! última fila de la terminal queda libre para el prompt de la tecla.
-//! Las filas las producen los constructores compartidos de `render_text`,
-//! así que el degradado y el vivo muestran el MISMO contenido.
+//! Frame composition for the live interface (spec 006, RNF-1): one screen per
+//! frame, simple border, ≤78 columns and ≤ (height−1) rows; the terminal's last
+//! row stays free for the key prompt.
+//! The rows come from `render_text`'s shared builders, so the degraded view and
+//! the live one show the SAME content.
 
-/// Columnas máximas del frame (los mockups normativos usan 78).
 use crate::textos;
 
+/// Maximum columns of the frame (the normative mockups use 78).
 pub const MAX_WIDTH: usize = 78;
 
-/// Filas del cuerpo que caben en una terminal de `h` filas (borde superior,
-/// borde inferior y fila de prompt aparte).
+/// Body rows that fit on a terminal of `h` rows (top border, bottom border and
+/// prompt row aside).
 pub fn body_rows(h: u16) -> usize {
     (h as usize).saturating_sub(3)
 }
 
-/// Frame completo: borde superior con título, filas recortadas/alineadas y
-/// borde inferior. Si el contenido no cabe, la última fila avisa cuántas
-/// quedan fuera (nunca se pinta a medias sin decirlo).
+/// Complete frame: top border with title, trimmed/aligned rows and bottom
+/// border. If the content does not fit, the last row says how many are left
+/// out (it is never painted half without saying so).
 pub fn frame(title: &str, lines: &[String], w: u16, h: u16) -> Vec<String> {
     let width = (w as usize).clamp(24, MAX_WIDTH);
     let inner = width - 2; // el hueco entre bordes ║ … ║
@@ -57,17 +57,16 @@ pub fn frame(title: &str, lines: &[String], w: u16, h: u16) -> Vec<String> {
     out
 }
 
-/// Filas del cuerpo que ocupa una línea al envolverse a `usable` columnas
-/// (la misma regla que aplica `frame`). Sin esto, reservar espacio "por línea"
-/// miente: una fila de 83 columnas son 2 filas reales del frame.
+/// Body rows one line takes when wrapping to `usable` columns (the same rule
+/// `frame` applies). Without this, reserving space "per line" lies: an 83-column
+/// row is 2 real frame rows.
 pub fn wrapped_rows(line: &str, usable: usize) -> usize {
     wrap(line, usable).len()
 }
 
-/// Parte una fila en segmentos de `w` columnas, cortando solo en espacios.
-/// El margen inicial de la fila se conserva en todos los segmentos (los
-/// paneles mantienen su alineación). Una palabra más larga que la columna
-/// (ruta patológica) se parte dura.
+/// Splits a row into `w`-column segments, cutting only at spaces.
+/// The row's initial margin is kept on every segment (panels keep their
+/// alignment). A word longer than the column (pathological path) is hard-cut.
 fn wrap(line: &str, w: usize) -> Vec<String> {
     let prefix: String = line.chars().take_while(|c| *c == ' ').collect();
     let body_w = w.saturating_sub(prefix.chars().count()).max(8);
@@ -109,7 +108,7 @@ fn wrap(line: &str, w: usize) -> Vec<String> {
     segs.into_iter().map(|s| format!("{prefix}{s}")).collect()
 }
 
-/// Borde superior: `╔═ TÍTULO ` rellenado con `═` hasta cerrar en `╗`.
+/// Top border: `╔═ TITLE ` padded with `═` until it closes in `╗`.
 fn top_border(title: &str, width: usize) -> String {
     let mut head: String = "╔═ ".chars().collect();
     for c in title.chars().take(width.saturating_sub(5)) {
@@ -123,7 +122,7 @@ fn top_border(title: &str, width: usize) -> String {
     head
 }
 
-/// Fila de cuerpo: recortada y padsada al ancho exacto entre los bordes.
+/// Body row: trimmed and padded to the exact width between the borders.
 fn row(line: &str, inner: usize) -> String {
     // entre ║ y ║ hay `inner` columnas; la primera es el espacio de margen
     let text: String = line.chars().take(inner.saturating_sub(1)).collect();

@@ -1,10 +1,10 @@
-//! Garantía de terminal (RF-7): si la capa viva fallara de forma abrupta,
-//! la terminal del usuario SIEMPRE vuelve a estado utilizable ANTES de
-//! imprimir el error. Guard RAII + hook de panic encadenado.
+//! Terminal guarantee (RF-7): if the live layer were to fail abruptly, the
+//! user's terminal ALWAYS returns to a usable state BEFORE the error prints.
+//! RAII guard + chained panic hook.
 //!
-//! Nota de honestidad sin TTY (tests/CI): los calls a crossterm fallan y se
-//! ignoran; la máquina de banderas y la cadena del hook siguen siendo
-//! verificables, que es lo que prueban los tests de esta tarea.
+//! Honesty note without a TTY (tests/CI): the crossterm calls fail and are
+//! ignored; the flags machine and the hook chain remain verifiable, which is
+//! what this task's tests prove.
 
 // El guard entra en uso real cuando exista el renderer vivo (bloques B/C);
 // hasta entonces el hook restaurador ya está instalado y probado.
@@ -13,15 +13,16 @@
 use std::panic;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-/// Bandera global: hay una terminal en modo vivo que debe restaurarse.
+/// Global flag: a terminal is in live mode and must be restored.
 pub static GUARD_ACTIVE: AtomicBool = AtomicBool::new(false);
-/// Contador de restauraciones ejecutadas (observable en tests).
+/// Counter of restorations performed (observable in tests).
 pub static RESTORATIONS: AtomicUsize = AtomicUsize::new(0);
 
+/// Panic-hook signature: a chain link that must restore before calling what it replaced.
 pub type Hook = Box<dyn Fn(&panic::PanicHookInfo<'_>) + Send + Sync + 'static>;
 
-/// Restaura la terminal best-effort y apaga la bandera. Solo si estaba activa.
-/// El orden importa: soltar ratón → salir de pantalla alternativa → salir de raw.
+/// Restores the terminal best-effort and clears the flag. Only if it was active.
+/// The order matters: release the mouse → leave the alternate screen → leave raw.
 pub fn restore_if_active() -> bool {
     if GUARD_ACTIVE.swap(false, Ordering::SeqCst) {
         use crate::ui::guard::crossterm_io::{disable_raw_mode, EnterOrLeave};
@@ -38,61 +39,64 @@ pub fn restore_if_active() -> bool {
     }
 }
 
+/// RAII guard: it enters live mode and restores the terminal when dropped.
 pub struct TermGuard {
-    activo: bool,
+    active: bool,
 }
 
 impl TermGuard {
-    /// Entra al modo vivo. Best-effort: si la terminal no lo soporta (o no es
-    /// terminal), queda inactivo y todo lo demás degrada con honestidad.
-    /// El ratón es conveniencia: su fallo NO invalida el guard.
+    /// Enters live mode. Best-effort: if the terminal does not support it (or is
+    /// not a terminal), it stays inactive and everything else degrades honestly.
+    /// The mouse is convenience: its failure does NOT invalidate the guard.
     pub fn enter() -> Self {
         use crate::ui::guard::crossterm_io::{enable_raw_mode, disable_raw_mode, EnterOrLeave};
         // El raw mode es la puerta: sin él no hay modo vivo que guardar. Y no
         // se escribe pantalla alternativa sobre una salida que no es terminal
         // (en CI era ruido; en campo, basura en un pipe).
         if enable_raw_mode().is_err() {
-            return TermGuard { activo: false };
+            return TermGuard { active: false };
         }
         let alt_ok = EnterOrLeave::enter().is_ok();
         if !alt_ok {
             let _ = disable_raw_mode();
-            return TermGuard { activo: false };
+            return TermGuard { active: false };
         }
         let _ = mouse_press_on(&mut std::io::stdout()); // conveniencia, puede fallar
         GUARD_ACTIVE.store(true, Ordering::SeqCst);
-        TermGuard { activo: true }
+        TermGuard { active: true }
     }
+    /// Is a live terminal currently under this guard?
     pub fn is_active(&self) -> bool {
-        self.activo
+        self.active
     }
 }
 
 impl Drop for TermGuard {
     fn drop(&mut self) {
-        if self.activo {
+        if self.active {
             restore_if_active();
         }
     }
 }
 
-/// Modo de ratón de la capa viva (T40): pedir SOLO pulsaciones/solturas
-/// (DECSET 1000) con reporte SGR (1006). Jamás 1002 (arrastre) ni 1003
-/// (any-motion): con tracking de movimiento la terminal inunda la cola de
-/// entrada con secuencias que crossterm no llega a parsear y acaban
-/// cayendo en los prompts vivos como teclas (campo C 2026-12-04: «moverlo
-/// genera códigos», el `^[[M35;47;22M` literal en un `Statistics [1-6]:`).
+/// Mouse mode of the live layer (T40): ask for PRESSES/RELEASES ONLY (DECSET
+/// 1000) with SGR reporting (1006). Never 1002 (drag) nor 1003 (any-motion):
+/// with motion tracking the terminal floods the input queue with sequences
+/// crossterm cannot parse, and they end up landing in the live prompts as keys
+/// (field C 2026-12-04: "moving it generates codes", the literal
+/// `^[[M35;47;22M` inside a `Statistics [1-6]:`).
 pub fn mouse_press_on<W: std::io::Write>(w: &mut W) -> std::io::Result<()> {
     // Solo pulsaciones/solturas (1000) con reporte SGR (1006). crossterm
     // además pediría 1002/1003/1015 — vetados por T40.
     w.write_all(b"\x1b[?1000h\x1b[?1006h")
 }
 
+/// Turns the press-only mouse mode off (the mirror of [`mouse_press_on`]).
 pub fn mouse_press_off<W: std::io::Write>(w: &mut W) -> std::io::Result<()> {
     w.write_all(b"\x1b[?1000l\x1b[?1006l")
 }
 
-/// Construye el hook encadenado: restaurar primero, imprimir después (RF-7).
+/// Builds the chained hook: restore first, print after (RF-7).
 pub fn build_hook(prev: Hook) -> Hook {
     Box::new(move |info| {
         restore_if_active();
@@ -100,12 +104,13 @@ pub fn build_hook(prev: Hook) -> Hook {
     })
 }
 
+/// Installs the chained panic hook once: restore first, print after (RF-7).
 pub fn install_panic_hook() {
     let prev = panic::take_hook();
     panic::set_hook(build_hook(prev));
 }
 
-/// Facade mínima sobre crossterm para mantener el resto del módulo testeable.
+/// Minimal facade over crossterm to keep the rest of the module testable.
 mod crossterm_io {
     pub fn enable_raw_mode() -> std::io::Result<()> {
         // T31 (RF-13): con el relevo montado, el raw mode tiene que actuar
@@ -143,8 +148,8 @@ mod tests {
 
     static IMPRESIONES: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
 
-    /// Los flags son globales: un único test secuencial, sin contaminación
-    /// entre pruebas paralelas. Pasos en orden dependiente.
+    /// The flags are global: one single sequential test, no contamination
+    /// between parallel tests. Steps in dependent order.
     #[test]
     fn guard_maquina_de_banderas_y_hook() {
         // 1) sin TTY (como en CI): enter degrada a inactivo, drop es seguro.
@@ -197,9 +202,9 @@ mod tests {
         panic::set_hook(old);
     }
 
-    /// T40 rojo→verde: el modo de ratón que pedimos jamás puede incluir
-    /// tracking de arrastre (1002) ni de movimiento (1003). Rojo demostrado:
-    /// el `EnableMouseCapture` de crossterm 0.29 emite `?1002h`/`?1003h`.
+    /// T40 red→green: the mouse mode we ask for can never include drag
+    /// tracking (1002) or motion tracking (1003). Red proven: crossterm 0.29's
+    /// `EnableMouseCapture` emits `?1002h`/`?1003h`.
     #[test]
     fn el_raton_vivo_pide_solo_pulsaciones() {
         let mut buf: Vec<u8> = Vec::new();

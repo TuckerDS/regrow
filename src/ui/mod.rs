@@ -1,10 +1,11 @@
-//! Capa de interfaz viva (feature `ui`): ÚNICA capa del binario que puede
-//! depender de crossterm. El motor y todo lo demás siguen siendo std puro.
+//! Live interface layer (the `ui` feature): the ONLY layer of the binary that
+//! may depend on crossterm. The engine and everything else stay pure std.
 //!
-//! Aquí solo hay puente: detección de capacidad (decide la máquina, no el
-//! usuario), teclas normalizadas, frames y la vista viva que consume la
-//! MISMA máquina de estados y el mismo bucle de sesión de `menucore`.
+//! Only a bridge lives here: capability detection (the machine decides, not the
+//! user), normalized keys, frames, and the live view that consumes the SAME
+//! state machine and the SAME session loop as `menucore`.
 
+#![warn(missing_docs)]
 use std::io::IsTerminal;
 use std::process::ExitCode;
 
@@ -15,13 +16,15 @@ pub mod live;
 pub mod runpanel;
 pub mod watch;
 
-/// Dimensiones mínimas para la interfaz viva (RNF-4).
+/// Minimum dimensions for the live interface (RNF-4).
 pub const MIN_WIDTH: u16 = 80;
+/// Minimum live-interface height (RNF-4).
 pub const MIN_HEIGHT: u16 = 24;
 
-/// Decisión PURA de capacidad (testeable sin terminal): hace falta TTY en
-/// ambas direcciones, un TERM que no sea tonto y tamaño suficiente.
-/// Cualquier fallo degrada al menú de texto con aviso, sin corromper salida.
+/// PURE capability decision (testable without a terminal): a TTY in both
+/// directions, a TERM that is not dumb, and enough size.
+/// Any failure degrades to the text menu with a notice, without corrupting
+/// output.
 pub fn terminal_capable(stdin_tty: bool, stdout_tty: bool, term: Option<&str>, size: (u16, u16)) -> bool {
     if !stdin_tty || !stdout_tty {
         return false; // pipe, nohup, script, ssh sin -t
@@ -34,21 +37,21 @@ pub fn terminal_capable(stdin_tty: bool, stdout_tty: bool, term: Option<&str>, s
     live_possible(size.0, size.1)
 }
 
-/// T35 (RF-12): los mismos mínimos del arranque medidos EN CALIENTE. Lo usa
-/// el renderer vivo en cada trazo para decidir: repintar, degradar a plano
-/// sin restos o recuperar el panel. Un solo umbral en toda la casa.
+/// T35 (RF-12): the same boot minimums measured HOT. The live renderer uses it
+/// on every stroke to decide: repaint, degrade to plain without leftovers, or
+/// recover the panel. One single threshold in the whole house.
 pub fn live_possible(w: u16, h: u16) -> bool {
     w >= MIN_WIDTH && h >= MIN_HEIGHT
 }
 
-/// Tamaño desde `COLUMNS`/`LINES` cuando el ioctl de tamaño falla (algunos
-/// entornos y wrappers solo publican el ambiente). (0,0) = desconocido.
+/// Size from `COLUMNS`/`LINES` when the size ioctl fails (some environments
+/// and wrappers only publish the environment). (0,0) = unknown.
 pub fn size_from_env(cols: Option<&str>, lines: Option<&str>) -> (u16, u16) {
     let parse = |s: Option<&str>| s.and_then(|v| v.trim().parse::<u16>().ok()).unwrap_or(0);
     (parse(cols), parse(lines))
 }
 
-/// Punto de entrada del verbo `menu` cuando la capa está compilada.
+/// Entry point of the `menu` verb when the layer is compiled in.
 pub fn menu_entry(o: &crate::CommonOpts) -> ExitCode {
     // El hook restaurador se instala siempre: si algo vivo fallara, la
     // terminal vuelve a estado utilizable ANTES de imprimir el error (RF-7).

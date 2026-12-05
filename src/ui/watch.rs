@@ -1,39 +1,37 @@
-//! Vigía del terminal (T31, RF-13): crossterm jamás debe leer un fd muerto.
+//! Terminal watch (T31, RF-13): crossterm must never read a dead fd.
 //!
-//! Cerrada la parte master de un PTY (o caído un SSH), el fd del terminal
-//! queda «leyente» para siempre: `read` devuelve 0 (o EIO) y el lector de
-//! crossterm entra en un bucle ocupado del que nunca sale — así quedaron los
-//! huérfanos que quemaron horas de CPU el 3 y el 4 dic de 2026 (el `Err` que
-//! nuestro código esperaba jamás llega; aguas arriba, crossterm#793 sigue
-//! abierto y su fix #1067 sin publicar).
+//! Once a PTY's master side closes (or an SSH drops), the terminal fd stays
+//! "readable" forever: `read` returns 0 (or EIO) and crossterm's reader enters
+//! a busy loop it never leaves — that is how the 2026 Dec 3rd and 4th orphans
+//! burned hours of CPU (the `Err` our code waited for never arrives; upstream,
+//! crossterm#793 is still open and its fix #1067 unpublished).
 //!
-//! La defensa es un **relevo con pseudo-terminal propio**: fd 0 pasa a ser
-//! el slave de un PTY nuestro (jamás muere mientras sostengamos su master);
-//! el terminal real queda en un `dup` propio; nuestra bomba (`siguiente`)
-//! vigila el fd real con `poll(2)` propio y cadencia acotada, y reenvía los
-//! bytes que llegan escribiéndolos al master del relevo. crossterm 0.29 crea
-//! su lector sobre `tty_fd()` — fd 0 si es terminal, si no `/dev/tty` — así
-//! que el relevo tiene que ser un PTY de verdad: con un pipe normal crossterm
-//! simplemente lo rechazaría (verificado el 4 dic). El relevo es un pipe con
-//! forma de terminal.
+//! The defense is a **relay with its own pseudo-terminal**: fd 0 becomes the
+//! slave of a PTY of ours (it never dies while we hold its master); the real
+//! terminal stays in a `dup` of ours; our pump (`next_step`) watches the real
+//! fd with its own `poll(2)` and a bounded cadence, and forwards arriving
+//! bytes by writing them to the relay's master. crossterm 0.29 builds its
+//! reader over `tty_fd()` — fd 0 if it is a terminal, else `/dev/tty` — so the
+//! relay must be a real PTY: with a plain pipe crossterm simply rejects it
+//! (verified Dec 4th). The relay is a pipe shaped like a terminal.
 //!
-//! * **Puerta de la muerte**: cuando el fd real cae (POLLHUP/POLLERR/POLLNVAL
-//!   mandan aunque POLLIN esté puesto — el modo huérfano es POLLIN|POLLHUP
-//!   con lecturas vacías), `siguiente` devuelve `Muerta` y cada lazo vivo
-//!   sale como con EOF: checkpoint intacto y salida limpia (RF-13).
-//! * **Raw/cooked y tamaño actuando DIRECTO sobre el fd real**: el fd 0 JAMÁS
-//!   se vuelve a mover tras montar el relevo. `raw_on`/`raw_off` aplican y
-//!   restauran el termios del terminal real con la maquinaria de `tui::ffi`,
-//!   y `size` hace `ioctl(TIOCGWINSZ)` sobre él (y espeja el tamaño al slave
-//!   para que el payload de `Event::Resize` de crossterm siga siendo honesto).
-//!   El motivo es un hallazgo del 4 dic, verificado con sondas: un `dup2`
-//!   sobre fd 0 (aunque sea momentáneo) **mata la registro kqueue de mio**
-//!   — POSIX: cerrar el fd destruye sus registros de kqueue — y crossterm
-//!   0.29 se queda ciego para siempre (mio es su fuente por defecto; la vía
-//!   `use-dev-tty` no está activa). Por eso los wrappers no mueven fd 0.
-//!   El slave del relevo se pone en raw permanente con esa misma maquinaria
-//!   (búfer termios opaco): es un terminal privado nuestro que jamás se
-//!   entrega al usuario.
+//! * **Death door**: when the real fd falls (POLLHUP/POLLERR/POLLNVAL rule even
+//!   with POLLIN set — the orphan mode is POLLIN|POLLHUP with empty reads),
+//!   `next_step` returns `Dead` and every live loop leaves as if on EOF:
+//!   checkpoint intact and clean exit (RF-13).
+//! * **Raw/cooked and size acting DIRECTLY on the real fd**: fd 0 is NEVER
+//!   moved again after the relay is mounted. `raw_on`/`raw_off` apply and
+//!   restore the real terminal's termios with `tui::ffi`'s machinery, and
+//!   `size` runs `ioctl(TIOCGWINSZ)` on it (and mirrors the size to the slave
+//!   so crossterm's `Event::Resize` payload stays honest).
+//!   The reason is a Dec 4th finding, verified with probes: a `dup2` over fd 0
+//!   (even momentary) **kills mio's kqueue registration** — POSIX: closing the
+//!   fd destroys its kqueue registrations — and crossterm 0.29 stays blind
+//!   forever (mio is its default source; the `use-dev-tty` path is not active).
+//!   That is why the wrappers never move fd 0.
+//!   The relay's slave is set to permanent raw with that same machinery (opaque
+//!   termios buffer): it is a private terminal of ours never handed to the
+//!   user.
 
 use std::io;
 use std::time::Duration;
@@ -70,29 +68,29 @@ const POLLNVAL: i16 = 0x0020;
 // EINTR: mismo número en macOS y Linux.
 const EINTR: i32 = 4;
 
-/// fd del terminal real (dup de lo que era fd 0 al montar el relevo).
+/// Real terminal's fd (dup of what fd 0 was when the relay was mounted).
 #[cfg(unix)]
 static TTY_FD: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
-/// master del PTY de relevo: lo sostenemos abierto toda la vida del proceso
-/// (mientras exista, su slave nunca muere).
+/// Relay PTY's master: held open for the whole life of the process
+/// (while it exists, its slave never dies).
 #[cfg(unix)]
 static RELAY_MASTER: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
-/// slave del relevo (fd 0 es un dup de este; se devuelve a fd 0 tras cada
-/// cambio de modo raw).
+/// Relay's slave (fd 0 is a dup of it; it is given back to fd 0 after every
+/// raw-mode change).
 #[cfg(unix)]
 static RELAY_SLAVE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
 #[cfg(unix)]
 static INSTALADO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-/// Termios ORIGINAL del terminal real, capturado en el primer `raw_on` de la
-/// sesión: `raw_off` lo restaura tal cual (RF-7: la terminal del usuario
-/// vuelve exacta a como estaba, sin asumir qué modo era).
+/// ORIGINAL termios of the real terminal, captured on the session's first
+/// `raw_on`: `raw_off` restores it as is (RF-7: the user's terminal returns
+/// exactly as it was, without assuming which mode it was).
 #[cfg(unix)]
 static ORIG_TERMINIOS: std::sync::Mutex<Option<ffi::RawTermios>> = std::sync::Mutex::new(None);
 
-/// Monta el relevo (idempotente, una vez por proceso). Debe llamarse ANTES
-/// de que crossterm cree su lector de eventos. Si alguna syscall base
-/// fallara, la sesión sigue sin relevo (degradación honesta: los lazos
-/// conservan su poll acotado de siempre, sin detección de muerte).
+/// Mounts the relay (idempotent, once per process). It must be called BEFORE
+/// crossterm creates its event reader. If some base syscall failed, the session
+/// goes on without a relay (honest degradation: the loops keep their usual
+/// bounded poll, without death detection).
 pub fn install() {
     #[cfg(unix)]
     {
@@ -176,10 +174,10 @@ pub fn install() {
     }
 }
 
-/// Lee el fd con poll propio y timeout acotado. `None` = el fd murió
-/// (POLLHUP/POLLERR/POLLNVAL mandan aunque POLLIN esté — el modo huérfano).
-/// `Some(true)` = hay datos. `Some(false)` = quieto (la cadencia venció; una
-/// señal EINTR cuenta como quieto, jamás como muerte ni como cierre).
+/// Reads the fd with its own poll and a bounded timeout. `None` = the fd died
+/// (POLLHUP/POLLERR/POLLNVAL rule even with POLLIN — the orphan mode).
+/// `Some(true)` = there is data. `Some(false)` = quiet (the cadence expired; an
+/// EINTR signal counts as quiet, never as death nor as close).
 #[cfg(unix)]
 pub fn fd_alive(fd: c_int, ms: i32) -> Option<bool> {
     let mut pfd = ffi::PollFd {
@@ -214,9 +212,9 @@ enum Retry {
     Dead,
 }
 
-/// Mueve los bytes disponibles del terminal real al master del relevo. Se
-/// llama solo cuando `fd_viva` dijo que hay datos, así que la lectura no
-/// puede bloquear; por el slave del relevo lee crossterm, en raw, intactos.
+/// Moves the real terminal's available bytes to the relay's master. It is
+/// called only when `fd_alive` said there is data, so the read cannot block;
+/// crossterm reads them off the relay's slave, raw, intact.
 #[cfg(unix)]
 fn reenviar() -> Retry {
     use std::sync::atomic::Ordering::SeqCst;
@@ -248,8 +246,8 @@ fn reenviar() -> Retry {
     }
 }
 
-/// fd del terminal REAL sobre el que actúan termios y tamaño: el dup del
-/// relevo si está montado; fd 0 mientras no lo está.
+/// fd of the REAL terminal that termios and size act on: the relay's dup when
+/// it is mounted; fd 0 while it is not.
 #[cfg(unix)]
 fn fd_real() -> c_int {
     use std::sync::atomic::Ordering::SeqCst;
@@ -262,10 +260,10 @@ fn fd_real() -> c_int {
     0
 }
 
-/// Raw mode sobre el terminal REAL, actuando DIRECTO sobre su fd: fd 0 no se
-/// mueve jamás (moverlo mataría la registro kqueue de mio — ver cabecera).
-/// El termios original queda guardado la primera vez para poder devolverlo
-/// exacto (RF-7).
+/// Raw mode over the REAL terminal, acting DIRECTLY on its fd: fd 0 is never
+/// moved (moving it would kill mio's kqueue registration — see the header).
+/// The original termios is saved the first time so it can be given back
+/// exactly (RF-7).
 pub fn raw_on() -> io::Result<()> {
     #[cfg(unix)]
     {
@@ -306,7 +304,7 @@ pub fn raw_on() -> io::Result<()> {
     }
 }
 
-/// Vuelta al termios ORIGINAL del terminal REAL (RF-7 / secciones planas).
+/// Back to the REAL terminal's ORIGINAL termios (RF-7 / plain sections).
 pub fn raw_off() -> io::Result<()> {
     #[cfg(unix)]
     {
@@ -325,8 +323,8 @@ pub fn raw_off() -> io::Result<()> {
     crossterm::terminal::disable_raw_mode()
 }
 
-/// Tamaño real del terminal (jamás el del relevo). Espeja el tamaño al slave
-/// para que el payload `Event::Resize` de crossterm también sea el real.
+/// The terminal's real size (never the relay's). Mirrors the size to the slave
+/// so crossterm's `Event::Resize` payload is the real one too.
 pub fn size() -> io::Result<(u16, u16)> {
     #[cfg(unix)]
     {
@@ -373,11 +371,14 @@ pub fn size() -> io::Result<(u16, u16)> {
     crossterm::terminal::size()
 }
 
-/// Resultado de un paso acotado de espera viva.
+/// Result of one bounded step of live waiting.
 #[derive(Debug)]
 pub enum Pump {
+    /// A real key/resize event, already inside crossterm's queue.
     Event(crossterm::event::Event),
+    /// No event yet, but the real fd is alive: a bounded tick passed.
     Live,
+    /// The real fd died: every live loop must leave like on EOF (RF-13).
     Dead,
 }
 
@@ -386,10 +387,10 @@ fn cadence_ms(cadencia: Duration) -> i32 {
     cadencia.as_millis().min((i32::MAX - 1) as u128) as i32
 }
 
-/// Un paso de la espera viva, SIEMPRE acotado (RF-13): si crossterm ya tiene
-/// evento (cola interna, señal, bytes reenviados) lo entrega; si no, vigila
-/// el fd real con poll propio y reenvía lo que llegue; si el fd murió,
-/// `Muerta` — jamás un `read()` ciego sobre un fd muerto.
+/// One step of the live wait, ALWAYS bounded (RF-13): if crossterm already has
+/// an event (internal queue, signal, forwarded bytes) it delivers it; if not, it
+/// watches the real fd with its own poll and forwards whatever arrives; if the
+/// fd died, `Dead` — never a blind `read()` over a dead fd.
 pub fn next_step(cadencia: Duration) -> Pump {
     use crossterm::event;
     loop {
