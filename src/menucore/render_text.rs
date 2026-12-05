@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use crate::engine::RunMode;
-use crate::textos;
+use crate::catalog;
 use crate::log::{DiskLog, Flag, PanelStats, Record};
 use crate::source::{list_native_disks, MediaKind, NativeDisk, SectorSource};
 use crate::state::{
@@ -227,7 +227,7 @@ fn ask(io: &mut dyn KeyIO, prompt: &str) -> Option<String> {
 /// call it inside a `with_plain` section.
 fn pause_view(io: &mut dyn KeyIO) {
     println_safe!();
-    println_safe!("{}", textos::t("rt_viewer_pause"));
+    println_safe!("{}", catalog::t("rt_viewer_pause"));
     let _ = io.ask_line("");
 }
 
@@ -239,7 +239,7 @@ fn ask_sector(io: &mut dyn KeyIO, prompt: &str, default: u64, total: u64) -> Opt
         Some(l) => match parse_sector(&l, total) {
             Some(v) => Some(v),
             None => {
-                println_safe!("{}", textos::tf("rt_bad_value", &[&(l)]));
+                println_safe!("{}", catalog::tf("rt_bad_value", &[&(l)]));
                 None
             }
         },
@@ -308,35 +308,35 @@ pub fn open_ctx(o: &mut CommonOpts, target: &Objective) -> Result<Ctx, ExitCode>
     let (display, src) = match target.open(false) {
         Ok(v) => v,
         Err(e) => {
-            eprintln_safe!("{}", textos::tf("rt_open_err", &[&(e)]));
+            eprintln_safe!("{}", catalog::tf("rt_open_err", &[&(e)]));
             return Err(ExitCode::from(1));
         }
     };
     let media = src.media();
-    println_safe!("{}", textos::tf("rt_unit_opened", &[&(display), &(src.sector_count()), &(media.label())]));
+    println_safe!("{}", catalog::tf("rt_unit_opened", &[&(display), &(src.sector_count()), &(media.label())]));
     if matches!(target, Objective::Raw(_)) {
-        println_safe!("{}", textos::t("rt_warn_raw"));
+        println_safe!("{}", catalog::t("rt_warn_raw"));
     } else {
-        println_safe!("{}", textos::t("rt_warn_image"));
+        println_safe!("{}", catalog::t("rt_warn_image"));
     }
     let total = src.sector_count().min(u32::MAX as u64) as u32;
     if total == 0 {
-        eprintln_safe!("{}", textos::t("rt_zero_sectors"));
+        eprintln_safe!("{}", catalog::t("rt_zero_sectors"));
         return Err(ExitCode::from(1));
     }
     let dev_path = target.raw_path();
     let pending = match load_pending(&o.log_dir, o.id) {
         Ok(cp) => cp,
         Err(e) => {
-            eprintln_safe!("{}", textos::tf("rt_state_read_warn", &[&(state_path(&o.log_dir, o.id).display()), &(e)]));
+            eprintln_safe!("{}", catalog::tf("rt_state_read_warn", &[&(state_path(&o.log_dir, o.id).display()), &(e)]));
             None
         }
     };
     if let Some(cp) = &pending {
         if resume_plan(cp, cp.mode, total as u64).is_some() {
-            println_safe!("{}", textos::tf("rt_has_pass", &[&(resume_note(cp))]));
+            println_safe!("{}", catalog::tf("rt_has_pass", &[&(resume_note(cp))]));
         } else {
-            println_safe!("{}", textos::tf("rt_cp_no_pending", &[&(resume_note(cp))]));
+            println_safe!("{}", catalog::tf("rt_cp_no_pending", &[&(resume_note(cp))]));
         }
     }
     Ok(Ctx {
@@ -371,11 +371,11 @@ fn process_run_menu(
 pub fn print_native_disks() -> Vec<NativeDisk> {
     let disks = list_native_disks();
     if disks.is_empty() {
-        println_safe!("{}", textos::t("rt_no_native"));
-        println_safe!("{}", textos::t("rt_unit_hint"));
+        println_safe!("{}", catalog::t("rt_no_native"));
+        println_safe!("{}", catalog::t("rt_unit_hint"));
         return disks;
     }
-    println_safe!("{}", textos::t("rt_native_list"));
+    println_safe!("{}", catalog::t("rt_native_list"));
     for (i, d) in disks.iter().enumerate() {
         println_safe!(
             "  [{}] {:>14}  {:>12}  {}",
@@ -386,7 +386,7 @@ pub fn print_native_disks() -> Vec<NativeDisk> {
         );
     }
     // Salir del selector desnudo es una tecla, no un error (campo A1).
-    println_safe!("{}", textos::t("rt_unit_hint"));
+    println_safe!("{}", catalog::t("rt_unit_hint"));
     disks
 }
 
@@ -405,20 +405,20 @@ pub fn format_size(sectors: u64) -> String {
 /// Catalog label of an action (screen titles and panel headers).
 pub fn action_label(a: Action) -> String {
     match a {
-        Action::Repair => textos::t("rt_act_repair"),
-        Action::Scan => textos::t("rt_act_scan"),
-        Action::Refresh => textos::t("rt_act_refresh"),
-        Action::Regenerate => textos::t("rt_act_regen"),
-        Action::Prescan => textos::t("rt_act_prescan"),
-        Action::Speedtest => textos::t("rt_act_speedtest"),
-        Action::Rescue => textos::t("rt_act_rescue"),
-        Action::Clone => textos::t("rt_act_clone"),
-        Action::Recover => textos::t("rt_act_recover"),
-        Action::Testwrite => textos::t("rt_act_battery"),
-        Action::Sanitize => textos::t("rt_act_sanitize"),
-        Action::Surfmap => textos::t("rt_act_surfmap"),
-        Action::Resume => textos::t("rt_act_resume"),
-        Action::Selftest(_) => textos::t("rt_act_selftest"),
+        Action::Repair => catalog::t("rt_act_repair"),
+        Action::Scan => catalog::t("rt_act_scan"),
+        Action::Refresh => catalog::t("rt_act_refresh"),
+        Action::Regenerate => catalog::t("rt_act_regen"),
+        Action::Prescan => catalog::t("rt_act_prescan"),
+        Action::Speedtest => catalog::t("rt_act_speedtest"),
+        Action::Rescue => catalog::t("rt_act_rescue"),
+        Action::Clone => catalog::t("rt_act_clone"),
+        Action::Recover => catalog::t("rt_act_recover"),
+        Action::Testwrite => catalog::t("rt_act_battery"),
+        Action::Sanitize => catalog::t("rt_act_sanitize"),
+        Action::Surfmap => catalog::t("rt_act_surfmap"),
+        Action::Resume => catalog::t("rt_act_resume"),
+        Action::Selftest(_) => catalog::t("rt_act_selftest"),
     }
 }
 
@@ -492,7 +492,7 @@ fn effective_options(
 /// Panel row: gate-off mark + aligned key + value + reason. The reason is NEVER
 /// trimmed here: the frame wraps it (a gate reason is never truncated).
 fn tuning_row(r: &model::OptRow) -> String {
-    let mut key: String = textos::t(r.key).chars().collect();
+    let mut key: String = catalog::t(r.key).chars().collect();
     while key.chars().count() < 18 {
         key.push(' ');
     }
@@ -513,21 +513,21 @@ pub fn launch_lines(
     ventana: Option<&IslandWindow>,
 ) -> Vec<String> {
     let mut v = Vec::new();
-    v.push(textos::tf("rt_objective_line", &[&(ctx.target.path().display()), &(ctx.total), &(ctx.media.label())]));
+    v.push(catalog::tf("rt_objective_line", &[&(ctx.target.path().display()), &(ctx.total), &(ctx.media.label())]));
     // Pasada quirúrgica: la del bisturí sobre los islotes marcados, o la que
     // la CLI pidió con --import-map. Se anuncia ANTES del ajuste, porque es lo
     // que cambia el tamaño y el recorrido de la pasada.
     let surgical = ventana.is_some() || o.import_map.is_some();
     if let Some(w) = ventana {
         v.push(String::new());
-        v.push(textos::tf("rt_bisturi_derived", &[&(file_name(&w.artifact))]));
-        v.push(textos::tf("rt_window_line", &[&(w.start), &(w.end), &(w.sectors), &(pending_spans_menu(w.spans))]));
+        v.push(catalog::tf("rt_bisturi_derived", &[&(file_name(&w.artifact))]));
+        v.push(catalog::tf("rt_window_line", &[&(w.start), &(w.end), &(w.sectors), &(pending_spans_menu(w.spans))]));
     } else if let Some(imp) = &o.import_map {
         v.push(String::new());
-        v.push(textos::tf("rt_bisturi_ajeno", &[&(imp.display())]));
+        v.push(catalog::tf("rt_bisturi_ajeno", &[&(imp.display())]));
     }
     v.push(String::new());
-    v.push(textos::t("rt_ajuste_header"));
+    v.push(catalog::t("rt_ajuste_header"));
     // Una sola fuente: las filas son las decisiones del motor (RF-4/RF-5).
     if let Some(mode) = mode_of_action(a, ctx.pending.as_ref()) {
         let opts = effective_options(o, &state.tuning, ventana);
@@ -538,50 +538,50 @@ pub fn launch_lines(
     match a {
         Action::Refresh => {
             v.push(String::new());
-            v.push(textos::t("rt_refresh_1"));
-            v.push(textos::t("rt_refresh_2"));
-            v.push(textos::t("rt_refresh_3"));
+            v.push(catalog::t("rt_refresh_1"));
+            v.push(catalog::t("rt_refresh_2"));
+            v.push(catalog::t("rt_refresh_3"));
         }
         Action::Regenerate => {
             v.push(String::new());
-            v.push(textos::t("rt_regen_1"));
-            v.push(textos::t("rt_regen_2"));
-            v.push(textos::t("rt_regen_3"));
+            v.push(catalog::t("rt_regen_1"));
+            v.push(catalog::t("rt_regen_2"));
+            v.push(catalog::t("rt_regen_3"));
         }
         Action::Testwrite => {
             v.push(String::new());
-            v.push(textos::t("rt_battery_1"));
-            v.push(textos::t("rt_battery_2"));
-            v.push(textos::t("rt_battery_3"));
-            v.push(textos::t("rt_battery_4"));
-            v.push(textos::t("rt_battery_5"));
+            v.push(catalog::t("rt_battery_1"));
+            v.push(catalog::t("rt_battery_2"));
+            v.push(catalog::t("rt_battery_3"));
+            v.push(catalog::t("rt_battery_4"));
+            v.push(catalog::t("rt_battery_5"));
         }
         Action::Speedtest => {
             v.push(String::new());
-            v.push(textos::t("rt_speed_1"));
-            v.push(textos::tf(
+            v.push(catalog::t("rt_speed_1"));
+            v.push(catalog::tf(
                 "rt_speed_keys",
-                &[&{ if state.speed_seek { textos::t("rt_speed_seek") } else { textos::t("rt_speed_lineal") } }],
+                &[&{ if state.speed_seek { catalog::t("rt_speed_seek") } else { catalog::t("rt_speed_lineal") } }],
             ));
-            v.push(textos::t("rt_speed_nov"));
+            v.push(catalog::t("rt_speed_nov"));
         }
         Action::Recover => {
             v.push(String::new());
-            v.push(textos::tf(
+            v.push(catalog::tf(
                 "rt_rec_keys",
                 &[&{ match state.recover_mode {
-                    RecoverMode::Metadata => textos::t("rt_rec_metadatos"),
-                    RecoverMode::Carving => textos::t("rt_rec_carving"),
-                    RecoverMode::Both => textos::t("rt_rec_both"),
+                    RecoverMode::Metadata => catalog::t("rt_rec_metadatos"),
+                    RecoverMode::Carving => catalog::t("rt_rec_carving"),
+                    RecoverMode::Both => catalog::t("rt_rec_both"),
                 } }],
             ));
-            v.push(textos::t("rt_rec_manifest"));
-            v.push(textos::t("rt_rec_never"));
+            v.push(catalog::t("rt_rec_manifest"));
+            v.push(catalog::t("rt_rec_never"));
         }
         Action::Resume => {
             if let Some(cp) = &ctx.pending {
                 v.push(String::new());
-                v.push(textos::tf("rt_resuming", &[&(resume_note(cp))]));
+                v.push(catalog::tf("rt_resuming", &[&(resume_note(cp))]));
             }
         }
         _ => {}
@@ -595,14 +595,14 @@ pub fn launch_lines(
         },
     ) {
         model::Confirmation::Word { es, en } => {
-            v.push(textos::tf("rt_dagger_confirm", &[&(es), &(en)]));
+            v.push(catalog::tf("rt_dagger_confirm", &[&(es), &(en)]));
         }
         model::Confirmation::Overwrite => {
-            v.push(textos::t("rt_img_exists"));
+            v.push(catalog::t("rt_img_exists"));
         }
         _ => {}
     }
-    v.push(textos::t("rt_launch_keys"));
+    v.push(catalog::t("rt_launch_keys"));
     v
 }
 
@@ -637,13 +637,13 @@ fn launch_range(
             if replan {
                 let start = ask_sector(
                     io,
-                    &textos::tf("rt_replan_first_q", &[&(p.start)]),
+                    &catalog::tf("rt_replan_first_q", &[&(p.start)]),
                     p.start as u64,
                     total64,
                 )?;
                 let end = ask_sector(
                     io,
-                    &textos::tf("rt_replan_last_q", &[&(p.end)]),
+                    &catalog::tf("rt_replan_last_q", &[&(p.end)]),
                     p.end as u64,
                     total64,
                 )?;
@@ -664,14 +664,14 @@ fn launch_range(
                 let d_first = opciones.start as u64;
                 let d_last = opciones.end.map(|e| (e as u64).min(total64)).unwrap_or(total64);
                 let start = if replan {
-                    ask_sector(io, &textos::tf("rt_replan_first_q", &[&d_first]), d_first, total64)?
+                    ask_sector(io, &catalog::tf("rt_replan_first_q", &[&d_first]), d_first, total64)?
                 } else {
-                    ask_sector(io, &textos::t("rt_first_q"), 0, total64)?
+                    ask_sector(io, &catalog::t("rt_first_q"), 0, total64)?
                 };
                 let end = if replan {
-                    ask_sector(io, &textos::tf("rt_replan_last_q", &[&d_last]), d_last, total64)?
+                    ask_sector(io, &catalog::tf("rt_replan_last_q", &[&d_last]), d_last, total64)?
                 } else {
-                    ask_sector(io, &textos::t("rt_last_q"), total64, total64)?
+                    ask_sector(io, &catalog::t("rt_last_q"), total64, total64)?
                 };
                 Some((start, end))
             }
@@ -707,7 +707,7 @@ fn run_pipeline(
         match load_pending(&o.log_dir, unit) {
             Ok(Some(cp)) => Some(cp),
             _ => {
-                println_safe!("{}", textos::t("rt_no_checkpoint"));
+                println_safe!("{}", catalog::t("rt_no_checkpoint"));
                 return None;
             }
         }
@@ -717,23 +717,23 @@ fn run_pipeline(
     let mode = match mode_of_action(action, cp.as_ref()) {
         Some(m) => m,
         None => {
-            println_safe!("{}", textos::t("rt_cli_only"));
+            println_safe!("{}", catalog::t("rt_cli_only"));
             return None;
         }
     };
     // Puertas y advertencias del modo (paridad 0.7.0).
     if mode == RunMode::Regenerate {
         if ctx.media == MediaKind::Ssd && !o.ssd_wear_ok {
-            println_safe!("{}", textos::t("rt_ssd_blocked"));
-            println_safe!("{}", textos::t("rt_ssd_relaunch"));
+            println_safe!("{}", catalog::t("rt_ssd_blocked"));
+            println_safe!("{}", catalog::t("rt_ssd_relaunch"));
             return None;
         }
         if ctx.media == MediaKind::Ssd {
-            println_safe!("{}", textos::t("rt_ssd_warnok"));
+            println_safe!("{}", catalog::t("rt_ssd_warnok"));
         } else if ctx.media == MediaKind::Unknown {
-            println_safe!("{}", textos::t("rt_ssd_unknown"));
+            println_safe!("{}", catalog::t("rt_ssd_unknown"));
         }
-        match ask(io, &textos::t("rt_continue_q")) {
+        match ask(io, &catalog::t("rt_continue_q")) {
             Some(l) if l.trim().eq_ignore_ascii_case("y") => {}
             // «esc» del prompt vivo (o la palabra escrita a propósito) es
             // declinación INTENCIONADA: no merece aviso.
@@ -742,7 +742,7 @@ fn run_pipeline(
             // la paridad CLI dice NO, y el operador tiene derecho a saber por
             // qué volvió al menú (campo C 2026-12-04: el silencio era el bug).
             Some(_) => {
-                view.nota(&textos::t("rt_gate_declined"));
+                view.nota(&catalog::t("rt_gate_declined"));
                 return None;
             }
             None => return None, // EOF/terminal caída: sin teatro
@@ -776,8 +776,8 @@ fn run_pipeline(
                 })
                 .unwrap_or(false);
             if coincide {
-                println_safe!("{}", textos::tf("rt_resuming_window", &[&(resume_note(&cp))]));
-                println_safe!("{}", textos::tf("rt_ranges_in", &[&(rp.display())]));
+                println_safe!("{}", catalog::tf("rt_resuming_window", &[&(resume_note(&cp))]));
+                println_safe!("{}", catalog::tf("rt_ranges_in", &[&(rp.display())]));
                 prev = Some(cp.clone());
                 reanudar_tramos = true;
                 match resume_plan(&cp, mode, w.end as u64) {
@@ -785,19 +785,19 @@ fn run_pipeline(
                     // recortan desde su último sector completado.
                     Some(p) => resume_from = Some(p),
                     None => {
-                        println_safe!("{}", textos::tf("rt_window_done", &[&(crate::state::state_path(&o.log_dir, o.id).display())]));
+                        println_safe!("{}", catalog::tf("rt_window_done", &[&(crate::state::state_path(&o.log_dir, o.id).display())]));
                         ventana_agotada = true;
                     }
                 }
             } else {
-                println_safe!("{}", textos::tf("rt_new_overwrites", &[&(resume_note(&cp)), &(crate::state::state_path(&o.log_dir, o.id).display())]));
+                println_safe!("{}", catalog::tf("rt_new_overwrites", &[&(resume_note(&cp)), &(crate::state::state_path(&o.log_dir, o.id).display())]));
             }
         } else if let Some(plan) = resume_plan(&cp, mode, ctx.total as u64) {
-            println_safe!("{}", textos::tf("rt_pass_label", &[&(resume_note(&cp))]));
+            println_safe!("{}", catalog::tf("rt_pass_label", &[&(resume_note(&cp))]));
             let reanudar = if action == Action::Resume {
                 true // el usuario ya eligió reanudar
             } else {
-                match ask(io, &textos::t("rt_resume_q")) {
+                match ask(io, &catalog::t("rt_resume_q")) {
                     Some(l) => l.trim().is_empty() || l.trim().eq_ignore_ascii_case("y"),
                     None => false,
                 }
@@ -806,7 +806,7 @@ fn run_pipeline(
                 resume_from = Some(plan);
                 prev = Some(cp.clone());
             } else {
-                println_safe!("{}", textos::t("rt_fresh_start"));
+                println_safe!("{}", catalog::t("rt_fresh_start"));
             }
         }
     }
@@ -831,14 +831,14 @@ fn run_pipeline(
         replan,
     )?;
     if start >= end {
-        println_safe!("{}", textos::tf("rt_range_empty", &[&(start), &(end), &(ctx.total)]));
+        println_safe!("{}", catalog::tf("rt_range_empty", &[&(start), &(end), &(ctx.total)]));
         return None;
     }
     let write_mode = mode != RunMode::Scan;
     let (display, src) = match ctx.target.open(write_mode) {
         Ok(v) => v,
         Err(e) => {
-            eprintln_safe!("{}", textos::tf("rt_open_err", &[&(e)]));
+            eprintln_safe!("{}", catalog::tf("rt_open_err", &[&(e)]));
             return None;
         }
     };
@@ -862,15 +862,15 @@ fn run_pipeline(
             let maestro = match crate::mapfile::MapFile::load(&w.master) {
                 Ok(m) => m,
                 Err(e) => {
-                    eprintln_safe!("{}", textos::tf("rt_master_read_err", &[&(w.master.display()), &(e)]));
+                    eprintln_safe!("{}", catalog::tf("rt_master_read_err", &[&(w.master.display()), &(e)]));
                     return None;
                 }
             };
             if let Err(e) = write_window_artifact(&maestro, w) {
-                eprintln_safe!("{}", textos::tf("rt_derived_write_err", &[&(w.artifact.display()), &(e)]));
+                eprintln_safe!("{}", catalog::tf("rt_derived_write_err", &[&(w.artifact.display()), &(e)]));
                 return None;
             }
-            println_safe!("{}", textos::tf("rt_derived_written", &[&(w.artifact.display())]));
+            println_safe!("{}", catalog::tf("rt_derived_written", &[&(w.artifact.display())]));
             match crate::build_surgical_plan(&oo, mode, src.sector_count(), (start as u32, end as u32)) {
                 Ok(p) => p,
                 Err(_) => return None,
@@ -880,7 +880,7 @@ fn run_pipeline(
     };
     let plan = match plan {
         Some(p) if p.ranges.is_empty() => {
-            println_safe!("{}", textos::t("rt_nothing_pending"));
+            println_safe!("{}", catalog::t("rt_nothing_pending"));
             crate::state::Checkpoint::remove(&crate::state::state_path(&o.log_dir, o.id));
             crate::state::RangePlan::remove(&crate::state::ranges_path(&o.log_dir, o.id));
             return None;
@@ -919,7 +919,7 @@ fn run_pipeline(
         (run_start, run_end),
     );
     if vista.code != ExitCode::SUCCESS {
-        println_safe!("{}", textos::t("rt_pass_ended_err"));
+        println_safe!("{}", catalog::t("rt_pass_ended_err"));
     }
     // El checkpoint cambia con cada pasada (se borra al completar y se
     // actualiza al abortar): se relee para la próxima oferta.
@@ -944,22 +944,22 @@ pub fn closure_lines(ultima: Option<&ClosureSummary>, pendientes: bool) -> Vec<S
     match ultima {
         Some(r) => {
             v.push(if r.aborted {
-                textos::t("rt_title_interrupted")
+                catalog::t("rt_title_interrupted")
             } else {
-                textos::t("rt_title_complete")
+                catalog::t("rt_title_complete")
             });
             v.push(String::new());
             v.extend(r.lines.iter().cloned());
             v.push(String::new());
         }
         None => v.push(
-            textos::t("rt_pass_closed"),
+            catalog::t("rt_pass_closed"),
         ),
     }
     v.push(if pendientes {
-        textos::t("rt_work_pending")
+        catalog::t("rt_work_pending")
     } else {
-        textos::t("rt_all_done")
+        catalog::t("rt_all_done")
     });
     v
 }
@@ -989,11 +989,11 @@ pub fn run_fs_viewer(io: &mut dyn KeyIO, o: &CommonOpts) {
         Ok(v) => v,
         Err((msg, _)) => {
             println_safe!("{msg}");
-            println_safe!("{}", textos::t("rt_fs_part_hint"));
+            println_safe!("{}", catalog::t("rt_fs_part_hint"));
             return;
         }
     };
-    println_safe!("{}", textos::tf("rt_fs_readonly", &[&(vis.label)]));
+    println_safe!("{}", catalog::tf("rt_fs_readonly", &[&(vis.label)]));
     let mut cur = vis.root;
     let mut pila: Vec<usize> = Vec::new();
     let mut sel: Option<usize> = None;
@@ -1002,10 +1002,10 @@ pub fn run_fs_viewer(io: &mut dyn KeyIO, o: &CommonOpts) {
             println_safe!("{l}");
         }
         if let Some(s) = sel {
-            println_safe!("{}", textos::tf("rt_fs_selected", &[&(vis.walk.entries[s].name)]));
+            println_safe!("{}", catalog::tf("rt_fs_selected", &[&(vis.walk.entries[s].name)]));
         }
-        println_safe!("{}", textos::t("rt_fs_keys"));
-        let key = match io.read_key(&textos::t("rt_key_q")) {
+        println_safe!("{}", catalog::t("rt_fs_keys"));
+        let key = match io.read_key(&catalog::t("rt_key_q")) {
             Some(k) => k,
             None => return,
         };
@@ -1016,7 +1016,7 @@ pub fn run_fs_viewer(io: &mut dyn KeyIO, o: &CommonOpts) {
                 let kids = vis.kids(cur);
                 match kids.get(n - 1) {
                     Some(&k) => sel = Some(k),
-                    None => println_safe!("{}", textos::tf("rt_fs_no_entry", &[&(n)])),
+                    None => println_safe!("{}", catalog::tf("rt_fs_no_entry", &[&(n)])),
                 }
             }
             Key::Char('d') => match sel {
@@ -1025,22 +1025,22 @@ pub fn run_fs_viewer(io: &mut dyn KeyIO, o: &CommonOpts) {
                     cur = s;
                     sel = None;
                 }
-                Some(s) => println_safe!("{}", textos::tf("rt_fs_not_dir", &[&(vis.walk.entries[s].name)])),
-                None => println_safe!("{}", textos::t("rt_fs_pick_first")),
+                Some(s) => println_safe!("{}", catalog::tf("rt_fs_not_dir", &[&(vis.walk.entries[s].name)])),
+                None => println_safe!("{}", catalog::t("rt_fs_pick_first")),
             },
             Key::Char('u') => match pila.pop() {
                 Some(p) => {
                     cur = p;
                     sel = None;
                 }
-                None => println_safe!("{}", textos::t("rt_fs_at_root")),
+                None => println_safe!("{}", catalog::t("rt_fs_at_root")),
             },
             Key::Char('v') => {
                 let target = sel.unwrap_or(cur);
                 let nombre = vis.walk.entries[target].name.clone();
                 let sectores = vis.walk.entries[target].sectors;
                 let bytes = vis.read_entry(target, 4);
-                println_safe!("{}", textos::tf("rt_fs_hex_title", &[&(nombre), &(bytes.len() / 512), &(sectores)]));
+                println_safe!("{}", catalog::tf("rt_fs_hex_title", &[&(nombre), &(bytes.len() / 512), &(sectores)]));
                 for l in crate::fsops::hex_dump_lines(&bytes) {
                     println_safe!("{l}");
                 }
@@ -1099,14 +1099,14 @@ pub fn run_speedtest_view(o: &mut CommonOpts, seek: bool) -> ExitCode {
 
 fn run_recover_view(io: &mut dyn KeyIO, o: &CommonOpts, modo: RecoverMode) {
     let Some(p) = &o.image else {
-        println_safe!("{}", textos::t("rt_rec_need_image"));
+        println_safe!("{}", catalog::t("rt_rec_need_image"));
         return;
     };
     let Some(m) = &o.map_path else {
-        println_safe!("{}", textos::t("rt_rec_need_map"));
+        println_safe!("{}", catalog::t("rt_rec_need_map"));
         return;
     };
-    let Some(out) = ask(io, &textos::t("rt_rec_out_q")) else {
+    let Some(out) = ask(io, &catalog::t("rt_rec_out_q")) else {
         return;
     };
     let out = out.trim();
@@ -1155,37 +1155,37 @@ pub fn surfmap_cells(line: &str) -> Option<usize> {
 /// only asks for paths; it never re-implements formats.
 pub fn run_maps_view(io: &mut dyn KeyIO, o: &CommonOpts, item: super::app::MapsItem) -> ExitCode {
     let Some(map) = &o.map_path else {
-        println_safe!("{}", textos::t("rt_maps_need_map"));
+        println_safe!("{}", catalog::t("rt_maps_need_map"));
         return ExitCode::from(2);
     };
     let map_s = map.to_string_lossy().into_owned();
     match item {
         super::app::MapsItem::Stats => crate::mapops::cli_maps(&["status".into(), map_s]),
-        super::app::MapsItem::Diff => match ask(io, &textos::t("rt_diff_map_q")) {
+        super::app::MapsItem::Diff => match ask(io, &catalog::t("rt_diff_map_q")) {
             Some(p) if !p.trim().is_empty() && !is_back_request(&p) => {
                 crate::mapops::cli_maps(&["diff".into(), map_s, p.trim().to_string()])
             }
             _ => {
-                println_safe!("{}", textos::t("rt_diff_need_map"));
+                println_safe!("{}", catalog::t("rt_diff_need_map"));
                 ExitCode::from(2)
             }
         },
         super::app::MapsItem::Export => match ask(
             io,
-            &textos::t("rt_export_out_q"),
+            &catalog::t("rt_export_out_q"),
         ) {
             Some(p) if !p.trim().is_empty() && !is_back_request(&p) => {
                 crate::mapops::cli_maps(&["export".into(), map_s, p.trim().to_string()])
             }
             _ => {
-                println_safe!("{}", textos::t("rt_export_need_file"));
+                println_safe!("{}", catalog::t("rt_export_need_file"));
                 ExitCode::from(2)
             }
         },
-        super::app::MapsItem::Import => match ask(io, &textos::t("rt_import_text_q")) {
+        super::app::MapsItem::Import => match ask(io, &catalog::t("rt_import_text_q")) {
             Some(t) if !t.trim().is_empty() && !is_back_request(&t) => {
                 let texto = t.trim().to_string();
-                let destino = match ask(io, &textos::t("rt_import_bin_q")) {
+                let destino = match ask(io, &catalog::t("rt_import_bin_q")) {
                     Some(d) if !d.trim().is_empty() && !is_back_request(&d) => d.trim().to_string(),
                     _ => {
                         let mut s = texto.clone();
@@ -1196,12 +1196,12 @@ pub fn run_maps_view(io: &mut dyn KeyIO, o: &CommonOpts, item: super::app::MapsI
                 crate::mapops::cli_maps(&["import".into(), texto, "--out".into(), destino])
             }
             _ => {
-                println_safe!("{}", textos::t("rt_import_need_text"));
+                println_safe!("{}", catalog::t("rt_import_need_text"));
                 ExitCode::from(2)
             }
         },
         super::app::MapsItem::Annotate => {
-            println_safe!("{}", textos::t("rt_annotate_cli"));
+            println_safe!("{}", catalog::t("rt_annotate_cli"));
             ExitCode::from(2)
         }
         super::app::MapsItem::Surfmap => {
@@ -1212,21 +1212,21 @@ pub fn run_maps_view(io: &mut dyn KeyIO, o: &CommonOpts, item: super::app::MapsI
             let m = match crate::mapfile::MapFile::load(map) {
                 Ok(m) => m,
                 Err(e) => {
-                    println_safe!("{}", textos::tf("rt_map_read_err", &[&(e)]));
+                    println_safe!("{}", catalog::tf("rt_map_read_err", &[&(e)]));
                     return ExitCode::from(1);
                 }
             };
-            let cells = match ask(io, &textos::t("rt_surf_res_q")) {
+            let cells = match ask(io, &catalog::t("rt_surf_res_q")) {
                 Some(l) => match surfmap_cells(&l) {
                     Some(c) => c,
                     None => {
-                        println_safe!("{}", textos::t("rt_surf_res_bad"));
+                        println_safe!("{}", catalog::t("rt_surf_res_bad"));
                         crate::surfmap::SURFMAP_DEFAULT_CELLS
                     }
                 },
                 None => crate::surfmap::SURFMAP_DEFAULT_CELLS,
             };
-            let out = match ask(io, &textos::t("rt_surf_out_q")) {
+            let out = match ask(io, &catalog::t("rt_surf_out_q")) {
                 Some(p) if !p.trim().is_empty() && !is_back_request(&p) => PathBuf::from(p.trim()),
                 _ => {
                     let mut s = map_s;
@@ -1243,11 +1243,11 @@ pub fn run_maps_view(io: &mut dyn KeyIO, o: &CommonOpts, item: super::app::MapsI
             };
             match std::fs::write(&out, html.as_bytes()) {
                 Ok(()) => {
-                    println_safe!("{}", textos::tf("rt_surf_written", &[&(out.display())]));
+                    println_safe!("{}", catalog::tf("rt_surf_written", &[&(out.display())]));
                     ExitCode::SUCCESS
                 }
                 Err(e) => {
-                    println_safe!("{}", textos::tf("write_err", &[&(out.display()), &(e)]));
+                    println_safe!("{}", catalog::tf("write_err", &[&(out.display()), &(e)]));
                     ExitCode::from(1)
                 }
             }
@@ -1367,40 +1367,40 @@ pub fn statistics(io: &mut dyn KeyIO, o: &CommonOpts) {
     let entries = match drive_map(&o.log_dir) {
         Ok(v) => v,
         Err(e) => {
-            eprintln_safe!("{}", textos::tf("maps_cant_read", &[&(o.log_dir.display()), &(e)]));
+            eprintln_safe!("{}", catalog::tf("maps_cant_read", &[&(o.log_dir.display()), &(e)]));
             return;
         }
     };
     if entries.is_empty() {
-        println_safe!("{}", textos::tf("st_empty", &[&(o.log_dir.display())]));
+        println_safe!("{}", catalog::tf("st_empty", &[&(o.log_dir.display())]));
         return;
     }
     for e in &entries {
         println_safe!();
-        println_safe!("{}", textos::tf("st_unit_title", &[&(e.unit)]));
+        println_safe!("{}", catalog::tf("st_unit_title", &[&(e.unit)]));
         // El log registro solo anomalías + bordes S/L. Con L la pasada está
         // cerrada y el span es exacto; sin L (pasada interrumpida) solo se
         // conoce el arranque y las anomalías registradas hasta la pausa.
         if let Some((s, en, closed)) = crate::log::scan_extent(&e.log) {
             if closed {
-                println_safe!("{}", textos::tf("st_scanned", &[&(en - s), &(s), &(en)]));
+                println_safe!("{}", catalog::tf("st_scanned", &[&(en - s), &(s), &(en)]));
             } else {
-                println_safe!("{}", textos::tf("st_interrupted", &[&(s), &(en - 1)]));
+                println_safe!("{}", catalog::tf("st_interrupted", &[&(s), &(en - 1)]));
             }
-            println_safe!("{}", textos::t("st_legend"));
+            println_safe!("{}", catalog::t("st_legend"));
             for chunk in render_map(s, en, &e.log.records).chunks(104) {
                 println_safe!("|{}|", chunk.iter().collect::<String>());
             }
         }
         let ps = PanelStats::from_records(&e.log.records);
-        println_safe!("{}", textos::tf("st_bad_persistent", &[&(ps.remain_bad)]));
-        println_safe!("{}", textos::tf("st_recovered", &[&(ps.ever_recovered)]));
+        println_safe!("{}", catalog::tf("st_bad_persistent", &[&(ps.remain_bad)]));
+        println_safe!("{}", catalog::tf("st_recovered", &[&(ps.ever_recovered)]));
         let lento = ps.delays + ps.slow1 + ps.slow2 + ps.slow3;
         if lento > 0 {
-            println_safe!("{}", textos::tf("st_slow", &[&(lento), &(ps.slow1), &(ps.slow2), &(ps.slow3), &(ps.delays)]));
+            println_safe!("{}", catalog::tf("st_slow", &[&(lento), &(ps.slow1), &(ps.slow2), &(ps.slow3), &(ps.delays)]));
         }
         if let Some(when) = crate::log::log_created(&e.log.raw_footer) {
-            println_safe!("{}", textos::tf("st_last_pass", &[&(when)]));
+            println_safe!("{}", catalog::tf("st_last_pass", &[&(when)]));
         }
     }
     // los checkpoints pendientes también se ven aquí, para que
@@ -1408,20 +1408,20 @@ pub fn statistics(io: &mut dyn KeyIO, o: &CommonOpts) {
     let pend = list_pending(&o.log_dir);
     if !pend.is_empty() {
         println_safe!();
-        println_safe!("{}", textos::t("st_interrupted_head"));
+        println_safe!("{}", catalog::t("st_interrupted_head"));
         for (unit, cp) in &pend {
-            println_safe!("{}", textos::tf("st_unit_cp", &[&(unit), &(resume_note(cp))]));
+            println_safe!("{}", catalog::tf("st_unit_cp", &[&(unit), &(resume_note(cp))]));
         }
     }
     loop {
         println_safe!();
-        println_safe!("{}", textos::t("st_opt1"));
-        println_safe!("{}", textos::t("st_opt2"));
-        println_safe!("{}", textos::t("st_opt3"));
-        println_safe!("{}", textos::t("st_opt4"));
-        println_safe!("{}", textos::t("st_opt5"));
-        println_safe!("{}", textos::t("st_opt6"));
-        let choice = match ask(io, &textos::t("st_prompt")) {
+        println_safe!("{}", catalog::t("st_opt1"));
+        println_safe!("{}", catalog::t("st_opt2"));
+        println_safe!("{}", catalog::t("st_opt3"));
+        println_safe!("{}", catalog::t("st_opt4"));
+        println_safe!("{}", catalog::t("st_opt5"));
+        println_safe!("{}", catalog::t("st_opt6"));
+        let choice = match ask(io, &catalog::t("st_prompt")) {
             Some(c) => c,
             None => return,
         };
@@ -1433,7 +1433,7 @@ pub fn statistics(io: &mut dyn KeyIO, o: &CommonOpts) {
             "5" => {
                 let ok = match ask(
                     io,
-                    &textos::t("st_delete_q"),
+                    &catalog::t("st_delete_q"),
                 ) {
                     Some(l) => l.trim().eq_ignore_ascii_case("y"),
                     None => return,
@@ -1441,7 +1441,7 @@ pub fn statistics(io: &mut dyn KeyIO, o: &CommonOpts) {
                 if ok {
                     for e in &entries {
                         if let Err(err) = fs::remove_file(&e.path) {
-                            eprintln_safe!("{}", textos::tf("st_del_err", &[&(e.path.display()), &(err)]));
+                            eprintln_safe!("{}", catalog::tf("st_del_err", &[&(e.path.display()), &(err)]));
                         }
                     }
                     // Un checkpoint sin su log parcial no tiene sentido: la
@@ -1449,12 +1449,12 @@ pub fn statistics(io: &mut dyn KeyIO, o: &CommonOpts) {
                     for (unit, _) in list_pending(&o.log_dir) {
                         Checkpoint::remove(&state_path(&o.log_dir, unit));
                     }
-                    println_safe!("{}", textos::t("st_deleted"));
+                    println_safe!("{}", catalog::t("st_deleted"));
                     return;
                 }
             }
             "6" => return,
-            _ => println_safe!("{}", textos::t("st_bad_choice")),
+            _ => println_safe!("{}", catalog::t("st_bad_choice")),
         }
     }
 }
@@ -1464,13 +1464,13 @@ fn list_flag(entries: &[MapEntry], flags: &[Flag]) {
         let mut n = 0usize;
         for r in &e.log.records {
             if flags.contains(&r.flag) {
-                println_safe!("{}", textos::tf("st_unit_row", &[&(e.unit), &(r.render_line())]));
+                println_safe!("{}", catalog::tf("st_unit_row", &[&(e.unit), &(r.render_line())]));
                 n += 1;
             }
         }
         if n == 0 {
             let letters: String = flags.iter().map(|f| f.char()).collect();
-            println_safe!("{}", textos::tf("st_unit_none", &[&(e.unit), &(letters)]));
+            println_safe!("{}", catalog::tf("st_unit_none", &[&(e.unit), &(letters)]));
         }
     }
 }
@@ -1479,36 +1479,36 @@ fn list_flag(entries: &[MapEntry], flags: &[Flag]) {
 
 /// One-line bar with the open objective's path and medium kind.
 pub fn objective_bar(ctx: &Ctx) -> String {
-    textos::tf("rt_bar", &[&(ctx.target.path().display()), &(ctx.media.label())])
+    catalog::tf("rt_bar", &[&(ctx.target.path().display()), &(ctx.media.label())])
 }
 
 /// Rows of the SIMPLE menu.
 pub fn home_simple_lines() -> Vec<String> {
     vec![
-        textos::t("menu_simple"),
-        textos::t("menu_s1"),
-        textos::t("menu_s2"),
-        textos::t("menu_s3"),
-        textos::t("menu_s4"),
-        textos::t("menu_s5"),
-        textos::t("menu_s9"),
-        textos::t("menu_0quit"),
+        catalog::t("menu_simple"),
+        catalog::t("menu_s1"),
+        catalog::t("menu_s2"),
+        catalog::t("menu_s3"),
+        catalog::t("menu_s4"),
+        catalog::t("menu_s5"),
+        catalog::t("menu_s9"),
+        catalog::t("menu_0quit"),
     ]
 }
 
 /// Rows of the EXPERT menu (the groups).
 pub fn home_expert_lines() -> Vec<String> {
     vec![
-        textos::t("menu_expert"),
-        textos::t("menu_e1"),
-        textos::t("menu_e2"),
-        textos::t("menu_e3"),
-        textos::t("menu_e4"),
-        textos::t("menu_e5"),
-        textos::t("menu_e6"),
-        textos::t("menu_e7"),
-        textos::t("menu_e9"),
-        textos::t("menu_0quit"),
+        catalog::t("menu_expert"),
+        catalog::t("menu_e1"),
+        catalog::t("menu_e2"),
+        catalog::t("menu_e3"),
+        catalog::t("menu_e4"),
+        catalog::t("menu_e5"),
+        catalog::t("menu_e6"),
+        catalog::t("menu_e7"),
+        catalog::t("menu_e9"),
+        catalog::t("menu_0quit"),
     ]
 }
 
@@ -1516,55 +1516,55 @@ pub fn home_expert_lines() -> Vec<String> {
 pub fn group_lines(g: Group) -> Vec<String> {
     match g {
         Group::Runs => vec![
-            textos::t("grp_pasadas"),
-            textos::t("grp_p1"),
-            textos::t("grp_p2"),
-            textos::t("grp_p3"),
-            textos::t("grp_p4"),
-            textos::t("grp_p5"),
-            textos::t("grp_p6"),
-            textos::t("esc_back"),
+            catalog::t("grp_pasadas"),
+            catalog::t("grp_p1"),
+            catalog::t("grp_p2"),
+            catalog::t("grp_p3"),
+            catalog::t("grp_p4"),
+            catalog::t("grp_p5"),
+            catalog::t("grp_p6"),
+            catalog::t("esc_back"),
         ],
         Group::Rescue => vec![
-            textos::t("grp_rescate"),
-            textos::t("grp_r1"),
-            textos::t("grp_r2"),
-            textos::t("esc_back"),
+            catalog::t("grp_rescate"),
+            catalog::t("grp_r1"),
+            catalog::t("grp_r2"),
+            catalog::t("esc_back"),
         ],
         Group::Forensics => vec![
-            textos::t("grp_forense"),
-            textos::t("grp_f1"),
-            textos::t("grp_f2"),
-            textos::t("esc_back"),
+            catalog::t("grp_forense"),
+            catalog::t("grp_f1"),
+            catalog::t("grp_f2"),
+            catalog::t("esc_back"),
         ],
         Group::Maps => vec![
-            textos::t("grp_mapas"),
-            textos::t("grp_m1"),
-            textos::t("grp_m2"),
-            textos::t("grp_m3"),
-            textos::t("grp_m4"),
-            textos::t("grp_m5"),
-            textos::t("grp_m6"),
-            textos::t("esc_back"),
+            catalog::t("grp_mapas"),
+            catalog::t("grp_m1"),
+            catalog::t("grp_m2"),
+            catalog::t("grp_m3"),
+            catalog::t("grp_m4"),
+            catalog::t("grp_m5"),
+            catalog::t("grp_m6"),
+            catalog::t("esc_back"),
         ],
         Group::Media => vec![
-            textos::t("grp_medio"),
-            textos::t("grp_d1"),
-            textos::t("grp_d2"),
-            textos::t("grp_d3"),
-            textos::t("grp_d4"),
-            textos::t("esc_back"),
+            catalog::t("grp_medio"),
+            catalog::t("grp_d1"),
+            catalog::t("grp_d2"),
+            catalog::t("grp_d3"),
+            catalog::t("grp_d4"),
+            catalog::t("esc_back"),
         ],
     }
 }
 
 /// Rows of the TARGET screen: the detected units, the chosen one marked.
 pub fn target_lines(state: &AppState) -> Vec<String> {
-    let mut v = vec![textos::t("obj_title")];
+    let mut v = vec![catalog::t("obj_title")];
     for (i, m) in state.targets.iter().enumerate() {
         let sel = if i == state.target { "▶ " } else { "  " };
-        let gate = if m.gate_image() { textos::t("obj_gate") } else { String::new() };
-        let resume = if m.resumable { textos::t("obj_resumable") } else { String::new() };
+        let gate = if m.gate_image() { catalog::t("obj_gate") } else { String::new() };
+        let resume = if m.resumable { catalog::t("obj_resumable") } else { String::new() };
         v.push(format!(
             "{sel}{}. {} — {} · {}{}{}",
             i + 1,
@@ -1575,21 +1575,21 @@ pub fn target_lines(state: &AppState) -> Vec<String> {
             resume
         ));
     }
-    v.push(textos::t("obj_r_hint"));
+    v.push(catalog::t("obj_r_hint"));
     v
 }
 
 /// Rows of the RESUME screen: checkpoints found on disk that left sectors
 /// pending.
 pub fn resume_lines(state: &AppState) -> Vec<String> {
-    let mut v = vec![textos::t("resume_title")];
+    let mut v = vec![catalog::t("resume_title")];
     if state.pending.is_empty() {
-        v.push(textos::t("resume_none"));
+        v.push(catalog::t("resume_none"));
     }
     for (i, p) in state.pending.iter().enumerate() {
-        v.push(textos::tf("resume_row", &[&(i + 1), &(p.unit), &(action_label(p.action))]));
+        v.push(catalog::tf("resume_row", &[&(i + 1), &(p.unit), &(action_label(p.action))]));
     }
-    v.push(textos::t("resume_keys"));
+    v.push(catalog::t("resume_keys"));
     v
 }
 
@@ -1598,25 +1598,25 @@ pub fn resume_lines(state: &AppState) -> Vec<String> {
 pub fn tuning_lines(state: &AppState, solido: bool) -> Vec<String> {
     let a = &state.tuning;
     let durabilidad = match a.sync {
-        None => textos::t("adj_sync_auto"),
-        Some(crate::engine::SyncLevel::Off) => textos::t("adj_sync_off"),
-        Some(crate::engine::SyncLevel::Checkpoint) => textos::t("adj_sync_cp"),
-        Some(crate::engine::SyncLevel::Every) => textos::t("adj_sync_every"),
-        Some(crate::engine::SyncLevel::Sector) => textos::t("adj_sync_sector"),
+        None => catalog::t("adj_sync_auto"),
+        Some(crate::engine::SyncLevel::Off) => catalog::t("adj_sync_off"),
+        Some(crate::engine::SyncLevel::Checkpoint) => catalog::t("adj_sync_cp"),
+        Some(crate::engine::SyncLevel::Every) => catalog::t("adj_sync_every"),
+        Some(crate::engine::SyncLevel::Sector) => catalog::t("adj_sync_sector"),
     };
     let jobs = a.jobs.map(|j| j.to_string()).unwrap_or_else(|| "OFF".into());
     let jobs_puerta = if solido {
-        textos::tf("adj_jobs_on", &[&(crate::engine::MAX_JOBS)])
+        catalog::tf("adj_jobs_on", &[&(crate::engine::MAX_JOBS)])
     } else {
-        textos::t("adj_jobs_off")
+        catalog::t("adj_jobs_off")
     };
     vec![
-        textos::t("adj_title"),
-        textos::tf("adj_row1", &[&(a.bulk)]),
-        textos::tf("adj_row2", &[&(if a.prefetch { "ON" } else { "OFF" })]),
-        textos::tf("adj_row3", &[&(jobs), &(jobs_puerta)]),
-        textos::tf("adj_row4", &[&(durabilidad)]),
-        textos::tf(
+        catalog::t("adj_title"),
+        catalog::tf("adj_row1", &[&(a.bulk)]),
+        catalog::tf("adj_row2", &[&(if a.prefetch { "ON" } else { "OFF" })]),
+        catalog::tf("adj_row3", &[&(jobs), &(jobs_puerta)]),
+        catalog::tf("adj_row4", &[&(durabilidad)]),
+        catalog::tf(
             "adj_row5",
             &[&match a.compare {
                 Some(true) => "ON",
@@ -1624,17 +1624,17 @@ pub fn tuning_lines(state: &AppState, solido: bool) -> Vec<String> {
                 None => "AUTO",
             }],
         ),
-        textos::tf("adj_row6", &[&(a.block_cap), &(a.retries)]),
-        textos::tf(
+        catalog::tf("adj_row6", &[&(a.block_cap), &(a.retries)]),
+        catalog::tf(
             "adj_row7",
             &[&match a.window {
                 Some((s, e)) => format!("{s}..{e}"),
                 None => "—".to_string(),
             }],
         ),
-        textos::t("adj_keys"),
-        textos::t("adj_parity"),
-        textos::t("adj_esc"),
+        catalog::t("adj_keys"),
+        catalog::t("adj_parity"),
+        catalog::t("adj_esc"),
     ]
 }
 
@@ -1688,7 +1688,7 @@ fn tuning_current(state: &AppState, campo: u8) -> String {
         6 => format!("{} {}", a.block_cap, a.retries),
         7 => match a.window {
             Some((s, e)) => format!("{s}..{e}"),
-            None => textos::t("adj_full"),
+            None => catalog::t("adj_full"),
         },
         _ => String::new(),
     }
@@ -1698,7 +1698,7 @@ fn tuning_current(state: &AppState, campo: u8) -> String {
 /// highlighted (click≡key on the row), a gate with its reason when it is closed, or
 /// the CLI's inline grammar for the free-value fields.
 pub fn tuning_field_lines(state: &AppState, campo: u8, solido: bool, _dominio: u64) -> Vec<String> {
-    let nombre = textos::t(match campo {
+    let nombre = catalog::t(match campo {
         1 => "adj_n1",
         2 => "adj_n2",
         3 => "adj_n3",
@@ -1708,18 +1708,18 @@ pub fn tuning_field_lines(state: &AppState, campo: u8, solido: bool, _dominio: u
         _ => "adj_n7",
     });
     let mut v = vec![
-        textos::tf("scr_ajuste_campo", &[&(nombre)]),
-        textos::tf("adj_campo_cur", &[&(tuning_current(state, campo))]),
+        catalog::tf("scr_ajuste_campo", &[&(nombre)]),
+        catalog::tf("adj_campo_cur", &[&(tuning_current(state, campo))]),
     ];
     let opts = tuning_options(campo, solido);
     if opts.is_empty() {
         if campo == 3 {
             // puerta: mismo motivo que la fila del panel; nada que ofrecer
-            v.push(textos::t("adj_jobs_off"));
+            v.push(catalog::t("adj_jobs_off"));
         } else if campo == 6 {
-            v.push(textos::t("adj_free6"));
+            v.push(catalog::t("adj_free6"));
         } else {
-            v.push(textos::t("adj_free7"));
+            v.push(catalog::t("adj_free7"));
         }
         // T38: sin opciones la lectura es un ask libre que YA estrena la
         // pregunta; ponerla también en el frame la pintaba dos veces.
@@ -1733,7 +1733,7 @@ pub fn tuning_field_lines(state: &AppState, campo: u8, solido: bool, _dominio: u
             v.push(format!("  {}. {}", i + 1, op));
         }
     }
-    v.push(textos::t("adj_campo_q"));
+    v.push(catalog::t("adj_campo_q"));
     v
 }
 
@@ -1759,17 +1759,17 @@ pub fn tuning_edit(
         Some(5) => "5",
         Some(6) => "6",
         Some(_) => "7",
-        None => return Err(textos::tf("adj_err_field", &[&(campo.trim())])),
+        None => return Err(catalog::tf("adj_err_field", &[&(campo.trim())])),
     };
     match campo {
         "1" => {
             let Some(v) = args.first() else {
-                return Err(textos::t("adj_err_bulk_value"));
+                return Err(catalog::t("adj_err_bulk_value"));
             };
             match v.parse::<usize>() {
                 Ok(n) if state.set_bulk(n) => Ok(()),
-                Ok(n) => Err(textos::tf("adj_err_bulk_bad", &[&(n)])),
-                Err(_) => Err(textos::t("adj_err_number")),
+                Ok(n) => Err(catalog::tf("adj_err_bulk_bad", &[&(n)])),
+                Err(_) => Err(catalog::t("adj_err_number")),
             }
         }
         "2" => match args.first().map(|s| s.trim().to_ascii_lowercase()).as_deref() {
@@ -1781,16 +1781,16 @@ pub fn tuning_edit(
                 state.set_prefetch(false);
                 Ok(())
             }
-            _ => Err(textos::t("adj_err_prefetch")),
+            _ => Err(catalog::t("adj_err_prefetch")),
         },
         "3" => {
             let Some(v) = args.first() else {
-                return Err(textos::t("adj_err_jobs_value"));
+                return Err(catalog::t("adj_err_jobs_value"));
             };
             match v.parse::<usize>() {
                 Ok(n) if state.set_jobs(n, solido) => Ok(()),
-                Ok(n) => Err(textos::tf("adj_err_jobs_off", &[&(n)])),
-                Err(_) => Err(textos::t("adj_err_number")),
+                Ok(n) => Err(catalog::tf("adj_err_jobs_off", &[&(n)])),
+                Err(_) => Err(catalog::t("adj_err_number")),
             }
         }
         "4" => {
@@ -1816,7 +1816,7 @@ pub fn tuning_edit(
                     state.set_sync(Some(crate::engine::SyncLevel::Sector));
                     Ok(())
                 }
-                _ => Err(textos::t("adj_err_dur")),
+                _ => Err(catalog::t("adj_err_dur")),
             }
         }
         "5" => match args.first().map(|s| s.trim().to_ascii_lowercase()).as_deref() {
@@ -1832,11 +1832,11 @@ pub fn tuning_edit(
                 state.set_compare(None);
                 Ok(())
             }
-            _ => Err(textos::t("adj_err_verify")),
+            _ => Err(catalog::t("adj_err_verify")),
         },
         "6" => {
             let (Some(b), Some(r)) = (args.first(), args.get(1)) else {
-                return Err(textos::t("adj_err_block"));
+                return Err(catalog::t("adj_err_block"));
             };
             match (b.parse::<usize>(), r.parse::<u32>()) {
                 (Ok(b), Ok(r)) => {
@@ -1844,7 +1844,7 @@ pub fn tuning_edit(
                     state.set_retries(r);
                     Ok(())
                 }
-                _ => Err(textos::t("adj_err_block_nums")),
+                _ => Err(catalog::t("adj_err_block_nums")),
             }
         }
         "7" => match (args.first(), args.get(1)) {
@@ -1854,12 +1854,12 @@ pub fn tuning_edit(
             }
             (Some(s), Some(e)) => match (s.parse::<u64>(), e.parse::<u64>()) {
                 (Ok(s), Ok(e)) if state.set_window(Some(s), Some(e), dominio) => Ok(()),
-                (Ok(s), Ok(e)) => Err(textos::tf("adj_err_window", &[&(s), &(e), &(dominio)])),
-                _ => Err(textos::t("adj_err_range")),
+                (Ok(s), Ok(e)) => Err(catalog::tf("adj_err_window", &[&(s), &(e), &(dominio)])),
+                _ => Err(catalog::t("adj_err_range")),
             },
-            _ => Err(textos::t("adj_err_window_pair")),
+            _ => Err(catalog::t("adj_err_window_pair")),
         },
-        _ => Err(textos::tf("adj_err_field", &[&(campo)])),
+        _ => Err(catalog::tf("adj_err_field", &[&(campo)])),
     }
 }
 
@@ -1876,14 +1876,14 @@ pub fn tuning_edit(
 pub fn islands_lines(state: &AppState, islas: &[crate::mapfile::Island]) -> Vec<String> {
     // Ancho útil máximo del frame: ANCHO_MAX (78) − 2 bordes − 1 margen tras ║.
     const ANCHO_FILA: usize = 75;
-    let plural = if islas.len() == 1 { textos::t("isl_singular") } else { textos::t("isl_plural") };
-    let mut v = vec![textos::tf("isl_title", &[&(islas.len()), &(plural)])];
+    let plural = if islas.len() == 1 { catalog::t("isl_singular") } else { catalog::t("isl_plural") };
+    let mut v = vec![catalog::tf("isl_title", &[&(islas.len()), &(plural)])];
     // T47: con el mismo mapa, ISLOTES y las «áreas» de `maps status` dan
     // cuentas distintas y en pantalla se leía como contradicción. No lo es:
     // islotes fusiona tramos no-buenos contiguos aunque difiera el estado y
     // traga huecos sin mapear. Se dice aquí, junto al número que sorprende.
     if islas.len() > 1 {
-        v.push(textos::t("isl_note_fusion"));
+        v.push(catalog::t("isl_note_fusion"));
     }
     // T43: con la altura conocida (el renderer la ajusta) la lista sale por
     // páginas y el paginador dice cuántas filas muestra y cuántas hay. Sin
@@ -1910,46 +1910,46 @@ pub fn islands_lines(state: &AppState, islas: &[crate::mapfile::Island]) -> Vec<
         let (llena, media, esencia) = if isl.scraped == isl.len {
             (
                 if isl.retries_max > 0 {
-                    textos::tf("isl_full_scratch", &[&(isl.retries_max)])
+                    catalog::tf("isl_full_scratch", &[&(isl.retries_max)])
                 } else {
-                    textos::t("isl_full_scratch2")
+                    catalog::t("isl_full_scratch2")
                 },
                 if isl.retries_max > 0 {
-                    textos::tf("isl_mid_scratch", &[&(isl.retries_max)])
+                    catalog::tf("isl_mid_scratch", &[&(isl.retries_max)])
                 } else {
-                    textos::t("isl_ess_scratch")
+                    catalog::t("isl_ess_scratch")
                 },
-                textos::t("isl_ess_scratch"),
+                catalog::t("isl_ess_scratch"),
             )
         } else if isl.failed == isl.len {
             (
                 if isl.retries_max > 0 {
-                    textos::tf("isl_full_failed", &[&(isl.retries_max)])
+                    catalog::tf("isl_full_failed", &[&(isl.retries_max)])
                 } else {
-                    textos::t("isl_ess_failed")
+                    catalog::t("isl_ess_failed")
                 },
                 if isl.retries_max > 0 {
-                    textos::tf("isl_mid_failed", &[&(isl.retries_max)])
+                    catalog::tf("isl_mid_failed", &[&(isl.retries_max)])
                 } else {
-                    textos::t("isl_ess_failed")
+                    catalog::t("isl_ess_failed")
                 },
-                textos::t("isl_ess_failed"),
+                catalog::t("isl_ess_failed"),
             )
         } else {
             let p = isl.failed as f64 * 100.0 / isl.len as f64;
             let q = isl.scraped as f64 * 100.0 / isl.len as f64;
             (
-                textos::tf("isl_full_mix", &[&format!("{:.0}", p), &format!("{:.0}", q), &(isl.retries_max)]),
-                textos::tf("isl_mid_mix", &[&format!("{:.0}", p), &format!("{:.0}", q)]),
+                catalog::tf("isl_full_mix", &[&format!("{:.0}", p), &format!("{:.0}", q), &(isl.retries_max)]),
+                catalog::tf("isl_mid_mix", &[&format!("{:.0}", p), &format!("{:.0}", q)]),
                 // la esencia nombra la clase mayoritaria con su proporción
                 if isl.failed >= isl.scraped {
-                    textos::tf("isl_ess_pend", &[&format!("{:.0}", p)])
+                    catalog::tf("isl_ess_pend", &[&format!("{:.0}", p)])
                 } else {
-                    textos::tf("isl_ess_agot", &[&format!("{:.0}", q)])
+                    catalog::tf("isl_ess_agot", &[&format!("{:.0}", q)])
                 },
             )
         };
-        let base = textos::tf("isl_row", &[&(if marcado { "■" } else { "□" }), &(i + 1), &(isl.start), &(isl.start + isl.len), &(isl.len), &format!("{:.2}", (isl.len * 512) as f64 / 1_048_576.0)]);
+        let base = catalog::tf("isl_row", &[&(if marcado { "■" } else { "□" }), &(i + 1), &(isl.start), &(isl.start + isl.len), &(isl.len), &format!("{:.2}", (isl.len * 512) as f64 / 1_048_576.0)]);
         let situacion = [llena, media, esencia]
             .into_iter()
             .find(|s| base.chars().count() + 3 + s.chars().count() <= ANCHO_FILA)
@@ -1961,12 +1961,12 @@ pub fn islands_lines(state: &AppState, islas: &[crate::mapfile::Island]) -> Vec<
         });
     }
     if filas > 0 && paginas > 1 {
-        v.push(textos::tf(
+        v.push(catalog::tf(
             "isl_pager",
             &[&(ini + 1), &fin, &(islas.len()), &(pagina + 1), &paginas],
         ));
     }
-    v.push(textos::t("isl_master_note"));
+    v.push(catalog::t("isl_master_note"));
     v
 }
 
@@ -1980,10 +1980,10 @@ fn file_name(p: &Path) -> String {
 
 /// Suffix of the derived-window artifact: it follows the interface language
 /// (T44: with the English UI the artifact used to come out with a Spanish name).
-fn window_suffix(l: textos::Lang) -> &'static str {
+fn window_suffix(l: catalog::Lang) -> &'static str {
     match l {
-        textos::Lang::Es => ".ventana.map",
-        textos::Lang::En => ".window.map",
+        catalog::Lang::Es => ".ventana.map",
+        catalog::Lang::En => ".window.map",
     }
 }
 
@@ -2031,20 +2031,20 @@ pub fn derived_window(
         .filter_map(|i| state.islands.get(*i))
         .collect();
     if marcados.is_empty() {
-        return Err(textos::t("wnd_err_none"));
+        return Err(catalog::t("wnd_err_none"));
     }
     let start = marcados.iter().map(|i| i.start).min().unwrap_or(0);
     let end = marcados.iter().map(|i| i.end).max().unwrap_or(0);
     if end > u32::MAX as u64 {
-        return Err(textos::tf("wnd_err_domain", &[&(end), &(u32::MAX)]));
+        return Err(catalog::tf("wnd_err_domain", &[&(end), &(u32::MAX)]));
     }
     let pendientes = [crate::mapfile::MapStatus::Failed, crate::mapfile::MapStatus::Scraped];
     let tramos = mapa.pending_ranges(start, end, &pendientes).len();
     if tramos == 0 {
-        return Err(textos::t("wnd_err_no_ranges"));
+        return Err(catalog::t("wnd_err_no_ranges"));
     }
     let mut artefacto = maestro.to_string_lossy().into_owned();
-    artefacto.push_str(window_suffix(textos::lang()));
+    artefacto.push_str(window_suffix(catalog::lang()));
     Ok(IslandWindow {
         start: start as u32,
         end: end as u32,
@@ -2061,25 +2061,25 @@ pub fn derived_window(
 /// click to translate here, but wrapping would misalign the frame.
 pub fn window_lines(v: &IslandWindow, maestro: &Path) -> Vec<String> {
     let marcados = if v.marked == 1 {
-        textos::t("wnd_marked1")
+        catalog::t("wnd_marked1")
     } else {
-        textos::tf("wnd_markedn", &[&(v.marked)])
+        catalog::tf("wnd_markedn", &[&(v.marked)])
     };
     vec![
-        textos::tf("wnd_summary", &[&(marcados), &(v.start), &(v.end), &(v.sectors), &format!("{:.2}", v.sectors as f64 * 512.0 / 1_048_576.0)]),
-        textos::tf("wnd_ranges", &[&(pending_spans_menu(v.spans))]),
-        textos::t("wnd_master_note"),
-        textos::tf("wnd_files", &[&(file_name(maestro)), &(file_name(&v.artifact))]),
-        textos::t("wnd_gates"),
-        textos::t("wnd_launch"),
+        catalog::tf("wnd_summary", &[&(marcados), &(v.start), &(v.end), &(v.sectors), &format!("{:.2}", v.sectors as f64 * 512.0 / 1_048_576.0)]),
+        catalog::tf("wnd_ranges", &[&(pending_spans_menu(v.spans))]),
+        catalog::t("wnd_master_note"),
+        catalog::tf("wnd_files", &[&(file_name(maestro)), &(file_name(&v.artifact))]),
+        catalog::t("wnd_gates"),
+        catalog::t("wnd_launch"),
     ]
 }
 
 fn pending_spans_menu(n: usize) -> String {
     if n == 1 {
-        textos::t("wnd_tramo1")
+        catalog::t("wnd_tramo1")
     } else {
-        textos::tf("wnd_tramos", &[&(n)])
+        catalog::tf("wnd_tramos", &[&(n)])
     }
 }
 
@@ -2156,10 +2156,10 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
         loop {
             let mut lines = target_lines(&state);
             if state.targets.is_empty() {
-                lines.insert(1, textos::t("rt_no_native"));
+                lines.insert(1, catalog::t("rt_no_native"));
             }
-            view.show_screen(&textos::t("scr_objetivo"), &lines);
-            let key = match io.read_key(&textos::t("rt_choose_r")) {
+            view.show_screen(&catalog::t("scr_objetivo"), &lines);
+            let key = match io.read_key(&catalog::t("rt_choose_r")) {
                 Some(k) => k,
                 None => return ExitCode::SUCCESS, // terminal cerrado
             };
@@ -2169,7 +2169,7 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                     return ExitCode::SUCCESS;
                 }
                 Key::Char('r') => {
-                    match ask(io, &textos::t("rt_path_q")) {
+                    match ask(io, &catalog::t("rt_path_q")) {
                         Some(line) => {
                             if is_back_request(&line) {
                                 continue; // Esc en el prompt vivo = cancelar
@@ -2180,7 +2180,7 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                                     state.target = state.targets.len() - 1;
                                     break;
                                 }
-                                None => println_safe!("{}", textos::tf("rt_bad_unit", &[&(line)])),
+                                None => println_safe!("{}", catalog::tf("rt_bad_unit", &[&(line)])),
                             }
                         }
                         None => return ExitCode::SUCCESS,
@@ -2205,7 +2205,7 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
             // la bandera) vuelve al prompt; EOF sale limpio.
             let mut elegido = None;
             loop {
-                match ask(io, &textos::t("rt_unit_q")) {
+                match ask(io, &catalog::t("rt_unit_q")) {
                     None => break,
                     Some(line) => {
                         // El vivo entrega ESC y Ctrl+C como «esc» y bajo
@@ -2225,7 +2225,7 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                                 break;
                             }
                             None => {
-                                eprintln_safe!("{}", textos::tf("rt_bad_unit", &[&(line)]));
+                                eprintln_safe!("{}", catalog::tf("rt_bad_unit", &[&(line)]));
                             }
                         }
                     }
@@ -2280,13 +2280,13 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
             Screen::Target => {
                 state.targets = targets_for(&o, &ctx);
                 let lines = target_lines(&state);
-                view.show_screen(&textos::t("scr_objetivo"), &lines);
-                let key = match io.read_key(&textos::t("rt_choose_r")) {
+                view.show_screen(&catalog::t("scr_objetivo"), &lines);
+                let key = match io.read_key(&catalog::t("rt_choose_r")) {
                     Some(k) => k,
                     None => return ExitCode::SUCCESS,
                 };
                 if key == Key::Char('r') {
-                    match ask(io, &textos::t("rt_path_q")) {
+                    match ask(io, &catalog::t("rt_path_q")) {
                         Some(line) => {
                             if is_back_request(&line) {
                                 // Esc en el prompt vivo = cancelar (jamás una ruta)
@@ -2295,7 +2295,7 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                                     Some(t) => {
                                         view.with_plain(&mut |_v| try_change_target(&mut o, &mut ctx, t.clone()))
                                     }
-                                    None => println_safe!("{}", textos::tf("rt_bad_unit", &[&(line)])),
+                                    None => println_safe!("{}", catalog::tf("rt_bad_unit", &[&(line)])),
                                 }
                             }
                         }
@@ -2317,9 +2317,9 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                 let expert = state.screen == Screen::HomeExpert;
                 let mut lines = vec![objective_bar(&ctx)];
                 lines.extend(if expert { home_expert_lines() } else { home_simple_lines() });
-                let titulo = if expert { textos::t("scr_expert") } else { textos::t("scr_simple") };
+                let titulo = if expert { catalog::t("scr_expert") } else { catalog::t("scr_simple") };
                 view.show_screen(&titulo, &lines);
-                let key = match io.read_key(&textos::t("rt_choose")) {
+                let key = match io.read_key(&catalog::t("rt_choose")) {
                     Some(k) => k,
                     None => return ExitCode::SUCCESS,
                 };
@@ -2328,14 +2328,14 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                     return ExitCode::SUCCESS;
                 }
                 if state.take_bad_notice() {
-                    view.nota(&textos::t("rt_bad_option"));
+                    view.nota(&catalog::t("rt_bad_option"));
                 }
             }
             Screen::Group(g) => {
                 let mut lines = vec![objective_bar(&ctx)];
                 lines.extend(group_lines(g));
-                view.show_screen(&textos::t("scr_group"), &lines);
-                let key = match io.read_key(&textos::t("rt_choose")) {
+                view.show_screen(&catalog::t("scr_group"), &lines);
+                let key = match io.read_key(&catalog::t("rt_choose")) {
                     Some(k) => k,
                     None => return ExitCode::SUCCESS,
                 };
@@ -2344,20 +2344,20 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                     return ExitCode::SUCCESS;
                 }
                 if state.take_bad_notice() {
-                    view.nota(&textos::t("rt_bad_option"));
+                    view.nota(&catalog::t("rt_bad_option"));
                 }
             }
             Screen::Launch(a) => {
                 let mut lines = vec![objective_bar(&ctx)];
                 lines.extend(launch_lines(&state, &ctx, &o, a, state.window.as_ref()));
-                view.show_screen(&textos::tf("scr_launch", &[&(action_label(a))]), &lines);
-                let key = match io.read_key(&textos::t("rt_exec_q")) {
+                view.show_screen(&catalog::tf("scr_launch", &[&(action_label(a))]), &lines);
+                let key = match io.read_key(&catalog::t("rt_exec_q")) {
                     Some(k) => k,
                     None => return ExitCode::SUCCESS,
                 };
                 let tr = state.next(key);
                 if state.take_bad_notice() {
-                    view.nota(&textos::t("rt_bad_option"));
+                    view.nota(&catalog::t("rt_bad_option"));
                 }
                 match tr {
                     Transition::Execute(a2) => {
@@ -2366,7 +2366,7 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                         });
                     }
                     Transition::AskWord { action: _, es, en } => {
-                        let prompt = textos::tf("rt_word_q", &[&(es), &(en)]);
+                        let prompt = catalog::tf("rt_word_q", &[&(es), &(en)]);
                         let Some(word) = ask(io, &prompt) else {
                             return ExitCode::SUCCESS;
                         };
@@ -2374,11 +2374,11 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                             Transition::Execute(a2) => view.with_plain(&mut |v| {
                                 launch_action(io, v, &mut o, &mut ctx, &mut state, a2, &mut ultimo)
                             }),
-                            _ => println_safe!("{}", textos::t("rt_no_confirm")),
+                            _ => println_safe!("{}", catalog::t("rt_no_confirm")),
                         }
                     }
                     Transition::AskOverwrite(_) => {
-                        let Some(ans) = ask(io, &textos::t("rt_overwrite_q")) else {
+                        let Some(ans) = ask(io, &catalog::t("rt_overwrite_q")) else {
                             return ExitCode::SUCCESS;
                         };
                         let yes = ans.trim().eq_ignore_ascii_case("y");
@@ -2396,8 +2396,8 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                 state.pending = pending_from(&o);
                 let mut lines = vec![objective_bar(&ctx)];
                 lines.extend(resume_lines(&state));
-                view.show_screen(&textos::t("scr_reanudar"), &lines);
-                let key = match io.read_key(&textos::t("rt_choose")) {
+                view.show_screen(&catalog::t("scr_reanudar"), &lines);
+                let key = match io.read_key(&catalog::t("rt_choose")) {
                     Some(k) => k,
                     None => return ExitCode::SUCCESS,
                 };
@@ -2417,7 +2417,7 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                     }
                 }
                 if state.take_bad_notice() {
-                    view.nota(&textos::t("rt_bad_option"));
+                    view.nota(&catalog::t("rt_bad_option"));
                 }
             }
             Screen::Tuning => {
@@ -2430,8 +2430,8 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                     lines.push(format!("⚠ {n}"));
                 }
                 lines.extend(tuning_lines(&state, solido));
-                view.show_screen(&textos::t("scr_ajuste"), &lines);
-                let line = match ask(io, &textos::t("rt_ajuste_q")) {
+                view.show_screen(&catalog::t("scr_ajuste"), &lines);
+                let line = match ask(io, &catalog::t("rt_ajuste_q")) {
                     Some(l) => l,
                     None => return ExitCode::SUCCESS,
                 };
@@ -2471,10 +2471,10 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                     lines.push(format!("⚠ {nn}"));
                 }
                 lines.extend(tuning_field_lines(&state, n, solido, dominio));
-                view.show_screen(&textos::t("scr_ajuste"), &lines);
+                view.show_screen(&catalog::t("scr_ajuste"), &lines);
                 let opts = tuning_options(n, solido);
                 if opts.is_empty() {
-                    let line = match ask(io, &textos::t("adj_campo_q")) {
+                    let line = match ask(io, &catalog::t("adj_campo_q")) {
                         Some(l) => l,
                         None => return ExitCode::SUCCESS,
                     };
@@ -2495,7 +2495,7 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                     }
                     continue;
                 }
-                let key = match io.read_key(&textos::t("rt_choose")) {
+                let key = match io.read_key(&catalog::t("rt_choose")) {
                     Some(k) => k,
                     None => return ExitCode::SUCCESS,
                 };
@@ -2532,12 +2532,12 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                     // lo anuncia y Enter lo lanza; el HTML se muestra tal cual.
                     let lines = vec![
                         objective_bar(&ctx),
-                        textos::t("rt_surf_ann"),
-                        textos::t("rt_surf_dom"),
-                        textos::t("rt_launch_keys2"),
+                        catalog::t("rt_surf_ann"),
+                        catalog::t("rt_surf_dom"),
+                        catalog::t("rt_launch_keys2"),
                     ];
-                    view.show_screen(&textos::t("scr_maps_surf"), &lines);
-                    let key = match io.read_key(&textos::t("rt_launch_q2")) {
+                    view.show_screen(&catalog::t("scr_maps_surf"), &lines);
+                    let key = match io.read_key(&catalog::t("rt_launch_q2")) {
                         Some(k) => k,
                         None => return ExitCode::SUCCESS,
                     };
@@ -2582,12 +2582,12 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                         pause_view(io);
                     });
                     let lines = vec![
-                        textos::t("st_selftest_keys"),
-                        textos::t("st_selftest_note"),
-                        textos::t("esc_back"),
+                        catalog::t("st_selftest_keys"),
+                        catalog::t("st_selftest_note"),
+                        catalog::t("esc_back"),
                     ];
-                    view.show_screen(&textos::t("scr_selftest"), &lines);
-                    let key = match io.read_key(&textos::t("rt_letter_q")) {
+                    view.show_screen(&catalog::t("scr_selftest"), &lines);
+                    let key = match io.read_key(&catalog::t("rt_letter_q")) {
                         Some(k) => k,
                         None => return ExitCode::SUCCESS,
                     };
@@ -2610,15 +2610,15 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                 let derivada: Option<Result<IslandWindow, String>> = o.map_path.as_ref().map(|mp| {
                     match crate::mapfile::MapFile::load(mp) {
                         Ok(mapa) => derived_window(&state, mp, &mapa),
-                        Err(e) => Err(textos::tf("rt_map_read_err", &[&(e)])),
+                        Err(e) => Err(catalog::tf("rt_map_read_err", &[&(e)])),
                     }
                 });
                 match derivada {
                     Some(Ok(v)) => {
                         let mut lines = vec![objective_bar(&ctx)];
                         lines.extend(window_lines(&v, o.map_path.as_ref().unwrap()));
-                        view.show_screen(&textos::t("scr_islotes_ventana"), &lines);
-                        let key = match io.read_key(&textos::t("rt_wnd_launch_q")) {
+                        view.show_screen(&catalog::t("scr_islotes_ventana"), &lines);
+                        let key = match io.read_key(&catalog::t("rt_wnd_launch_q")) {
                             Some(k) => k,
                             None => return ExitCode::SUCCESS,
                         };
@@ -2631,10 +2631,10 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                     }
                     Some(Err(e)) => {
                         view.show_screen(
-                            &textos::t("scr_islotes_ventana"),
-                            &[objective_bar(&ctx), e, textos::t("esc_back_list")],
+                            &catalog::t("scr_islotes_ventana"),
+                            &[objective_bar(&ctx), e, catalog::t("esc_back_list")],
                         );
-                        match io.read_key(&textos::t("esc_back_q")) {
+                        match io.read_key(&catalog::t("esc_back_q")) {
                             Some(k) => {
                                 state.window = None;
                                 if matches!(state.next(k), Transition::Quit) {
@@ -2646,14 +2646,14 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                     }
                     None => {
                         view.show_screen(
-                            &textos::t("scr_islotes_ventana"),
+                            &catalog::t("scr_islotes_ventana"),
                             &[
                                 objective_bar(&ctx),
-                                textos::t("wnd_need_map"),
-                                textos::t("esc_back"),
+                                catalog::t("wnd_need_map"),
+                                catalog::t("esc_back"),
                             ],
                         );
-                        match io.read_key(&textos::t("esc_back_q")) {
+                        match io.read_key(&catalog::t("esc_back_q")) {
                             Some(k) => {
                                 state.window = None;
                                 if matches!(state.next(k), Transition::Quit) {
@@ -2700,12 +2700,12 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                         // Lo que se hereda del mapfile (T34) también cuenta.
                         let bar = objective_bar(&ctx);
                         let plural = if islas.len() == 1 {
-                            textos::t("isl_singular")
+                            catalog::t("isl_singular")
                         } else {
-                            textos::t("isl_plural")
+                            catalog::t("isl_plural")
                         };
-                        let titulo = textos::tf("isl_title", &[&(islas.len()), &plural]);
-                        let nota = textos::t("isl_master_note");
+                        let titulo = catalog::tf("isl_title", &[&(islas.len()), &plural]);
+                        let nota = catalog::t("isl_master_note");
                         let mut acompañantes: Vec<String> =
                             vec![bar, titulo, nota, "x".to_string()];
                         if islas.len() > 1 {
@@ -2713,7 +2713,7 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                             acompañantes.push("x".to_string());
                         }
                         if let Some(m) = &heredado {
-                            acompañantes.push(textos::tf("rt_map_adopted", &[&(m.display())]));
+                            acompañantes.push(catalog::tf("rt_map_adopted", &[&(m.display())]));
                         }
                         if let Some(nn) = &nota_islotes {
                             acompañantes.push(nn.clone());
@@ -2723,14 +2723,14 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                         state.fit_islands(view.rows_for(&acompañan).unwrap_or(0));
                         let mut lines = vec![acompañantes[0].clone()];
                         if let Some(m) = &heredado {
-                            lines.push(textos::tf("rt_map_adopted", &[&(m.display())]));
+                            lines.push(catalog::tf("rt_map_adopted", &[&(m.display())]));
                         }
                         lines.extend(islands_lines(&state, &islas));
                         if let Some(nn) = &nota_islotes {
                             lines.push(nn.clone());
                         }
-                        view.show_screen(&textos::t("scr_islotes"), &lines);
-                        let key = match io.read_key(&textos::t("rt_isl_q")) {
+                        view.show_screen(&catalog::t("scr_islotes"), &lines);
+                        let key = match io.read_key(&catalog::t("rt_isl_q")) {
                             Some(k) => k,
                             None => return ExitCode::SUCCESS,
                         };
@@ -2740,7 +2740,7 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                         // El click ya trae el número completo (paridad RF-3).
                         let tecleo = match key {
                             Key::Num(n) if n >= 1 && !io.after_click() && n <= 9 => {
-                                match io.read_number_from(&textos::t("rt_isl_num_q"), n) {
+                                match io.read_number_from(&catalog::t("rt_isl_num_q"), n) {
                                     Some(m) => Key::Num(m),
                                     None => Key::Esc,
                                 }
@@ -2758,22 +2758,22 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                         // «invalid option» genérico.
                         nota_islotes = match (state.take_bad_notice(), tecleo) {
                             (true, Key::Num(n)) => {
-                                Some(textos::tf("isl_bad_num", &[&(n), &(state.islands.len())]))
+                                Some(catalog::tf("isl_bad_num", &[&(n), &(state.islands.len())]))
                             }
-                            (true, _) => Some(textos::t("rt_bad_option")),
+                            (true, _) => Some(catalog::t("rt_bad_option")),
                             (false, _) => None,
                         };
                     }
                     Some(Err(e)) => {
                         view.show_screen(
-                            &textos::t("scr_islotes"),
+                            &catalog::t("scr_islotes"),
                             &[
                                 objective_bar(&ctx),
-                                textos::tf("isl_map_read_err", &[&(e)]),
-                                textos::t("esc_back"),
+                                catalog::tf("isl_map_read_err", &[&(e)]),
+                                catalog::t("esc_back"),
                             ],
                         );
-                        match io.read_key(&textos::t("esc_back_q")) {
+                        match io.read_key(&catalog::t("esc_back_q")) {
                             Some(k) => {
                                 if matches!(state.next(k), Transition::Quit) {
                                     return ExitCode::SUCCESS;
@@ -2785,9 +2785,9 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                     None => {
                         let mut lines = vec![objective_bar(&ctx)];
                         lines.extend(islands_without_map(&state));
-                        lines.push(textos::t("esc_back"));
-                        view.show_screen(&textos::t("scr_islotes"), &lines);
-                        match io.read_key(&textos::t("esc_back_q")) {
+                        lines.push(catalog::t("esc_back"));
+                        view.show_screen(&catalog::t("scr_islotes"), &lines);
+                        match io.read_key(&catalog::t("esc_back_q")) {
                             Some(k) => {
                                 if matches!(state.next(k), Transition::Quit) {
                                     return ExitCode::SUCCESS;
@@ -2818,7 +2818,7 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                 // El vivo pinta el cierre con el resumen de la pasada y espera la
                 // tecla; el renderer de texto no pinta nada (su resumen ya se
                 // imprimió) y conserva el flujo de teclas de siempre.
-                match view.show_closure(&textos::t("scr_cierre"), &closure_lines(ultimo.as_ref(), pendientes)) {
+                match view.show_closure(&catalog::t("scr_cierre"), &closure_lines(ultimo.as_ref(), pendientes)) {
                     Some(k) => {
                         if matches!(state.next(k), Transition::Quit) {
                             return ExitCode::SUCCESS;
@@ -2870,11 +2870,11 @@ fn launch_action(
             view.with_plain(&mut |_v| {
                 let mut oo = effective_options(o, &state.tuning, None);
                 if oo.start == 0 && oo.end.is_none() {
-                    let start = match ask_sector(io, &textos::t("rt_first_q"), 0, total64) {
+                    let start = match ask_sector(io, &catalog::t("rt_first_q"), 0, total64) {
                         Some(v) => v,
                         None => return,
                     };
-                    let end = match ask_sector(io, &textos::t("rt_last_q"), total64, total64) {
+                    let end = match ask_sector(io, &catalog::t("rt_last_q"), total64, total64) {
                         Some(v) => v,
                         None => return,
                     };
@@ -2920,7 +2920,7 @@ fn launch_action(
             // afirmar que no queda nada pendiente.
             let maestro_con_islas = master_pending(state.window.as_ref());
             if maestro_con_islas {
-                println_safe!("{}", textos::t("rt_master_still"));
+                println_safe!("{}", catalog::t("rt_master_still"));
             }
             // T34: si la pasada dejó su mapfile al lado del objetivo, el menú
             // lo hereda — los visores de MAPAS e ISLOTES trabajan sobre él sin
@@ -2928,7 +2928,7 @@ fn launch_action(
             if o.map_path.is_none() {
                 if let Some(m) = inherited_map(&ctx.target) {
                     o.map_path = Some(m.clone());
-                    view.nota(&textos::tf("rt_map_adopted", &[&(m.display())]));
+                    view.nota(&catalog::tf("rt_map_adopted", &[&(m.display())]));
                 }
             }
             state.finish_run(ctx.pending.is_some() || maestro_con_islas);
@@ -2965,8 +2965,8 @@ pub fn inherited_map(target: &super::model::Objective) -> Option<PathBuf> {
 /// and the usual trail is left.
 pub fn islands_without_map(state: &AppState) -> Vec<String> {
     match state.damage_logged {
-        Some(false) => vec![textos::t("isl_no_damage")],
-        _ => vec![textos::t("isl_need_map")],
+        Some(false) => vec![catalog::t("isl_no_damage")],
+        _ => vec![catalog::t("isl_need_map")],
     }
 }
 
@@ -2984,7 +2984,7 @@ pub fn master_pending(ventana: Option<&IslandWindow>) -> bool {
 fn try_change_target(o: &mut CommonOpts, ctx: &mut Ctx, t: Objective) {
     match open_ctx(o, &t) {
         Ok(new) => *ctx = new,
-        Err(_) => println_safe!("{}", textos::t("rt_target_kept")),
+        Err(_) => println_safe!("{}", catalog::t("rt_target_kept")),
     }
 }
 
@@ -3491,26 +3491,26 @@ mod tests {
         assert!(v.iter().any(|l| l.contains("IS actually applied")));
         // cada ajuste del motor aparece con su valor y su motivo
         for clave in [
-            textos::t("opt_bulk"),
-            textos::t("opt_prefetch"),
-            textos::t("opt_jobs"),
-            textos::t("opt_durability"),
-            textos::t("opt_verify"),
-            textos::t("opt_compare"),
-            textos::t("opt_prescan"),
+            catalog::t("opt_bulk"),
+            catalog::t("opt_prefetch"),
+            catalog::t("opt_jobs"),
+            catalog::t("opt_durability"),
+            catalog::t("opt_verify"),
+            catalog::t("opt_compare"),
+            catalog::t("opt_prescan"),
         ] {
             let l = linea_de(&v, &clave);
             assert!(!l.trim().is_empty());
         }
         // jobs apagado en imagen (medio sin confirmar) ⇒ marcado y con motivo
-        let j = linea_de(&v, &textos::t("opt_jobs"));
+        let j = linea_de(&v, &catalog::t("opt_jobs"));
         assert!(j.starts_with('✗'), "puerta apagada marcada: {j}");
         assert!(j.contains("NOT DETECTED"), "el panel dice por qué: {j}");
         // scan: la verificación y la comparación tampoco aplican
-        assert!(linea_de(&v, &textos::t("opt_verify")).starts_with('✗'));
-        assert!(linea_de(&v, &textos::t("opt_compare")).starts_with('✗'));
+        assert!(linea_de(&v, &catalog::t("opt_verify")).starts_with('✗'));
+        assert!(linea_de(&v, &catalog::t("opt_compare")).starts_with('✗'));
         // prescan ON en scan
-        let p = linea_de(&v, &textos::t("opt_prescan"));
+        let p = linea_de(&v, &catalog::t("opt_prescan"));
         assert!(p.starts_with(' '), "ajuste activo sin marca: {p}");
         assert!(p.contains("ON"), "{p}");
         fs::remove_dir_all(&dir).ok();
@@ -3967,7 +3967,7 @@ mod tests {
         }
         impl View for VistaCuenta {
             fn show_screen(&mut self, t: &str, _l: &[String]) {
-                if t == textos::t("scr_islotes") {
+                if t == catalog::t("scr_islotes") {
                     self.isletes += 1;
                 }
             }
@@ -4102,11 +4102,11 @@ mod tests {
         // MEDIO también se recorren en el menú plano.
         for key in ["menu_e4", "menu_e5"] {
             assert!(
-                !textos::text_for(textos::Lang::En, key).contains("live interface"),
+                !catalog::text_for(catalog::Lang::En, key).contains("live interface"),
                 "{key}"
             );
             assert!(
-                !textos::text_for(textos::Lang::Es, key).contains("interfaz viva"),
+                !catalog::text_for(catalog::Lang::Es, key).contains("interfaz viva"),
                 "{key}"
             );
         }
@@ -4120,14 +4120,14 @@ mod tests {
         for campo in [6u8, 7u8] {
             let v = tuning_field_lines(&st, campo, false, 1000);
             assert!(
-                !v.iter().any(|l| *l == textos::t("adj_campo_q")),
+                !v.iter().any(|l| *l == catalog::t("adj_campo_q")),
                 "campo {campo}: la pregunta la estrena el ask: {v:?}"
             );
         }
         // Con opciones numeradas no hay ask libre: ahí la guía del frame se queda.
         let v = tuning_field_lines(&st, 1, false, 1000);
         assert!(
-            v.iter().any(|l| *l == textos::t("adj_campo_q")),
+            v.iter().any(|l| *l == catalog::t("adj_campo_q")),
             "con opciones la guía sigue en el frame: {v:?}"
         );
     }
@@ -4153,8 +4153,8 @@ mod tests {
     #[test]
     fn el_artefacto_de_ventana_sigue_el_idioma_de_la_interfaz() {
         // T44: con la UI inglesa el artefacto salía con nombre español.
-        assert_eq!(window_suffix(textos::Lang::En), ".window.map");
-        assert_eq!(window_suffix(textos::Lang::Es), ".ventana.map");
+        assert_eq!(window_suffix(catalog::Lang::En), ".window.map");
+        assert_eq!(window_suffix(catalog::Lang::Es), ".ventana.map");
     }
 
     #[test]

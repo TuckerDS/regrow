@@ -35,7 +35,7 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use crate::textos;
+use crate::catalog;
 
 pub const SECTOR_SIZE: usize = 512;
 
@@ -51,9 +51,9 @@ pub enum MediaKind {
 impl MediaKind {
     pub fn label(self) -> String {
         match self {
-            MediaKind::Hdd => textos::t("media_hdd"),
-            MediaKind::Ssd => textos::t("media_ssd"),
-            MediaKind::Unknown => textos::t("media_unknown"),
+            MediaKind::Hdd => catalog::t("media_hdd"),
+            MediaKind::Ssd => catalog::t("media_ssd"),
+            MediaKind::Unknown => catalog::t("media_unknown"),
         }
     }
 }
@@ -94,7 +94,7 @@ pub trait SectorSource: Send {
     /// Garantía de durabilidad REALMENTE aplicada en este destino (panel
     /// honesto, RF-6).
     fn durability_note(&self) -> String {
-        textos::t("dur_none")
+        catalog::t("dur_none")
     }
 
     /// Lectura bulk de `count` sectores contiguos en `buf` (longitud
@@ -193,7 +193,7 @@ fn read_exact_at(file: &File, buf: &mut [u8], off: u64) -> io::Result<()> {
             Ok(0) => {
                 return Err(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
-                    textos::t("src_eof_offset"),
+                    catalog::t("src_eof_offset"),
                 ))
             }
             Ok(n) => {
@@ -256,7 +256,7 @@ impl FileImage {
         if lba >= self.sectors {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
-                textos::tf("src_lba_out", &[&(lba), &(self.sectors)]),
+                catalog::tf("src_lba_out", &[&(lba), &(self.sectors)]),
             ));
         }
         Ok(())
@@ -288,7 +288,7 @@ impl SectorSource for FileImage {
         if lba as u64 + count as u64 > self.sectors || buf.len() < need {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
-                textos::tf("src_chunk_out", &[&(lba), &(count)]),
+                catalog::tf("src_chunk_out", &[&(lba), &(count)]),
             ));
         }
         self.file.seek(SeekFrom::Start(lba * SECTOR_SIZE as u64))?;
@@ -352,9 +352,9 @@ impl SectorSource for FileImage {
 
     fn durability_note(&self) -> String {
         if cfg!(target_os = "macos") {
-            textos::t("dur_file_fullsync")
+            catalog::t("dur_file_fullsync")
         } else {
-            textos::t("dur_file")
+            catalog::t("dur_file")
         }
     }
 }
@@ -373,7 +373,7 @@ impl ChunkReader for ImageReader {
         if count * SECTOR_SIZE != buf.len() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                textos::t("src_offset_unaligned"),
+                catalog::t("src_offset_unaligned"),
             ));
         }
         if lba >= self.sectors || lba + count as u64 > self.sectors {
@@ -423,7 +423,7 @@ fn read_chunk_at(
     if buf.len() < need {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            textos::tf("src_short_buffer", &[&(buf.len()), &(count)]),
+            catalog::tf("src_short_buffer", &[&(buf.len()), &(count)]),
         ));
     }
     if !staged {
@@ -470,13 +470,13 @@ impl ChunkReader for RawReader {
         if count * SECTOR_SIZE != buf.len() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                textos::t("src_offset_unaligned"),
+                catalog::t("src_offset_unaligned"),
             ));
         }
         if lba >= self.sectors || lba + count as u64 > self.sectors {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
-                textos::tf("src_chunk_out_media", &[&(lba), &(count)]),
+                catalog::tf("src_chunk_out_media", &[&(lba), &(count)]),
             ));
         }
         read_chunk_at(
@@ -680,7 +680,7 @@ fn linux_open_err(path: &Path, write: bool, e: std::io::Error) -> std::io::Error
     if write && e.raw_os_error() == Some(16) {
         return std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
-            textos::tf("src_in_use", &[&(path.display())]),
+            catalog::tf("src_in_use", &[&(path.display())]),
         );
     }
     e
@@ -720,7 +720,7 @@ impl RawDisk {
             if let Some(mp) = mounted_overlap(path) {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
-                    textos::tf("src_mounted", &[&(path.display()), &(mp)]),
+                    catalog::tf("src_mounted", &[&(path.display()), &(mp)]),
                 ));
             }
         }
@@ -797,7 +797,7 @@ impl RawDisk {
         if bytes == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                textos::tf("src_zero_size", &[&(path.display())]),
+                catalog::tf("src_zero_size", &[&(path.display())]),
             ));
         }
         if bytes < SECTOR_SIZE as u64 {
@@ -805,7 +805,7 @@ impl RawDisk {
             // nodos sintéticos/puentes devuelven capacidades absurdas).
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                textos::tf("src_small_size", &[&(path.display()), &(bytes)]),
+                catalog::tf("src_small_size", &[&(path.display()), &(bytes)]),
             ));
         }
 
@@ -816,7 +816,7 @@ impl RawDisk {
         if !(phys == 512 || phys == 1024 || phys == 2048 || phys == 4096) {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
-                textos::tf("src_phys_block", &[&(path.display()), &(phys)]),
+                catalog::tf("src_phys_block", &[&(path.display()), &(phys)]),
             ));
         }
 
@@ -831,7 +831,7 @@ impl RawDisk {
             {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
-                    textos::tf("src_write_protected", &[&(path.display())]),
+                    catalog::tf("src_write_protected", &[&(path.display())]),
                 ));
             }
         }
@@ -885,7 +885,7 @@ impl RawDisk {
             if n == 0 {
                 return Err(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
-                    textos::t("src_probe_short"),
+                    catalog::t("src_probe_short"),
                 ));
             }
             got += n;
@@ -962,7 +962,7 @@ impl SectorSource for RawDisk {
     }
 
     fn durability_note(&self) -> String {
-        textos::t("dur_raw")
+        catalog::t("dur_raw")
     }
 
     fn phys_block(&self) -> usize {
@@ -992,7 +992,7 @@ impl SectorSource for RawDisk {
         if lba >= self.sectors {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
-                textos::tf("src_lba_out", &[&(lba), &(self.sectors)]),
+                catalog::tf("src_lba_out", &[&(lba), &(self.sectors)]),
             ));
         }
         if self.phys == SECTOR_SIZE {
@@ -1018,7 +1018,7 @@ impl SectorSource for RawDisk {
         if lba >= self.sectors {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
-                textos::tf("src_lba_out", &[&(lba), &(self.sectors)]),
+                catalog::tf("src_lba_out", &[&(lba), &(self.sectors)]),
             ));
         }
         if self.phys == SECTOR_SIZE {
@@ -1056,7 +1056,7 @@ impl SectorSource for RawDisk {
         if lba >= self.sectors || lba as u64 + count as u64 > self.sectors || buf.len() < need {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
-                textos::tf("src_chunk_out", &[&(lba), &(count)]),
+                catalog::tf("src_chunk_out", &[&(lba), &(count)]),
             ));
         }
         read_chunk_at(
@@ -1081,7 +1081,7 @@ impl SectorSource for RawDisk {
         if lba >= self.sectors || lba as u64 + count as u64 > self.sectors || buf.len() < need {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
-                textos::tf("src_chunk_out_media", &[&(lba), &(count)]),
+                catalog::tf("src_chunk_out_media", &[&(lba), &(count)]),
             ));
         }
         if !self.bulk_stage {
@@ -1594,11 +1594,11 @@ fn device_size(file: &File, path: &Path) -> io::Result<u64> {
     }
     let causa = match ioctl_err {
         Some(e) => format!("ioctl: {e}"),
-        None => textos::t("src_ioctl_zero"),
+        None => catalog::t("src_ioctl_zero"),
     };
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
-        textos::tf("src_size_unknown", &[&(path.display()), &(causa)]),
+        catalog::tf("src_size_unknown", &[&(path.display()), &(causa)]),
     ))
 }
 
@@ -1857,7 +1857,7 @@ fn device_size(file: &File, path: &Path) -> io::Result<u64> {
     }
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
-        textos::tf("src_size_unknown2", &[&(path.display()), &(io::Error::last_os_error())]),
+        catalog::tf("src_size_unknown2", &[&(path.display()), &(io::Error::last_os_error())]),
     ))
 }
 

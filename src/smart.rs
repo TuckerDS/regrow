@@ -24,7 +24,7 @@ use std::time::Duration;
 
 use crate::engine::{HealthMonitor, MonitorAction, PollInfo};
 use crate::source::MediaKind;
-use crate::textos;
+use crate::catalog;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SmartInfo {
@@ -46,7 +46,7 @@ impl SmartInfo {
     /// Resumen compacto para avisos del monitor.
     pub fn deltas_note(&self) -> String {
         let f = |v: Option<u64>| v.map(|x| x.to_string()).unwrap_or_else(|| "?".into());
-        crate::textos::tf("smart_delta_summary", &[&(f(self.reallocated)), &(f(self.pending)), &(f(self.uncorrectable)), &(f(self.crc_errors))])
+        crate::catalog::tf("smart_delta_summary", &[&(f(self.reallocated)), &(f(self.pending)), &(f(self.uncorrectable)), &(f(self.crc_errors))])
     }
 }
 
@@ -187,27 +187,27 @@ pub fn query(path: &Path) -> std::io::Result<SmartInfo> {
 pub fn smart_lines(info: &SmartInfo, device: &str) -> Vec<String> {
     let mut v = Vec::new();
     if !info.available {
-        v.push(crate::textos::tf("smart_unavailable", &[&(device)]));
+        v.push(crate::catalog::tf("smart_unavailable", &[&(device)]));
         return v;
     }
-    v.push(crate::textos::tf("smart_header", &[&(device), &(if info.smart_enabled { textos::t("smart_on") } else { textos::t("smart_off") })]));
+    v.push(crate::catalog::tf("smart_header", &[&(device), &(if info.smart_enabled { catalog::t("smart_on") } else { catalog::t("smart_off") })]));
     if let Some(m) = &info.model {
-        v.push(crate::textos::tf("smart_model", &[&(m)]));
+        v.push(crate::catalog::tf("smart_model", &[&(m)]));
     }
     let f = |x: Option<u64>| x.map(|n| n.to_string()).unwrap_or_else(|| "?".into());
-    v.push(crate::textos::tf("smart_realloc", &[&(f(info.reallocated))]));
-    v.push(crate::textos::tf("smart_pending", &[&(f(info.pending))]));
-    v.push(crate::textos::tf("smart_uncorrectable", &[&(f(info.uncorrectable))]));
-    v.push(crate::textos::tf("smart_crc", &[&(f(info.crc_errors))]));
-    v.push(crate::textos::tf("smart_temp", &[&(f(info.temperature_c))]));
+    v.push(crate::catalog::tf("smart_realloc", &[&(f(info.reallocated))]));
+    v.push(crate::catalog::tf("smart_pending", &[&(f(info.pending))]));
+    v.push(crate::catalog::tf("smart_uncorrectable", &[&(f(info.uncorrectable))]));
+    v.push(crate::catalog::tf("smart_crc", &[&(f(info.crc_errors))]));
+    v.push(crate::catalog::tf("smart_temp", &[&(f(info.temperature_c))]));
     if let Some(r) = &info.rotation_rate {
-        v.push(crate::textos::tf("smart_rotation", &[&(r)]));
+        v.push(crate::catalog::tf("smart_rotation", &[&(r)]));
     }
     if info.percentage_used.is_some()
         || info.media_errors.is_some()
         || info.wear_leveling.is_some()
     {
-        v.push(crate::textos::tf("smart_wear", &[&(f(info.percentage_used)), &(f(info.media_errors)), &(f(info.wear_leveling))]));
+        v.push(crate::catalog::tf("smart_wear", &[&(f(info.percentage_used)), &(f(info.media_errors)), &(f(info.wear_leveling))]));
     }
     v
 }
@@ -234,13 +234,13 @@ pub fn media_hint(info: &SmartInfo) -> MediaKind {
 /// hay ningún par comparable.
 pub fn delta_note(before: &SmartInfo, after: &SmartInfo) -> Option<String> {
     let pairs: [(std::borrow::Cow<'static, str>, Option<u64>, Option<u64>); 7] = [
-        (textos::text_for(textos::lang(), "dl_realloc"), before.reallocated, after.reallocated),
-        (textos::text_for(textos::lang(), "dl_pending"), before.pending, after.pending),
-        (textos::text_for(textos::lang(), "dl_uncorrectable"), before.uncorrectable, after.uncorrectable),
-        (textos::text_for(textos::lang(), "dl_crc"), before.crc_errors, after.crc_errors),
-        (textos::text_for(textos::lang(), "dl_used"), before.percentage_used, after.percentage_used),
-        (textos::text_for(textos::lang(), "dl_media_errors"), before.media_errors, after.media_errors),
-        (textos::text_for(textos::lang(), "dl_wear"), before.wear_leveling, after.wear_leveling),
+        (catalog::text_for(catalog::lang(), "dl_realloc"), before.reallocated, after.reallocated),
+        (catalog::text_for(catalog::lang(), "dl_pending"), before.pending, after.pending),
+        (catalog::text_for(catalog::lang(), "dl_uncorrectable"), before.uncorrectable, after.uncorrectable),
+        (catalog::text_for(catalog::lang(), "dl_crc"), before.crc_errors, after.crc_errors),
+        (catalog::text_for(catalog::lang(), "dl_used"), before.percentage_used, after.percentage_used),
+        (catalog::text_for(catalog::lang(), "dl_media_errors"), before.media_errors, after.media_errors),
+        (catalog::text_for(catalog::lang(), "dl_wear"), before.wear_leveling, after.wear_leveling),
     ];
     let mut parts = Vec::new();
     let mut comparable = 0usize;
@@ -250,7 +250,7 @@ pub fn delta_note(before: &SmartInfo, after: &SmartInfo) -> Option<String> {
             if b != a {
                 let d = a as i64 - b as i64;
                 let sign = if d > 0 { '+' } else { '-' };
-                parts.push(crate::textos::tf("smart_delta_item", &[&(name), &(b), &(a), &(sign), &(d.abs())]));
+                parts.push(crate::catalog::tf("smart_delta_item", &[&(name), &(b), &(a), &(sign), &(d.abs())]));
             }
         }
     }
@@ -258,7 +258,7 @@ pub fn delta_note(before: &SmartInfo, after: &SmartInfo) -> Option<String> {
         return None;
     }
     if parts.is_empty() {
-        return Some(textos::t("smart_no_change"));
+        return Some(catalog::t("smart_no_change"));
     }
     Some(parts.join(", "))
 }
@@ -301,7 +301,7 @@ impl HealthMonitor for TemperatureGuard {
                 if temp <= self.max_c {
                     return MonitorAction::Continue;
                 }
-                println_safe!("{}", crate::textos::tf("temp_pause", &[&(temp), &(self.max_c), &(note)]));
+                println_safe!("{}", crate::catalog::tf("temp_pause", &[&(temp), &(self.max_c), &(note)]));
                 let t0 = std::time::Instant::now();
                 loop {
                     thread::sleep(Duration::from_secs(self.poll_secs));
@@ -310,7 +310,7 @@ impl HealthMonitor for TemperatureGuard {
                             self.last = Some(si2.clone());
                             if let Some(t) = si2.temperature_c {
                                 if t <= self.max_c.saturating_sub(self.hysteresis) {
-                                    println_safe!("{}", crate::textos::tf("temp_recovered", &[&(t)]));
+                                    println_safe!("{}", crate::catalog::tf("temp_recovered", &[&(t)]));
                                     return MonitorAction::Continue;
                                 }
                             }
@@ -318,7 +318,7 @@ impl HealthMonitor for TemperatureGuard {
                         Err(_) => return MonitorAction::Continue, // fallo de sondeo: no bloquear
                     }
                     if t0.elapsed() > self.max_wait {
-                        println_safe!("{}", crate::textos::tf("temp_abort", &[&(self.max_c), &(self.max_wait.as_secs() / 60)]));
+                        println_safe!("{}", crate::catalog::tf("temp_abort", &[&(self.max_c), &(self.max_wait.as_secs() / 60)]));
                         return MonitorAction::Abort;
                     }
                 }
@@ -445,32 +445,32 @@ pub fn selftest_abort(dev: &Path) -> std::io::Result<bool> {
 /// Imprime el registro de self-tests con lectura humana del último.
 pub fn print_selftests(entries: &[SelfTestEntry], device: &str) {
     if entries.is_empty() {
-        println_safe!("{}", crate::textos::tf("selftest_none", &[&(device)]));
+        println_safe!("{}", crate::catalog::tf("selftest_none", &[&(device)]));
         return;
     }
-    println_safe!("{}", crate::textos::tf("selftest_log_header", &[&(device)]));
+    println_safe!("{}", crate::catalog::tf("selftest_log_header", &[&(device)]));
     for e in entries {
         let rem = e
             .remaining_pct
-            .map(|p| crate::textos::tf("selftest_remaining", &[&(p)]))
+            .map(|p| crate::catalog::tf("selftest_remaining", &[&(p)]))
             .unwrap_or_default();
         let lba = e
             .first_error_lba
-            .map(|l| crate::textos::tf("selftest_first_err", &[&(l)]))
+            .map(|l| crate::catalog::tf("selftest_first_err", &[&(l)]))
             .unwrap_or_default();
-        println_safe!("{}", crate::textos::tf("selftest_row", &[&(e.num), &(e.desc), &(e.status), &(rem), &(e.lifetime_h.map(|h| h.to_string()).unwrap_or_else(|| "?".into())), &(lba)]));
+        println_safe!("{}", crate::catalog::tf("selftest_row", &[&(e.num), &(e.desc), &(e.status), &(rem), &(e.lifetime_h.map(|h| h.to_string()).unwrap_or_else(|| "?".into())), &(lba)]));
     }
     let last = &entries[0];
     let msg = if last.status.starts_with("Completed") {
-        textos::t("selftest_ok")
+        catalog::t("selftest_ok")
     } else if last.status.contains("%") || last.remaining_pct.map(|p| p > 0).unwrap_or(false) {
-        textos::t("selftest_in_progress")
+        catalog::t("selftest_in_progress")
     } else if last.status.starts_with("Aborted") || last.status.starts_with("Interrupted") {
-        textos::t("selftest_aborted_note")
+        catalog::t("selftest_aborted_note")
     } else {
-        textos::t("selftest_failed_note")
+        catalog::t("selftest_failed_note")
     };
-    println_safe!("{}", crate::textos::tf("selftest_reading", &[&(msg)]));
+    println_safe!("{}", crate::catalog::tf("selftest_reading", &[&(msg)]));
 }
 
 #[cfg(test)]

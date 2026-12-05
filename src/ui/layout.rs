@@ -4,7 +4,7 @@
 //! The rows come from `render_text`'s shared builders, so the degraded view and
 //! the live one show the SAME content.
 
-use crate::textos;
+use crate::catalog;
 
 /// Maximum columns of the frame (the normative mockups use 78).
 pub const MAX_WIDTH: usize = 78;
@@ -41,7 +41,7 @@ pub fn frame(title: &str, lines: &[String], w: u16, h: u16) -> Vec<String> {
             body.push(String::new());
         }
         let last = body.len() - 1;
-        body[last] = textos::tf("lay_short_rows", &[&(hidden)]);
+        body[last] = catalog::tf("lay_short_rows", &[&(hidden)]);
     }
     // altura FIJA del frame: siempre h−1 filas (el contenido corto se rellena)
     while body.len() < avail {

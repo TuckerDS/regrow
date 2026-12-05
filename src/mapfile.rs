@@ -25,7 +25,7 @@
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::Path;
-use crate::textos;
+use crate::catalog;
 
 /// Magic bytes that identify regrow’s binary mapfile.
 pub const MAP_MAGIC: &[u8; 8] = b"RGROWMP1";
@@ -387,26 +387,26 @@ impl MapFile {
     /// the file cannot be read, is truncated, carries a foreign magic, a wrong
     /// version, or a bad CRC.
     pub fn load(path: &Path) -> Result<MapFile, String> {
-        let bytes = fs::read(path).map_err(|e| textos::tf("maps_cant_read", &[&(path.display()), &(e)]))?;
+        let bytes = fs::read(path).map_err(|e| catalog::tf("maps_cant_read", &[&(path.display()), &(e)]))?;
         if bytes.len() < 28 {
-            return Err(textos::t("map_truncated"));
+            return Err(catalog::t("map_truncated"));
         }
         if &bytes[0..8] != MAP_MAGIC {
-            return Err(textos::t("map_bad_magic"));
+            return Err(catalog::t("map_bad_magic"));
         }
         let version = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
         if version != MAP_VERSION {
-            return Err(textos::tf("map_version_bad", &[&(version), &(MAP_VERSION)]));
+            return Err(catalog::tf("map_version_bad", &[&(version), &(MAP_VERSION)]));
         }
         let body_crc_end = bytes.len() - 4;
         let stored = u32::from_le_bytes(bytes[body_crc_end..].try_into().unwrap());
         if crc32(&bytes[..body_crc_end]) != stored {
-            return Err(textos::t("map_crc_bad"));
+            return Err(catalog::t("map_crc_bad"));
         }
         let sector_count = u64::from_le_bytes(bytes[12..20].try_into().unwrap());
         let n = u32::from_le_bytes(bytes[20..24].try_into().unwrap()) as usize;
         if 24 + n * ENTRY_BYTES + 4 != bytes.len() {
-            return Err(textos::t("map_entries_size_bad"));
+            return Err(catalog::t("map_entries_size_bad"));
         }
         let mut entries = Vec::with_capacity(n);
         let mut prev_end = 0u64;
@@ -415,13 +415,13 @@ impl MapFile {
             let start = u64::from_le_bytes(bytes[o..o + 8].try_into().unwrap());
             let len = u64::from_le_bytes(bytes[o + 8..o + 16].try_into().unwrap());
             let status = MapStatus::from_char(bytes[o + 16] as char)
-                .ok_or_else(|| textos::tf("map_entry_status_bad", &[&(bytes[o + 16] as char)]))?;
+                .ok_or_else(|| catalog::tf("map_entry_status_bad", &[&(bytes[o + 16] as char)]))?;
             let retries = bytes[o + 17];
             if len == 0 || start >= sector_count || start + len > sector_count {
-                return Err(textos::t("map_range_out_domain"));
+                return Err(catalog::t("map_range_out_domain"));
             }
             if start < prev_end {
-                return Err(textos::t("map_ranges_overlap"));
+                return Err(catalog::t("map_ranges_overlap"));
             }
             prev_end = start + len;
             entries.push(MapEntry { start, len, status, retries });
@@ -459,7 +459,7 @@ impl MapFile {
     ///   header, detected by that mark.
     pub fn import_text(path: &Path, sector_count: u64) -> Result<MapFile, String> {
         let text = fs::read_to_string(path)
-            .map_err(|e| textos::tf("maps_cant_read", &[&(path.display()), &(e)]))?;
+            .map_err(|e| catalog::tf("maps_cant_read", &[&(path.display()), &(e)]))?;
         let legacy_sectors = text
             .lines()
             .any(|l| l.starts_with("# domain:") && l.contains("sectores de 512 B"));
@@ -505,7 +505,7 @@ impl MapFile {
             loaded += 1;
         }
         if loaded == 0 {
-            return Err(textos::t("map_text_no_ranges"));
+            return Err(catalog::t("map_text_no_ranges"));
         }
         Ok(mf)
     }
@@ -514,9 +514,9 @@ impl MapFile {
 fn parse_hex(s: &str) -> Result<u64, String> {
     let h = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")).unwrap_or(s);
     if h.is_empty() || !h.chars().all(|c| c.is_ascii_hexdigit()) {
-        return Err(textos::tf("map_hex_bad", &[&(s)]));
+        return Err(catalog::tf("map_hex_bad", &[&(s)]));
     }
-    u64::from_str_radix(h, 16).map_err(|_| textos::tf("map_hex_range", &[&(s)]))
+    u64::from_str_radix(h, 16).map_err(|_| catalog::tf("map_hex_range", &[&(s)]))
 }
 
 fn tmp_sibling(path: &Path) -> std::path::PathBuf {

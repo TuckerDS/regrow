@@ -43,7 +43,7 @@ pub(crate) mod source;
 pub(crate) mod speed;
 pub(crate) mod state;
 pub(crate) mod surfmap;
-pub(crate) mod textos;
+pub(crate) mod catalog;
 #[cfg(feature = "ui")]
 pub(crate) mod ui;
 pub(crate) mod tui;
@@ -184,24 +184,24 @@ pub struct CommonOpts {
     /// (surfmap) Output path.
     pub out_path: Option<PathBuf>,
     /// Output language override (`--lang es|en`); the default comes from the environment.
-    pub lang: Option<textos::Lang>,           // --lang es|en (por defecto: entorno, e inglés)
+    pub lang: Option<catalog::Lang>,           // --lang es|en (por defecto: entorno, e inglés)
 }
 
 fn usage() -> ! {
-    eprintln_safe!("{}", textos::t("usage"));
+    eprintln_safe!("{}", catalog::t("usage"));
     std::process::exit(2)
 }
 
 fn take_num(args: &[String], i: &mut usize, name: &str) -> u64 {
     *i += 1;
     if *i >= args.len() {
-        eprintln_safe!("{}", textos::tf("opt_needs_value", &[&(name)]));
+        eprintln_safe!("{}", catalog::tf("opt_needs_value", &[&(name)]));
         std::process::exit(2);
     }
     match args[*i].parse::<u64>() {
         Ok(v) => v,
         Err(_) => {
-            eprintln_safe!("{}", textos::tf("opt_invalid_value", &[&(name), &(args[*i])]));
+            eprintln_safe!("{}", catalog::tf("opt_invalid_value", &[&(name), &(args[*i])]));
             std::process::exit(2);
         }
     }
@@ -210,7 +210,7 @@ fn take_num(args: &[String], i: &mut usize, name: &str) -> u64 {
 fn take_path(args: &[String], i: &mut usize, name: &str) -> PathBuf {
     *i += 1;
     if *i >= args.len() {
-        eprintln_safe!("{}", textos::tf("opt_needs_value", &[&(name)]));
+        eprintln_safe!("{}", catalog::tf("opt_needs_value", &[&(name)]));
         std::process::exit(2);
     }
     PathBuf::from(&args[*i])
@@ -220,7 +220,7 @@ fn take_path(args: &[String], i: &mut usize, name: &str) -> PathBuf {
 fn take_word(args: &[String], i: &mut usize, name: &str) -> String {
     *i += 1;
     if *i >= args.len() {
-        eprintln_safe!("{}", textos::tf("opt_needs_value", &[&(name)]));
+        eprintln_safe!("{}", catalog::tf("opt_needs_value", &[&(name)]));
         std::process::exit(2);
     }
     args[*i].clone()
@@ -240,7 +240,7 @@ fn parse_rate_str(name: &str, v: &str) -> Option<u64> {
     match num.parse::<u64>() {
         Ok(x) if x > 0 => Some(x.saturating_mul(mul)),
         _ => {
-            eprintln_safe!("{}", textos::tf("opt_invalid_value_rate", &[&(name), &(v)]));
+            eprintln_safe!("{}", catalog::tf("opt_invalid_value_rate", &[&(name), &(v)]));
             std::process::exit(2);
         }
     }
@@ -249,7 +249,7 @@ fn parse_rate_str(name: &str, v: &str) -> Option<u64> {
 fn take_rate(args: &[String], i: &mut usize, name: &str) -> Option<u64> {
     *i += 1;
     if *i >= args.len() {
-        eprintln_safe!("{}", textos::tf("opt_needs_value", &[&(name)]));
+        eprintln_safe!("{}", catalog::tf("opt_needs_value", &[&(name)]));
         std::process::exit(2);
     }
     parse_rate_str(name, &args[*i])
@@ -259,7 +259,7 @@ fn take_rate(args: &[String], i: &mut usize, name: &str) -> Option<u64> {
 fn take_min_rate(args: &[String], i: &mut usize) -> rescue::MinRate {
     *i += 1;
     if *i >= args.len() {
-        eprintln_safe!("{}", textos::t("min_read_needs_value"));
+        eprintln_safe!("{}", catalog::t("min_read_needs_value"));
         std::process::exit(2);
     }
     let v = args[*i].trim().to_lowercase();
@@ -276,7 +276,7 @@ fn take_min_rate(args: &[String], i: &mut usize) -> rescue::MinRate {
 /// (`--preview`), in the style of ddrescue’s `-P`.
 fn hex_preview(lba: u64, data: &[u8], lines: usize) -> String {
     let lines = lines.clamp(1, 32);
-    let mut s = textos::tf("hex_seen_at", &[&(lba)]);
+    let mut s = catalog::tf("hex_seen_at", &[&(lba)]);
     for (k, chunk) in data.chunks(16).take(lines).enumerate() {
         let hex: Vec<String> = chunk.iter().map(|b| format!("{b:02x}")).collect();
         let ascii: String = chunk
@@ -291,7 +291,7 @@ fn hex_preview(lba: u64, data: &[u8], lines: usize) -> String {
 /// Error path for `--latency a,b,c,d` (band thresholds T1..T4 in ms,
 /// strictly increasing; `off` disables classification — delays still count).
 fn latency_error(v: &str) -> ! {
-    eprintln_safe!("{}", textos::tf("latency_needs_four", &[&(v)]));
+    eprintln_safe!("{}", catalog::tf("latency_needs_four", &[&(v)]));
     std::process::exit(2)
 }
 
@@ -307,7 +307,7 @@ fn bulk_value(n: u64) -> Option<usize> {
 fn take_sync(args: &[String], i: &mut usize) -> SyncLevel {
     *i += 1;
     if *i >= args.len() {
-        eprintln_safe!("{}", textos::t("sync_needs_value"));
+        eprintln_safe!("{}", catalog::t("sync_needs_value"));
         std::process::exit(2);
     }
     sync_value(&args[*i])
@@ -319,7 +319,7 @@ fn sync_value(raw: &str) -> SyncLevel {
     match SyncLevel::parse(raw) {
         Some(v) => v,
         None => {
-            eprintln_safe!("{}", textos::tf("sync_invalid", &[&(raw)]));
+            eprintln_safe!("{}", catalog::tf("sync_invalid", &[&(raw)]));
             std::process::exit(2);
         }
     }
@@ -330,7 +330,7 @@ fn sync_value(raw: &str) -> SyncLevel {
 fn take_compare(args: &[String], i: &mut usize) -> Option<bool> {
     *i += 1;
     if *i >= args.len() {
-        eprintln_safe!("{}", textos::t("compare_needs_value"));
+        eprintln_safe!("{}", catalog::t("compare_needs_value"));
         std::process::exit(2);
     }
     compare_value(&args[*i])
@@ -342,7 +342,7 @@ fn compare_value(raw: &str) -> Option<bool> {
         "off" => Some(false),
         "auto" => None,
         _ => {
-            eprintln_safe!("{}", textos::tf("compare_invalid", &[&(raw)]));
+            eprintln_safe!("{}", catalog::tf("compare_invalid", &[&(raw)]));
             std::process::exit(2);
         }
     }
@@ -351,7 +351,7 @@ fn compare_value(raw: &str) -> Option<bool> {
 fn take_latency(args: &[String], i: &mut usize) -> Option<[u64; 4]> {
     *i += 1;
     if *i >= args.len() {
-        latency_error(&textos::t("lat_missing_value"));
+        latency_error(&catalog::t("lat_missing_value"));
     }
     let v = args[*i].trim();
     if v.eq_ignore_ascii_case("off") {
@@ -463,7 +463,7 @@ pub(crate) fn parse_common(args: &[String]) -> CommonOpts {
                 match bulk_value(n) {
                     Some(v) => o.bulk = Some(v),
                     None => {
-                        eprintln_safe!("{}", textos::tf("bulk_invalid", &[&(n)]));
+                        eprintln_safe!("{}", catalog::tf("bulk_invalid", &[&(n)]));
                         std::process::exit(2);
                     }
                 }
@@ -472,7 +472,7 @@ pub(crate) fn parse_common(args: &[String]) -> CommonOpts {
             "--jobs" => {
                 let n = take_num(args, &mut i, "--jobs");
                 if n == 0 {
-                    eprintln_safe!("{}", textos::t("jobs_needs_n"));
+                    eprintln_safe!("{}", catalog::t("jobs_needs_n"));
                     std::process::exit(2);
                 }
                 o.jobs = Some(n.min(u32::MAX as u64) as usize);
@@ -523,22 +523,22 @@ pub(crate) fn parse_common(args: &[String]) -> CommonOpts {
             "--out" => o.out_path = Some(take_path(args, &mut i, "--out")),
             "--lang" => {
                 let v = take_word(args, &mut i, "--lang");
-                match textos::parse_lang(&v) {
+                match catalog::parse_lang(&v) {
                     Some(l) => {
                         // El override global solo se aplica en la CLI real;
                         // en tests queda solo en CommonOpts (sin efecto global).
                         #[cfg(not(test))]
-                        textos::set_override(l);
+                        catalog::set_override(l);
                         o.lang = Some(l);
                     }
                     None => {
-                        eprintln_safe!("{}", textos::tf("lang_err", &[&v.as_str()]));
+                        eprintln_safe!("{}", catalog::tf("lang_err", &[&v.as_str()]));
                         usage();
                     }
                 }
             }
             other => {
-                eprintln_safe!("{}", textos::tf("opt_unknown", &[&(other)]));
+                eprintln_safe!("{}", catalog::tf("opt_unknown", &[&(other)]));
                 usage();
             }
         }
@@ -550,7 +550,7 @@ pub(crate) fn parse_common(args: &[String]) -> CommonOpts {
     if let Some(b) = o.bands {
         if delay_given {
             if o.delay_ms <= b[2] {
-                eprintln_safe!("{}", textos::tf("delay_below_t3", &[&(o.delay_ms), &(b[2])]));
+                eprintln_safe!("{}", catalog::tf("delay_below_t3", &[&(o.delay_ms), &(b[2])]));
                 std::process::exit(2);
             }
             o.bands = Some([b[0], b[1], b[2], o.delay_ms]);
@@ -572,7 +572,7 @@ pub(crate) fn parse_common(args: &[String]) -> CommonOpts {
 /// ioctl/medium failures, which already carry their own cause).
 fn perm_note(e: &std::io::Error) -> String {
     if e.kind() == std::io::ErrorKind::PermissionDenied {
-        textos::t("perm_root")
+        catalog::t("perm_root")
     } else {
         String::new()
     }
@@ -590,7 +590,7 @@ pub(crate) fn open_target(
         return match RawDisk::open(Path::new(&name), write) {
             Ok(s) => Ok((name.clone(), Some(PathBuf::from(&name)), Box::new(s))),
             Err(e) => Err((
-                textos::tf("open_err_named", &[&(name), &(e), &(perm_note(&e))]),
+                catalog::tf("open_err_named", &[&(name), &(e), &(perm_note(&e))]),
                 ExitCode::from(1),
             )),
         };
@@ -599,7 +599,7 @@ pub(crate) fn open_target(
         return match RawDisk::open(p, write) {
             Ok(s) => Ok((p.display().to_string(), Some(p.clone()), Box::new(s))),
             Err(e) => Err((
-                textos::tf("open_err_path_note", &[&(p.display()), &(e), &(perm_note(&e))]),
+                catalog::tf("open_err_path_note", &[&(p.display()), &(e), &(perm_note(&e))]),
                 ExitCode::from(1),
             )),
         };
@@ -612,10 +612,10 @@ pub(crate) fn open_target(
         };
         return match opened {
             Ok(s) => Ok((p.display().to_string(), None, Box::new(s))),
-            Err(e) => Err((textos::tf("open_err_path", &[&(p.display()), &(e)]), ExitCode::from(2))),
+            Err(e) => Err((catalog::tf("open_err_path", &[&(p.display()), &(e)]), ExitCode::from(2))),
         };
     }
-    Err((textos::t("needs_image_or_raw"), ExitCode::from(2)))
+    Err((catalog::t("needs_image_or_raw"), ExitCode::from(2)))
 }
 
 /// Factory of independent readers for the parallel scan: reopens the same
@@ -640,7 +640,7 @@ fn parallel_opener(
         if let Some(p) = &image {
             return FileImage::open_ro(p).map(|s| Box::new(s) as Box<dyn SectorSource>);
         }
-        Err(std::io::Error::other(textos::t("no_scan_target")))
+        Err(std::io::Error::other(catalog::t("no_scan_target")))
     }
 }
 
@@ -649,7 +649,7 @@ fn resolve_range(src: &dyn SectorSource, o: &CommonOpts) -> Result<(u32, u32), E
     let total32 = total.min(u32::MAX as u64) as u32;
     let end = o.end.unwrap_or(total32).min(total32);
     if o.start >= end {
-        eprintln_safe!("{}", textos::tf("range_empty", &[&(o.start), &(end), &(total)]));
+        eprintln_safe!("{}", catalog::tf("range_empty", &[&(o.start), &(end), &(total)]));
         return Err(ExitCode::from(1));
     }
     Ok((o.start, end))
@@ -663,7 +663,7 @@ fn resolve_range(src: &dyn SectorSource, o: &CommonOpts) -> Result<(u32, u32), E
 pub fn run_cli() -> ExitCode {
     // Ctrl+C / kill abortan la pasada de forma limpia (registro parcial +
     // checkpoint), no matan el proceso dejando el progreso obsoleto.
-    textos::init_env();
+    catalog::init_env();
     tui::install_signals();
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() {
@@ -710,17 +710,17 @@ pub(crate) fn ata_forensics_lines(src: &dyn SectorSource, compacto: bool) -> Vec
         return Vec::new();
     };
     let id = &f.identity;
-    let unk = textos::t("ata_unknown");
+    let unk = catalog::t("ata_unknown");
     let model = if id.model.is_empty() { unk.clone() } else { id.model.clone() };
     let user = crate::ata::user_sectors(id);
     let nat_total = f.native_max.map(|m| m + 1);
     let hpa_txt = match (nat_total, user, f.hpa_active) {
-        (Some(n), Some(u), Some(true)) => textos::tf("hpa_active", &[&(n), &(u), &(f.hpa_hidden.unwrap_or(0))]),
-        (Some(n), Some(u), _) => textos::tf("hpa_user_native", &[&(u), &(n)]),
-        (Some(n), None, Some(true)) => textos::tf("hpa_native_undeclared", &[&(n)]),
-        (Some(n), None, _) => textos::tf("hpa_native", &[&(n)]),
-        (None, Some(u), _) => textos::tf("hpa_user_max_undeclared", &[&(u)]),
-        (None, None, _) => textos::t("hpa_none"),
+        (Some(n), Some(u), Some(true)) => catalog::tf("hpa_active", &[&(n), &(u), &(f.hpa_hidden.unwrap_or(0))]),
+        (Some(n), Some(u), _) => catalog::tf("hpa_user_native", &[&(u), &(n)]),
+        (Some(n), None, Some(true)) => catalog::tf("hpa_native_undeclared", &[&(n)]),
+        (Some(n), None, _) => catalog::tf("hpa_native", &[&(n)]),
+        (None, Some(u), _) => catalog::tf("hpa_user_max_undeclared", &[&(u)]),
+        (None, None, _) => catalog::t("hpa_none"),
     };
     let mut feats: Vec<&str> = Vec::new();
     if id.hpa_supported {
@@ -736,21 +736,21 @@ pub(crate) fn ata_forensics_lines(src: &dyn SectorSource, compacto: bool) -> Vec
         feats.push("APM");
     }
     if compacto {
-        return vec![textos::tf("ata_forensic", &[&(model), &(hpa_txt), &(if feats.is_empty() {
+        return vec![catalog::tf("ata_forensic", &[&(model), &(hpa_txt), &(if feats.is_empty() {
                 String::new()
             } else {
-                textos::tf("ata_sets", &[&(feats.join("/"))])
+                catalog::tf("ata_sets", &[&(feats.join("/"))])
             })])];
     }
-    let mut out = vec![textos::tf("ata_ident", &[&(model), &(if id.firmware.is_empty() { unk.clone() } else { id.firmware.clone() })])];
-    out.push(textos::tf("ata_capacity", &[&(hpa_txt)]));
+    let mut out = vec![catalog::tf("ata_ident", &[&(model), &(if id.firmware.is_empty() { unk.clone() } else { id.firmware.clone() })])];
+    out.push(catalog::tf("ata_capacity", &[&(hpa_txt)]));
     if !feats.is_empty() {
-        out.push(textos::tf("ata_sets_list", &[&(feats.join(", "))]));
+        out.push(catalog::tf("ata_sets_list", &[&(feats.join(", "))]));
     }
     if let Some(a) = id.aam_recommended {
-        out.push(textos::tf("ata_acoustic", &[&(a)]));
+        out.push(catalog::tf("ata_acoustic", &[&(a)]));
     }
-    out.push(textos::t("ata_note_readonly"));
+    out.push(catalog::t("ata_note_readonly"));
     out
 }
 
@@ -775,7 +775,7 @@ pub(crate) fn cli_smart(args: &[String]) -> ExitCode {
         }
     };
     let Some(dev) = dev else {
-        eprintln_safe!("{}", textos::t("smart_needs_device"));
+        eprintln_safe!("{}", catalog::t("smart_needs_device"));
         return ExitCode::from(2);
     };
     let smart_ok = match smart_query(&dev) {
@@ -784,7 +784,7 @@ pub(crate) fn cli_smart(args: &[String]) -> ExitCode {
             true
         }
         Err(e) => {
-            eprintln_safe!("{}", textos::tf("smart_query_err", &[&(dev.display()), &(e)]));
+            eprintln_safe!("{}", catalog::tf("smart_query_err", &[&(dev.display()), &(e)]));
             false
         }
     };
@@ -794,7 +794,7 @@ pub(crate) fn cli_smart(args: &[String]) -> ExitCode {
             println_safe!("{line}");
         }
     } else if !smart_ok {
-        eprintln_safe!("{}", textos::tf("smart_no_ata", &[&(dev.display())]));
+        eprintln_safe!("{}", catalog::tf("smart_no_ata", &[&(dev.display())]));
         return ExitCode::from(1);
     }
     ExitCode::SUCCESS
@@ -811,50 +811,50 @@ pub(crate) fn cli_selftest(args: &[String]) -> ExitCode {
         .map(|n| PathBuf::from(RawDisk::native_name(n)))
         .or_else(|| o.dev.clone())
     else {
-        eprintln_safe!("{}", textos::t("selftest_needs_device"));
+        eprintln_safe!("{}", catalog::t("selftest_needs_device"));
         return ExitCode::from(2);
     };
     if !smart::smart_available() {
-        eprintln_safe!("{}", textos::t("selftest_needs_smartctl"));
+        eprintln_safe!("{}", catalog::t("selftest_needs_smartctl"));
         return ExitCode::from(1);
     }
     match action.as_str() {
         "status" => match smart::selftest_log(&dev) {
             Ok(entries) => smart::print_selftests(&entries, &dev.display().to_string()),
             Err(e) => {
-                eprintln_safe!("{}", textos::tf("selftest_log_err", &[&(e), &(perm_note(&e))]));
+                eprintln_safe!("{}", catalog::tf("selftest_log_err", &[&(e), &(perm_note(&e))]));
                 return ExitCode::from(1);
             }
         },
         "abort" => match smart::selftest_abort(&dev) {
-            Ok(true) => println_safe!("{}", textos::tf("selftest_aborted", &[&(dev.display())])),
+            Ok(true) => println_safe!("{}", catalog::tf("selftest_aborted", &[&(dev.display())])),
             Ok(false) => {
-                println_safe!("{}", textos::t("selftest_abort_rejected"));
+                println_safe!("{}", catalog::t("selftest_abort_rejected"));
                 return ExitCode::from(1);
             }
             Err(e) => {
-                eprintln_safe!("{}", textos::tf("selftest_abort_err", &[&(e), &(perm_note(&e))]));
+                eprintln_safe!("{}", catalog::tf("selftest_abort_err", &[&(e), &(perm_note(&e))]));
                 return ExitCode::from(1);
             }
         },
         kind => match smart::selftest_start(&dev, kind) {
             Ok((true, text)) => {
-                println_safe!("{}", textos::tf("selftest_started", &[&(kind), &(dev.display())]));
+                println_safe!("{}", catalog::tf("selftest_started", &[&(kind), &(dev.display())]));
                 for l in text.lines().filter(|l| l.contains("Estimated") || l.contains("Duration")).take(2) {
                     println_safe!("  {l}");
                 }
-                println_safe!("{}", textos::t("selftest_solo_note"));
-                println_safe!("{}", textos::tf("selftest_progress_cmd", &[&(dev.display())]));
+                println_safe!("{}", catalog::t("selftest_solo_note"));
+                println_safe!("{}", catalog::tf("selftest_progress_cmd", &[&(dev.display())]));
             }
             Ok((false, text)) => {
-                eprintln_safe!("{}", textos::tf("selftest_start_failed", &[&(kind)]));
+                eprintln_safe!("{}", catalog::tf("selftest_start_failed", &[&(kind)]));
                 for l in text.lines().take(4) {
                     eprintln_safe!("  {l}");
                 }
                 return ExitCode::from(1);
             }
             Err(e) => {
-                eprintln_safe!("{}", textos::tf("selftest_start_err", &[&(e), &(perm_note(&e))]));
+                eprintln_safe!("{}", catalog::tf("selftest_start_err", &[&(e), &(perm_note(&e))]));
                 return ExitCode::from(1);
             }
         },
@@ -874,7 +874,7 @@ fn cli_sanitize(args: &[String]) -> ExitCode {
             (m.to_string(), args[1..].to_vec())
         }
         _ => {
-            eprintln_safe!("{}", textos::t("sanitize_needs_mode"));
+            eprintln_safe!("{}", catalog::t("sanitize_needs_mode"));
             return ExitCode::from(2);
         }
     };
@@ -883,33 +883,33 @@ fn cli_sanitize(args: &[String]) -> ExitCode {
         (Some(p), _) => p,
         (None, Some(n)) => PathBuf::from(n),
         (None, None) => {
-            eprintln_safe!("{}", textos::t("sanitize_needs_device"));
+            eprintln_safe!("{}", catalog::t("sanitize_needs_device"));
             return ExitCode::from(2);
         }
     };
     if let Some(mp) = mounted_overlap(&dev) {
-        eprintln_safe!("{}", textos::tf("sanitize_mounted", &[&(dev.display()), &(mp)]));
+        eprintln_safe!("{}", catalog::tf("sanitize_mounted", &[&(dev.display()), &(mp)]));
         return ExitCode::from(3);
     }
     if !o.allow_data_loss {
-        eprintln_safe!("{}", textos::t("sanitize_destructive"));
+        eprintln_safe!("{}", catalog::t("sanitize_destructive"));
         return ExitCode::from(3);
     }
     if o.yes {
         // Uso no interactivo: la doble autorización son las dos banderas.
-        eprintln_safe!("{}", textos::tf("sanitize_accepted", &[&(mode), &(dev.display())]));
+        eprintln_safe!("{}", catalog::tf("sanitize_accepted", &[&(mode), &(dev.display())]));
     } else {
-        println_safe!("{}", textos::tf("sanitize_warn", &[&(dev.display()), &(mode)]));
-        println_safe!("{}", textos::t("sanitize_word_prompt"));
+        println_safe!("{}", catalog::tf("sanitize_warn", &[&(dev.display()), &(mode)]));
+        println_safe!("{}", catalog::t("sanitize_word_prompt"));
         let mut line = String::new();
         match std::io::stdin().read_line(&mut line) {
             Ok(0) | Err(_) => {
-                eprintln_safe!("{}", textos::t("no_terminal_confirm"));
+                eprintln_safe!("{}", catalog::t("no_terminal_confirm"));
                 return ExitCode::from(3);
             }
             Ok(_) if matches!(line.trim().to_uppercase().as_str(), "SANEAR" | "SANITIZE") => {}
             Ok(_) => {
-                eprintln_safe!("{}", textos::t("sanitize_no_confirm"));
+                eprintln_safe!("{}", catalog::t("sanitize_no_confirm"));
                 return ExitCode::from(3);
             }
         }
@@ -930,7 +930,7 @@ fn cli_sanitize(args: &[String]) -> ExitCode {
                 "block-erase-enhanced" => "--sanitize-block-erase-enhanced",
                 "crypto-erase" => "--sanitize-crypto-sector",
                 "overwrite" => {
-                    eprintln_safe!("{}", textos::t("overwrite_needs_smartctl"));
+                    eprintln_safe!("{}", catalog::t("overwrite_needs_smartctl"));
                     return ExitCode::from(2);
                 }
                 _ => unreachable!(),
@@ -940,21 +940,21 @@ fn cli_sanitize(args: &[String]) -> ExitCode {
                 vec![flag.to_string(), "--yes".to_string(), dev.display().to_string()],
             )
         } else {
-            eprintln_safe!("{}", textos::t("no_ata_tool"));
+            eprintln_safe!("{}", catalog::t("no_ata_tool"));
             return ExitCode::from(1);
         };
-        eprintln_safe!("{}", textos::tf("sanitize_delegating", &[&(tool), &(mode), &(dev.display())]));
+        eprintln_safe!("{}", catalog::tf("sanitize_delegating", &[&(tool), &(mode), &(dev.display())]));
         match std::process::Command::new(&tool).args(&tool_args).status() {
             Ok(st) if st.success() => {
-                println_safe!("{}", textos::tf("sanitize_delegated_done", &[&(tool), &(dev.display())]));
+                println_safe!("{}", catalog::tf("sanitize_delegated_done", &[&(tool), &(dev.display())]));
                 ExitCode::SUCCESS
             }
             Ok(st) => {
-                eprintln_safe!("{}", textos::tf("sanitize_exit_code", &[&(tool), &(st.code().unwrap_or(-1))]));
+                eprintln_safe!("{}", catalog::tf("sanitize_exit_code", &[&(tool), &(st.code().unwrap_or(-1))]));
                 ExitCode::from(1)
             }
             Err(e) => {
-                eprintln_safe!("{}", textos::tf("sanitize_exec_err", &[&(tool), &(e), &(perm_note(&e))]));
+                eprintln_safe!("{}", catalog::tf("sanitize_exec_err", &[&(tool), &(e), &(perm_note(&e))]));
                 ExitCode::from(1)
             }
         }
@@ -962,19 +962,19 @@ fn cli_sanitize(args: &[String]) -> ExitCode {
     #[cfg(target_os = "macos")]
     {
         let _ = (mode, dev);
-        eprintln_safe!("{}", textos::t("sanitize_macos"));
+        eprintln_safe!("{}", catalog::t("sanitize_macos"));
         ExitCode::from(3)
     }
     #[cfg(windows)]
     {
         let _ = (mode, dev);
-        eprintln_safe!("{}", textos::t("sanitize_windows"));
+        eprintln_safe!("{}", catalog::t("sanitize_windows"));
         ExitCode::from(3)
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
         let _ = (mode, dev);
-        eprintln_safe!("{}", textos::t("sanitize_no_os"));
+        eprintln_safe!("{}", catalog::t("sanitize_no_os"));
         ExitCode::from(3)
     }
 }
@@ -984,24 +984,24 @@ fn cli_rescue(o: &CommonOpts) -> ExitCode {
         return cli_fill(o);
     }
     if o.raw.is_none() && o.dev.is_none() {
-        eprintln_safe!("{}", textos::t("rescue_needs_source"));
+        eprintln_safe!("{}", catalog::t("rescue_needs_source"));
         return ExitCode::from(2);
     }
     let Some(dest) = o.image.clone() else {
-        eprintln_safe!("{}", textos::t("rescue_needs_image"));
+        eprintln_safe!("{}", catalog::t("rescue_needs_image"));
         return ExitCode::from(2);
     };
     if o.generate_map {
         if o.resume {
-            eprintln_safe!("{}", textos::t("genmap_vs_resume"));
+            eprintln_safe!("{}", catalog::t("genmap_vs_resume"));
             return ExitCode::from(2);
         }
         if o.import_map.is_some() {
-            eprintln_safe!("{}", textos::t("genmap_vs_import"));
+            eprintln_safe!("{}", catalog::t("genmap_vs_import"));
             return ExitCode::from(2);
         }
         if !dest.exists() {
-            eprintln_safe!("{}", textos::t("genmap_needs_existing"));
+            eprintln_safe!("{}", catalog::t("genmap_needs_existing"));
             return ExitCode::from(2);
         }
     }
@@ -1016,7 +1016,7 @@ fn cli_rescue(o: &CommonOpts) -> ExitCode {
     let total32 = total.min(u32::MAX as u64) as u32;
     let end = o.end.unwrap_or(total32).min(total32);
     if o.start >= end {
-        eprintln_safe!("{}", textos::tf("range_empty", &[&(o.start), &(end), &(total)]));
+        eprintln_safe!("{}", catalog::tf("range_empty", &[&(o.start), &(end), &(total)]));
         return ExitCode::from(1);
     }
 
@@ -1037,15 +1037,15 @@ fn cli_rescue(o: &CommonOpts) -> ExitCode {
         match rescue::generate_map_from_image(&mut img) {
             Ok(m) => {
                 let (g, f, s, u) = m.stats();
-                println_safe!("{}", textos::tf("genmap_result", &[&(g), &(f + s + u)]));
-                println_safe!("{}", textos::t("genmap_warning"));
+                println_safe!("{}", catalog::tf("genmap_result", &[&(g), &(f + s + u)]));
+                println_safe!("{}", catalog::t("genmap_warning"));
                 if map_path.exists() {
-                    println_safe!("{}", textos::tf("genmap_overwrite", &[&(map_path.display())]));
+                    println_safe!("{}", catalog::tf("genmap_overwrite", &[&(map_path.display())]));
                 }
                 m
             }
             Err(e) => {
-                eprintln_safe!("{}", textos::tf("genmap_err", &[&(e)]));
+                eprintln_safe!("{}", catalog::tf("genmap_err", &[&(e)]));
                 return ExitCode::from(1);
             }
         }
@@ -1053,11 +1053,11 @@ fn cli_rescue(o: &CommonOpts) -> ExitCode {
         match mapfile::MapFile::import_text(imp, total) {
             Ok(m) => {
                 let (g, _, _, _) = m.stats();
-                println_safe!("{}", textos::tf("import_map_good", &[&(imp.display()), &(g)]));
+                println_safe!("{}", catalog::tf("import_map_good", &[&(imp.display()), &(g)]));
                 m
             }
             Err(e) => {
-                eprintln_safe!("{}", textos::tf("import_map_err", &[&(e)]));
+                eprintln_safe!("{}", catalog::tf("import_map_err", &[&(e)]));
                 return ExitCode::from(2);
             }
         }
@@ -1066,20 +1066,20 @@ fn cli_rescue(o: &CommonOpts) -> ExitCode {
             match mapfile::MapFile::load(&map_path) {
                 Ok(m) => {
                     if m.sector_count != total {
-                        eprintln_safe!("{}", textos::tf("map_domain_source", &[&(m.sector_count), &(total)]));
+                        eprintln_safe!("{}", catalog::tf("map_domain_source", &[&(m.sector_count), &(total)]));
                         return ExitCode::from(1);
                     }
                     let (g, _, _, _) = m.stats();
-                    println_safe!("{}", textos::tf("resume_from_map", &[&(map_path.display()), &(g)]));
+                    println_safe!("{}", catalog::tf("resume_from_map", &[&(map_path.display()), &(g)]));
                     m
                 }
                 Err(e) => {
-                    eprintln_safe!("{}", textos::tf("read_map_err", &[&(e)]));
+                    eprintln_safe!("{}", catalog::tf("read_map_err", &[&(e)]));
                     return ExitCode::from(1);
                 }
             }
         } else {
-            eprintln_safe!("{}", textos::tf("map_ignored", &[&(map_path.display())]));
+            eprintln_safe!("{}", catalog::tf("map_ignored", &[&(map_path.display())]));
             mapfile::MapFile::new(total)
         }
     } else {
@@ -1088,12 +1088,12 @@ fn cli_rescue(o: &CommonOpts) -> ExitCode {
 
     if o.requeue {
         let n = map.requeue_scraped();
-        println_safe!("{}", textos::tf("requeue_note", &[&(n)]));
+        println_safe!("{}", catalog::tf("requeue_note", &[&(n)]));
     }
     if let Some(h) = import_scraped_hint(&map, o.import_map.is_some(), o.requeue) {
         eprintln_safe!("{}", h);
     }
-    println_safe!("{}", textos::tf("rescue_start", &[&(display), &(total), &(o.start), &(end), &(dest.display()), &(map_path.display())]));
+    println_safe!("{}", catalog::tf("rescue_start", &[&(display), &(total), &(o.start), &(end), &(dest.display()), &(map_path.display())]));
     let ropts = rescue::RescueOptions {
         start: o.start as u64,
         end: end as u64,
@@ -1121,11 +1121,11 @@ fn cli_rescue(o: &CommonOpts) -> ExitCode {
         skip_adaptive: o.skip_adaptive,
     };
     match &ropts.backup {
-        Some(p) => println_safe!("{}", textos::tf("backup_sector_note", &[&(p.display())])),
-        None => println_safe!("{}", textos::t("no_backup_warn")),
+        Some(p) => println_safe!("{}", catalog::tf("backup_sector_note", &[&(p.display())])),
+        None => println_safe!("{}", catalog::t("no_backup_warn")),
     }
     if o.skip_adaptive {
-        println_safe!("{}", textos::t("skip_adaptive_full"));
+        println_safe!("{}", catalog::t("skip_adaptive_full"));
     }
     let mut rates_log: Option<fs::File> = o.log_rates.as_ref().and_then(|p| {
         match fs::OpenOptions::new().create(true).append(true).open(p) {
@@ -1136,7 +1136,7 @@ fn cli_rescue(o: &CommonOpts) -> ExitCode {
                 Some(f)
             }
             Err(e) => {
-                eprintln_safe!("{}", textos::tf("rates_log_err", &[&(p.display()), &(e)]));
+                eprintln_safe!("{}", catalog::tf("rates_log_err", &[&(p.display()), &(e)]));
                 None
             }
         }
@@ -1148,7 +1148,7 @@ fn cli_rescue(o: &CommonOpts) -> ExitCode {
             last_line = Instant::now();
             let rate_kibs =
                 p.copied_bytes as f64 / (t0.elapsed().as_secs().max(1) as f64) / 1024.0;
-            println_safe!("{}", textos::tf("rescue_progress", &[&(p.phase.label()), &(p.cur), &(p.good), &(p.pending), &(p.blocks_ok), &(p.block_errors), &format!("{:.0}", rate_kibs), &(if p.slow_deferred > 0 { textos::tf("slow_frag", &[&(p.slow_deferred)]) } else { String::new() }), &(format_hms(t0.elapsed().as_secs()))]));
+            println_safe!("{}", catalog::tf("rescue_progress", &[&(p.phase.label()), &(p.cur), &(p.good), &(p.pending), &(p.blocks_ok), &(p.block_errors), &format!("{:.0}", rate_kibs), &(if p.slow_deferred > 0 { catalog::tf("slow_frag", &[&(p.slow_deferred)]) } else { String::new() }), &(format_hms(t0.elapsed().as_secs()))]));
             if let Some((lba, data)) = &p.preview {
                 print_safe!("{}", hex_preview(*lba, data, o.preview.unwrap_or(3)));
             }
@@ -1170,29 +1170,29 @@ fn cli_rescue(o: &CommonOpts) -> ExitCode {
     }) {
         Ok(r) => r,
         Err(e) => {
-            eprintln_safe!("{}", textos::tf("rescue_err", &[&(e)]));
+            eprintln_safe!("{}", catalog::tf("rescue_err", &[&(e)]));
             if e.kind() == std::io::ErrorKind::Interrupted {
-                eprintln_safe!("{}", textos::tf("map_saved_resume", &[&(map_path.display())]));
+                eprintln_safe!("{}", catalog::tf("map_saved_resume", &[&(map_path.display())]));
             }
             return ExitCode::from(1);
         }
     };
     if let Some(x) = &o.export_map {
         match map.export_text(x) {
-            Ok(()) => println_safe!("{}", textos::tf("map_exported", &[&(x.display())])),
-            Err(e) => eprintln_safe!("{}", textos::tf("map_export_err", &[&(e)])),
+            Ok(()) => println_safe!("{}", catalog::tf("map_exported", &[&(x.display())])),
+            Err(e) => eprintln_safe!("{}", catalog::tf("map_export_err", &[&(e)])),
         }
     }
-    println_safe!("{}", textos::tf("rescue_done", &[&(format_hms(rep.seconds))]));
-    println_safe!("{}", textos::tf("rescue_counts", &[&(rep.good), &(rep.failed), &(rep.scraped), &(rep.untried)]));
+    println_safe!("{}", catalog::tf("rescue_done", &[&(format_hms(rep.seconds))]));
+    println_safe!("{}", catalog::tf("rescue_counts", &[&(rep.good), &(rep.failed), &(rep.scraped), &(rep.untried)]));
     if rep.slow_deferred > 0 {
-        println_safe!("{}", textos::tf("slow_deferred_line", &[&(rep.slow_deferred)]));
+        println_safe!("{}", catalog::tf("slow_deferred_line", &[&(rep.slow_deferred)]));
     }
     if rep.adaptive_leaps > 0 {
-        println_safe!("{}", textos::tf("adaptive_leaps_line", &[&(rep.adaptive_leaps)]));
+        println_safe!("{}", catalog::tf("adaptive_leaps_line", &[&(rep.adaptive_leaps)]));
     }
     if rep.failed + rep.scraped + rep.untried > 0 {
-        println_safe!("{}", textos::tf("rescue_pending", &[&(map_path.display())]));
+        println_safe!("{}", catalog::tf("rescue_pending", &[&(map_path.display())]));
     }
     ExitCode::SUCCESS
 }
@@ -1211,12 +1211,12 @@ fn open_clone_source(path: &Path) -> Result<(Box<dyn SectorSource>, Option<PathB
     if is_device {
         return match RawDisk::open(path, false) {
             Ok(s) => Ok((Box::new(s), Some(path.to_path_buf()))),
-            Err(e) => Err(textos::tf("open_err_path_note", &[&(path.display()), &(e), &(perm_note(&e))])),
+            Err(e) => Err(catalog::tf("open_err_path_note", &[&(path.display()), &(e), &(perm_note(&e))])),
         };
     }
     match FileImage::open_ro(path) {
         Ok(s) => Ok((Box::new(s), None)),
-        Err(e) => Err(textos::tf("open_err_path", &[&(path.display()), &(e)])),
+        Err(e) => Err(catalog::tf("open_err_path", &[&(path.display()), &(e)])),
     }
 }
 
@@ -1243,19 +1243,19 @@ fn same_device(a: &Path, b: &Path) -> bool {
 /// destructive double confirmation.
 fn cli_clone(o: &CommonOpts) -> ExitCode {
     let Some(from) = o.from.clone() else {
-        eprintln_safe!("{}", textos::t("clone_needs_from"));
+        eprintln_safe!("{}", catalog::t("clone_needs_from"));
         return ExitCode::from(2);
     };
     if o.raw.is_none() && o.dev.is_none() {
-        eprintln_safe!("{}", textos::t("clone_needs_dest"));
+        eprintln_safe!("{}", catalog::t("clone_needs_dest"));
         return ExitCode::from(2);
     }
     if o.image.is_some() {
-        eprintln_safe!("{}", textos::t("clone_pos_path"));
+        eprintln_safe!("{}", catalog::t("clone_pos_path"));
         return ExitCode::from(2);
     }
     if o.backup_file.is_some() || !o.no_backup {
-        eprintln_safe!("{}", textos::t("clone_no_backup"));
+        eprintln_safe!("{}", catalog::t("clone_no_backup"));
         return ExitCode::from(2);
     }
     let (mut src, src_dev) = match open_clone_source(&from) {
@@ -1269,7 +1269,7 @@ fn cli_clone(o: &CommonOpts) -> ExitCode {
     let total32 = total.min(u32::MAX as u64) as u32;
     let end = o.end.unwrap_or(total32).min(total32);
     if o.start >= end {
-        eprintln_safe!("{}", textos::tf("range_empty_source", &[&(o.start), &(end), &(total)]));
+        eprintln_safe!("{}", catalog::tf("range_empty_source", &[&(o.start), &(end), &(total)]));
         return ExitCode::from(1);
     }
 
@@ -1279,11 +1279,11 @@ fn cli_clone(o: &CommonOpts) -> ExitCode {
         .clone()
         .unwrap_or_else(|| PathBuf::from(RawDisk::native_name(o.raw.unwrap_or_default())));
     if same_device(&from, &dst_name) {
-        eprintln_safe!("{}", textos::tf("clone_same_disk", &[&(from.display()), &(dst_name.display())]));
+        eprintln_safe!("{}", catalog::tf("clone_same_disk", &[&(from.display()), &(dst_name.display())]));
         return ExitCode::from(2);
     }
     if disk_key(&dst_name.to_string_lossy()).starts_with("loop") {
-        eprintln_safe!("{}", textos::t("clone_loop_device"));
+        eprintln_safe!("{}", catalog::t("clone_loop_device"));
     }
 
     // Destino: disco crudo en escritura (la capa aplica la puerta de montaje,
@@ -1299,28 +1299,28 @@ fn cli_clone(o: &CommonOpts) -> ExitCode {
     // destino debe cubrir el rango (un destino más pequeño que el origen solo
     // vale recortando con --end).
     if dst.sector_count() < end as u64 {
-        eprintln_safe!("{}", textos::tf("clone_dst_small", &[&(dst_label), &(dst.sector_count()), &(end), &(dst.sector_count())]));
+        eprintln_safe!("{}", catalog::tf("clone_dst_small", &[&(dst_label), &(dst.sector_count()), &(end), &(dst.sector_count())]));
         return ExitCode::from(2);
     }
 
     // Confirmación destructiva doble (misma filosofía que sanitize).
     if !o.allow_data_loss {
-        eprintln_safe!("{}", textos::tf("clone_overwrite", &[&(dst_label), &(end)]));
+        eprintln_safe!("{}", catalog::tf("clone_overwrite", &[&(dst_label), &(end)]));
         return ExitCode::from(3);
     }
     if o.yes {
-        eprintln_safe!("{}", textos::tf("clone_accepted", &[&(dst_label)]));
+        eprintln_safe!("{}", catalog::tf("clone_accepted", &[&(dst_label)]));
     } else {
-        println_safe!("{}", textos::tf("clone_warn", &[&(from.display()), &(dst_label), &(o.start), &(end)]));
+        println_safe!("{}", catalog::tf("clone_warn", &[&(from.display()), &(dst_label), &(o.start), &(end)]));
         let mut line = String::new();
         match std::io::stdin().read_line(&mut line) {
             Ok(0) | Err(_) => {
-                eprintln_safe!("{}", textos::t("no_terminal_confirm"));
+                eprintln_safe!("{}", catalog::t("no_terminal_confirm"));
                 return ExitCode::from(3);
             }
             Ok(_) if matches!(line.trim().to_uppercase().as_str(), "CLONAR" | "CLONE") => {}
             Ok(_) => {
-                eprintln_safe!("{}", textos::t("clone_no_confirm"));
+                eprintln_safe!("{}", catalog::t("clone_no_confirm"));
                 return ExitCode::from(3);
             }
         }
@@ -1338,11 +1338,11 @@ fn cli_clone(o: &CommonOpts) -> ExitCode {
         match mapfile::MapFile::import_text(imp, total) {
             Ok(m) => {
                 let (g, _, _, _) = m.stats();
-                println_safe!("{}", textos::tf("import_map_good", &[&(imp.display()), &(g)]));
+                println_safe!("{}", catalog::tf("import_map_good", &[&(imp.display()), &(g)]));
                 m
             }
             Err(e) => {
-                eprintln_safe!("{}", textos::tf("import_map_err", &[&(e)]));
+                eprintln_safe!("{}", catalog::tf("import_map_err", &[&(e)]));
                 return ExitCode::from(2);
             }
         }
@@ -1351,20 +1351,20 @@ fn cli_clone(o: &CommonOpts) -> ExitCode {
             match mapfile::MapFile::load(&map_path) {
                 Ok(m) => {
                     if m.sector_count != total {
-                        eprintln_safe!("{}", textos::tf("map_domain_source", &[&(m.sector_count), &(total)]));
+                        eprintln_safe!("{}", catalog::tf("map_domain_source", &[&(m.sector_count), &(total)]));
                         return ExitCode::from(1);
                     }
                     let (g, _, _, _) = m.stats();
-                    println_safe!("{}", textos::tf("clone_resume", &[&(map_path.display()), &(g)]));
+                    println_safe!("{}", catalog::tf("clone_resume", &[&(map_path.display()), &(g)]));
                     m
                 }
                 Err(e) => {
-                    eprintln_safe!("{}", textos::tf("read_map_err", &[&(e)]));
+                    eprintln_safe!("{}", catalog::tf("read_map_err", &[&(e)]));
                     return ExitCode::from(1);
                 }
             }
         } else {
-            eprintln_safe!("{}", textos::tf("map_ignored", &[&(map_path.display())]));
+            eprintln_safe!("{}", catalog::tf("map_ignored", &[&(map_path.display())]));
             mapfile::MapFile::new(total)
         }
     } else {
@@ -1372,26 +1372,26 @@ fn cli_clone(o: &CommonOpts) -> ExitCode {
     };
     if o.requeue {
         let n = map.requeue_scraped();
-        println_safe!("{}", textos::tf("requeue_note", &[&(n)]));
+        println_safe!("{}", catalog::tf("requeue_note", &[&(n)]));
     }
     if let Some(h) = import_scraped_hint(&map, o.import_map.is_some(), o.requeue) {
         eprintln_safe!("{}", h);
     }
 
-    println_safe!("{}", textos::tf("clone_start", &[&(from.display()), &(dst_label), &(o.start), &(end), &(total), &(dst.sector_count()), &(src.media().label()), &(if dst.sector_count() < total {
-            textos::tf("clone_tail_note", &[&(total - dst.sector_count())])
+    println_safe!("{}", catalog::tf("clone_start", &[&(from.display()), &(dst_label), &(o.start), &(end), &(total), &(dst.sector_count()), &(src.media().label()), &(if dst.sector_count() < total {
+            catalog::tf("clone_tail_note", &[&(total - dst.sector_count())])
         } else {
             String::new()
         })]));
     if o.verify {
-        println_safe!("{}", textos::t("clone_verify_note"));
+        println_safe!("{}", catalog::t("clone_verify_note"));
     }
     for line in ata_forensics_lines(&*dst, true) {
         println_safe!("{line}");
     }
-    println_safe!("{}", textos::tf("clone_no_dst_backup", &[&(dst_label)]));
+    println_safe!("{}", catalog::tf("clone_no_dst_backup", &[&(dst_label)]));
     if o.skip_adaptive {
-        println_safe!("{}", textos::t("skip_adaptive_short"));
+        println_safe!("{}", catalog::t("skip_adaptive_short"));
     }
 
     let ropts = rescue::RescueOptions {
@@ -1421,7 +1421,7 @@ fn cli_clone(o: &CommonOpts) -> ExitCode {
                 Some(f)
             }
             Err(e) => {
-                eprintln_safe!("{}", textos::tf("rates_log_err", &[&(p.display()), &(e)]));
+                eprintln_safe!("{}", catalog::tf("rates_log_err", &[&(p.display()), &(e)]));
                 None
             }
         }
@@ -1433,7 +1433,7 @@ fn cli_clone(o: &CommonOpts) -> ExitCode {
             last_line = Instant::now();
             let rate_kibs =
                 p.copied_bytes as f64 / (t0.elapsed().as_secs().max(1) as f64) / 1024.0;
-            println_safe!("{}", textos::tf("rescue_progress", &[&(p.phase.label()), &(p.cur), &(p.good), &(p.pending), &(p.blocks_ok), &(p.block_errors), &format!("{:.0}", rate_kibs), &(if p.slow_deferred > 0 { textos::tf("slow_frag", &[&(p.slow_deferred)]) } else { String::new() }), &(format_hms(t0.elapsed().as_secs()))]));
+            println_safe!("{}", catalog::tf("rescue_progress", &[&(p.phase.label()), &(p.cur), &(p.good), &(p.pending), &(p.blocks_ok), &(p.block_errors), &format!("{:.0}", rate_kibs), &(if p.slow_deferred > 0 { catalog::tf("slow_frag", &[&(p.slow_deferred)]) } else { String::new() }), &(format_hms(t0.elapsed().as_secs()))]));
             if let Some(f) = &mut rates_log {
                 let _ = writeln!(
                     f,
@@ -1452,26 +1452,26 @@ fn cli_clone(o: &CommonOpts) -> ExitCode {
     }) {
         Ok(r) => r,
         Err(e) => {
-            eprintln_safe!("{}", textos::tf("clone_err", &[&(e)]));
+            eprintln_safe!("{}", catalog::tf("clone_err", &[&(e)]));
             if e.kind() == std::io::ErrorKind::Interrupted {
-                eprintln_safe!("{}", textos::tf("clone_map_saved", &[&(map_path.display())]));
+                eprintln_safe!("{}", catalog::tf("clone_map_saved", &[&(map_path.display())]));
             }
             return ExitCode::from(1);
         }
     };
     if let Some(x) = &o.export_map {
         match map.export_text(x) {
-            Ok(()) => println_safe!("{}", textos::tf("map_exported", &[&(x.display())])),
-            Err(e) => eprintln_safe!("{}", textos::tf("map_export_err", &[&(e)])),
+            Ok(()) => println_safe!("{}", catalog::tf("map_exported", &[&(x.display())])),
+            Err(e) => eprintln_safe!("{}", catalog::tf("map_export_err", &[&(e)])),
         }
     }
-    println_safe!("{}", textos::tf("clone_done", &[&(format_hms(rep.seconds))]));
-    println_safe!("{}", textos::tf("clone_counts", &[&(rep.good), &(rep.failed), &(rep.scraped), &(rep.untried)]));
+    println_safe!("{}", catalog::tf("clone_done", &[&(format_hms(rep.seconds))]));
+    println_safe!("{}", catalog::tf("clone_counts", &[&(rep.good), &(rep.failed), &(rep.scraped), &(rep.untried)]));
     if rep.failed + rep.scraped + rep.untried > 0 {
         if rep.adaptive_leaps > 0 {
-            println_safe!("{}", textos::tf("adaptive_leaps_line", &[&(rep.adaptive_leaps)]));
+            println_safe!("{}", catalog::tf("adaptive_leaps_line", &[&(rep.adaptive_leaps)]));
         }
-        println_safe!("{}", textos::tf("clone_pending", &[&(map_path.display())]));
+        println_safe!("{}", catalog::tf("clone_pending", &[&(map_path.display())]));
     }
     ExitCode::SUCCESS
 }
@@ -1486,7 +1486,7 @@ fn cli_fill(o: &CommonOpts) -> ExitCode {
         return ExitCode::from(2);
     };
     let Some(dest) = o.image.clone() else {
-        eprintln_safe!("{}", textos::t("fill_needs_image"));
+        eprintln_safe!("{}", catalog::t("fill_needs_image"));
         return ExitCode::from(2);
     };
     let sec = source::SECTOR_SIZE as u64;
@@ -1494,7 +1494,7 @@ fn cli_fill(o: &CommonOpts) -> ExitCode {
         match fs::metadata(&dest) {
             Ok(m) if m.len() % sec == 0 => m.len() / sec,
             Ok(m) => {
-                eprintln_safe!("{}", textos::tf("fill_not_multiple", &[&(dest.display()), &(m.len())]));
+                eprintln_safe!("{}", catalog::tf("fill_not_multiple", &[&(dest.display()), &(m.len())]));
                 return ExitCode::from(1);
             }
             Err(e) => {
@@ -1506,7 +1506,7 @@ fn cli_fill(o: &CommonOpts) -> ExitCode {
         match o.sectors {
             Some(n) if n > 0 => n,
             _ => {
-                eprintln_safe!("{}", textos::t("fill_no_image"));
+                eprintln_safe!("{}", catalog::t("fill_no_image"));
                 return ExitCode::from(2);
             }
         }
@@ -1521,7 +1521,7 @@ fn cli_fill(o: &CommonOpts) -> ExitCode {
     let mut donor = match FileImage::open_ro(&donor_path) {
         Ok(d) => d,
         Err(e) => {
-            eprintln_safe!("{}", textos::tf("fill_donor_open", &[&(donor_path.display()), &(e)]));
+            eprintln_safe!("{}", catalog::tf("fill_donor_open", &[&(donor_path.display()), &(e)]));
             return ExitCode::from(2);
         }
     };
@@ -1538,11 +1538,11 @@ fn cli_fill(o: &CommonOpts) -> ExitCode {
         match mapfile::MapFile::import_text(imp, total) {
             Ok(m) => {
                 let (g, f, s, u) = m.stats();
-                println_safe!("{}", textos::tf("fill_import", &[&(imp.display()), &(g), &(f + s + u)]));
+                println_safe!("{}", catalog::tf("fill_import", &[&(imp.display()), &(g), &(f + s + u)]));
                 m
             }
             Err(e) => {
-                eprintln_safe!("{}", textos::tf("import_map_err", &[&(e)]));
+                eprintln_safe!("{}", catalog::tf("import_map_err", &[&(e)]));
                 return ExitCode::from(2);
             }
         }
@@ -1550,15 +1550,15 @@ fn cli_fill(o: &CommonOpts) -> ExitCode {
         match mapfile::MapFile::load(&map_path) {
             Ok(m) => {
                 if m.sector_count != total {
-                    eprintln_safe!("{}", textos::tf("map_domain_image", &[&(m.sector_count), &(total)]));
+                    eprintln_safe!("{}", catalog::tf("map_domain_image", &[&(m.sector_count), &(total)]));
                     return ExitCode::from(1);
                 }
                 let (g, f, s, u) = m.stats();
-                println_safe!("{}", textos::tf("fill_using_map", &[&(map_path.display()), &(g), &(f + s + u)]));
+                println_safe!("{}", catalog::tf("fill_using_map", &[&(map_path.display()), &(g), &(f + s + u)]));
                 m
             }
             Err(e) => {
-                eprintln_safe!("{}", textos::tf("read_map_err", &[&(e)]));
+                eprintln_safe!("{}", catalog::tf("read_map_err", &[&(e)]));
                 return ExitCode::from(1);
             }
         }
@@ -1573,11 +1573,11 @@ fn cli_fill(o: &CommonOpts) -> ExitCode {
         {
             Ok(m) => {
                 let (g, _, _, _) = m.stats();
-                println_safe!("{}", textos::tf("donor_map_note", &[&(dp.display()), &(g)]));
+                println_safe!("{}", catalog::tf("donor_map_note", &[&(dp.display()), &(g)]));
                 Some(m)
             }
             Err(e) => {
-                eprintln_safe!("{}", textos::tf("donor_map_err", &[&(e)]));
+                eprintln_safe!("{}", catalog::tf("donor_map_err", &[&(e)]));
                 return ExitCode::from(2);
             }
         },
@@ -1588,16 +1588,16 @@ fn cli_fill(o: &CommonOpts) -> ExitCode {
     let start = o.start;
     let end = o.end.unwrap_or(total32).min(total32);
     if start >= end {
-        eprintln_safe!("{}", textos::tf("range_empty_total", &[&(start), &(end), &(total32)]));
+        eprintln_safe!("{}", catalog::tf("range_empty_total", &[&(start), &(end), &(total32)]));
         return ExitCode::from(1);
     }
 
-    println_safe!("{}", textos::tf("fill_start", &[&(dest.display()), &(total), &(donor_path.display()), &(donor_total), &(start), &(end), &(map_path.display())]));
+    println_safe!("{}", catalog::tf("fill_start", &[&(dest.display()), &(total), &(donor_path.display()), &(donor_total), &(start), &(end), &(map_path.display())]));
     if donor_total < total {
-        println_safe!("{}", textos::tf("donor_short", &[&(donor_total)]));
+        println_safe!("{}", catalog::tf("donor_short", &[&(donor_total)]));
     }
     if dmap.is_none() {
-        println_safe!("{}", textos::t("donor_no_map"));
+        println_safe!("{}", catalog::t("donor_no_map"));
     }
     let backup_path = if o.no_backup {
         None
@@ -1609,8 +1609,8 @@ fn cli_fill(o: &CommonOpts) -> ExitCode {
         }))
     };
     match &backup_path {
-        Some(p) => println_safe!("{}", textos::tf("fill_backup", &[&(p.display())])),
-        None => println_safe!("{}", textos::t("fill_no_backup")),
+        Some(p) => println_safe!("{}", catalog::tf("fill_backup", &[&(p.display())])),
+        None => println_safe!("{}", catalog::t("fill_no_backup")),
     }
 
     let fopts = fill::FillOptions {
@@ -1633,29 +1633,29 @@ fn cli_fill(o: &CommonOpts) -> ExitCode {
         |p: &fill::FillProgress| {
             if last_line.elapsed().as_secs() >= 30 {
                 last_line = Instant::now();
-                println_safe!("{}", textos::tf("fill_progress", &[&(p.cur), &(p.filled), &(p.zero_skipped), &(p.donor_missing), &(p.pending), &(format_hms(t0.elapsed().as_secs()))]));
+                println_safe!("{}", catalog::tf("fill_progress", &[&(p.cur), &(p.filled), &(p.zero_skipped), &(p.donor_missing), &(p.pending), &(format_hms(t0.elapsed().as_secs()))]));
             }
         },
     ) {
         Ok(r) => r,
         Err(e) => {
-            eprintln_safe!("{}", textos::tf("fill_err", &[&(e)]));
+            eprintln_safe!("{}", catalog::tf("fill_err", &[&(e)]));
             if e.kind() == std::io::ErrorKind::Interrupted {
-                eprintln_safe!("{}", textos::tf("fill_map_saved", &[&(map_path.display())]));
+                eprintln_safe!("{}", catalog::tf("fill_map_saved", &[&(map_path.display())]));
             }
             return ExitCode::from(1);
         }
     };
     if let Some(x) = &o.export_map {
         match map.export_text(x) {
-            Ok(()) => println_safe!("{}", textos::tf("map_exported", &[&(x.display())])),
-            Err(e) => eprintln_safe!("{}", textos::tf("map_export_err", &[&(e)])),
+            Ok(()) => println_safe!("{}", catalog::tf("map_exported", &[&(x.display())])),
+            Err(e) => eprintln_safe!("{}", catalog::tf("map_export_err", &[&(e)])),
         }
     }
-    println_safe!("{}", textos::tf("fill_done", &[&(format_hms(rep.seconds))]));
-    println_safe!("{}", textos::tf("fill_counts", &[&(rep.filled), &(rep.zero_skipped), &(rep.donor_missing), &(rep.donor_errors)]));
+    println_safe!("{}", catalog::tf("fill_done", &[&(format_hms(rep.seconds))]));
+    println_safe!("{}", catalog::tf("fill_counts", &[&(rep.filled), &(rep.zero_skipped), &(rep.donor_missing), &(rep.donor_errors)]));
     let (g, f, s, u) = map.stats();
-    println_safe!("{}", textos::tf("fill_image_now", &[&(g), &(f + s + u)]));
+    println_safe!("{}", catalog::tf("fill_image_now", &[&(g), &(f + s + u)]));
     ExitCode::SUCCESS
 }
 
@@ -1667,14 +1667,14 @@ fn cli_surfmap(o: &CommonOpts) -> ExitCode {
         let total = match o.sectors {
             Some(t) => t,
             None => {
-                eprintln_safe!("{}", textos::t("import_needs_sectors"));
+                eprintln_safe!("{}", catalog::t("import_needs_sectors"));
                 return ExitCode::from(2);
             }
         };
         let map = match mapfile::MapFile::import_text(mp, total) {
             Ok(m) => m,
             Err(e) => {
-                eprintln_safe!("{}", textos::tf("import_map_err", &[&(e)]));
+                eprintln_safe!("{}", catalog::tf("import_map_err", &[&(e)]));
                 return ExitCode::from(2);
             }
         };
@@ -1693,10 +1693,10 @@ fn cli_surfmap(o: &CommonOpts) -> ExitCode {
             PathBuf::from(s)
         });
         if let Err(e) = std::fs::write(&out, html.as_bytes()) {
-            eprintln_safe!("{}", textos::tf("write_err", &[&(out.display()), &(e)]));
+            eprintln_safe!("{}", catalog::tf("write_err", &[&(out.display()), &(e)]));
             return ExitCode::from(1);
         }
-        println_safe!("{}", textos::tf("rescue_state_written", &[&(out.display())]));
+        println_safe!("{}", catalog::tf("rescue_state_written", &[&(out.display())]));
         return ExitCode::SUCCESS;
     }
     let total = match o.sectors {
@@ -1704,18 +1704,18 @@ fn cli_surfmap(o: &CommonOpts) -> ExitCode {
         None => match load_pending(&o.log_dir, o.id) {
             Ok(Some(cp)) => cp.end as u64,
             Ok(None) => {
-                eprintln_safe!("{}", textos::tf("no_sectors_no_checkpoint", &[&(o.id)]));
+                eprintln_safe!("{}", catalog::tf("no_sectors_no_checkpoint", &[&(o.id)]));
                 return ExitCode::from(2);
             }
             Err(e) => {
-                eprintln_safe!("{}", textos::tf("checkpoint_read_err", &[&(e)]));
+                eprintln_safe!("{}", catalog::tf("checkpoint_read_err", &[&(e)]));
                 return ExitCode::from(1);
             }
         },
     };
     match surfmap::write_surfmap(&o.log_dir, o.id, total, o.cells, o.out_path.as_deref()) {
         Ok(p) => {
-            println_safe!("{}", textos::tf("surfmap_written", &[&(p.display())]));
+            println_safe!("{}", catalog::tf("surfmap_written", &[&(p.display())]));
             ExitCode::SUCCESS
         }
         Err(e) => {
@@ -1733,9 +1733,9 @@ fn verify_note(o: &CommonOpts, src: &dyn SectorSource) -> String {
         return String::new();
     }
     if src.supports_direct_verify() {
-        textos::t("verify_direct_frag")
+        catalog::t("verify_direct_frag")
     } else {
-        textos::t("verify_degrade_frag")
+        catalog::t("verify_degrade_frag")
     }
 }
 
@@ -1752,7 +1752,7 @@ fn rotation_note(dev: Option<&Path>) -> String {
     }
     match smart::query(d) {
         Ok(info) => match info.rotation_rate.as_deref() {
-            Some(r) => textos::tf("smart_rotation_frag", &[&(r)]),
+            Some(r) => catalog::tf("smart_rotation_frag", &[&(r)]),
             None => String::new(),
         },
         Err(_) => String::new(),
@@ -1777,7 +1777,7 @@ fn cli_prescan(o: &CommonOpts) -> ExitCode {
     if o.verify && src.supports_direct_verify() {
         let _ = src.verify_chunk(start as u64, 1, Duration::from_secs(o.timeout_secs));
     }
-    println_safe!("{}", textos::tf("prescan_head", &[&(label), &(src.sector_count()), &(src.media().label()), &(start), &(end), &(verify_note(o, &*src))]));
+    println_safe!("{}", catalog::tf("prescan_head", &[&(label), &(src.sector_count()), &(src.media().label()), &(start), &(end), &(verify_note(o, &*src))]));
 
     let mut last_bar = String::new();
     let mut hooks = RunHooks::empty();
@@ -1814,23 +1814,23 @@ fn cli_prescan(o: &CommonOpts) -> ExitCode {
             bands[(*b - 1) as usize] += 1;
         }
     }
-    println_safe!("{}", textos::tf("time_elapsed", &[&(format_hms(t_start.elapsed().as_secs()))]));
-    println_safe!("{}", textos::tf("bulk_isolation_counts", &[&(pre.bulk_chunks), &(pre.retried_chunks)]));
-    println_safe!("{}", textos::tf("illegible_slow_counts", &[&(unreadable), &(slow)]));
+    println_safe!("{}", catalog::tf("time_elapsed", &[&(format_hms(t_start.elapsed().as_secs()))]));
+    println_safe!("{}", catalog::tf("bulk_isolation_counts", &[&(pre.bulk_chunks), &(pre.retried_chunks)]));
+    println_safe!("{}", catalog::tf("illegible_slow_counts", &[&(unreadable), &(slow)]));
     if o.bands.is_some() && slow > 0 {
-        println_safe!("{}", textos::tf("bands_line", &[&(bands[0]), &(bands[1]), &(bands[2]), &(bands[3])]));
+        println_safe!("{}", catalog::tf("bands_line", &[&(bands[0]), &(bands[1]), &(bands[2]), &(bands[3])]));
     }
     let show = pre.problems.len().min(20);
     for (sector, kind) in pre.problems.iter().take(show) {
         let k = match kind {
             ProblemKind::Unreadable => "ilegible".to_string(),
-            ProblemKind::Slow(b) if o.bands.is_some() => textos::tf("slow_band_t", &[&(b)]),
+            ProblemKind::Slow(b) if o.bands.is_some() => catalog::tf("slow_band_t", &[&(b)]),
             ProblemKind::Slow(_) => "lento".to_string(),
         };
         println_safe!("  sector {sector}: {k}");
     }
     if pre.problems.len() > show {
-        println_safe!("{}", textos::tf("more_problematic", &[&(pre.problems.len() - show)]));
+        println_safe!("{}", catalog::tf("more_problematic", &[&(pre.problems.len() - show)]));
     }
 
     if !o.no_log {
@@ -1873,12 +1873,12 @@ pub(crate) fn cli_speedtest(o: &CommonOpts) -> ExitCode {
     if o.seek {
         // Modo seek (cosecha Victoria): tiempos de posicionamiento con
         // lecturas individuales en posiciones aleatorias. Solo lectura.
-        println_safe!("{}", textos::tf("seek_head", &[&(label), &(src.sector_count()), &(src.media().label()), &(start), &(end), &(speed::SEEK_SAMPLES), &(rotation_note(dev.as_deref()))]));
+        println_safe!("{}", catalog::tf("seek_head", &[&(label), &(src.sector_count()), &(src.media().label()), &(start), &(end), &(speed::SEEK_SAMPLES), &(rotation_note(dev.as_deref()))]));
         if src.media() == MediaKind::Ssd {
-            println_safe!("{}", textos::t("seek_solid_note"));
+            println_safe!("{}", catalog::t("seek_solid_note"));
         }
         if o.verify {
-            println_safe!("{}", textos::t("seek_verify_note"));
+            println_safe!("{}", catalog::t("seek_verify_note"));
         }
         let rep = speed::run_seektest(
             &mut *src,
@@ -1887,14 +1887,14 @@ pub(crate) fn cli_speedtest(o: &CommonOpts) -> ExitCode {
             speed::SEEK_SAMPLES,
             0, // semilla interna fija: el mapa de sondeos es reproducible
             |s| {
-                let _ = write!(std::io::stdout(), "\r{}", textos::tf("probe_progress", &[&s.len()]));
+                let _ = write!(std::io::stdout(), "\r{}", catalog::tf("probe_progress", &[&s.len()]));
                 let _ = std::io::stdout().flush();
             },
         );
         let _ = writeln!(std::io::stdout());
-        println_safe!("{}", textos::tf("seek_stats", &[&format!("{:.2}", rep.avg_ms()), &format!("{:.2}", rep.median_ms()), &format!("{:.2}", rep.p95_ms()), &format!("{:.2}", rep.max_ms()), &(rep.samples.len()), &format!("{:.1}", rep.elapsed.as_secs_f64()), &(rep.errors)]));
+        println_safe!("{}", catalog::tf("seek_stats", &[&format!("{:.2}", rep.avg_ms()), &format!("{:.2}", rep.median_ms()), &format!("{:.2}", rep.p95_ms()), &format!("{:.2}", rep.max_ms()), &(rep.samples.len()), &format!("{:.1}", rep.elapsed.as_secs_f64()), &(rep.errors)]));
         if !rep.samples.is_empty() {
-            println_safe!("{}", textos::t("slow_probes"));
+            println_safe!("{}", catalog::t("slow_probes"));
             for s in rep.slowest(5) {
                 println_safe!("  sector {}: {:.2} ms", s.lba, s.secs * 1000.0);
             }
@@ -1905,7 +1905,7 @@ pub(crate) fn cli_speedtest(o: &CommonOpts) -> ExitCode {
     if o.verify && src.supports_direct_verify() {
         let _ = src.verify_chunk(start as u64, 1, Duration::from_secs(o.timeout_secs));
     }
-    println_safe!("{}", textos::tf("bulk_head", &[&(label), &(src.sector_count()), &(src.media().label()), &(start), &(end), &(SPEED_CHUNK * 512 / 1024), &(verify_note(o, &*src))]));
+    println_safe!("{}", catalog::tf("bulk_head", &[&(label), &(src.sector_count()), &(src.media().label()), &(start), &(end), &(SPEED_CHUNK * 512 / 1024), &(verify_note(o, &*src))]));
     let rep = run_speedtest(
         &mut *src,
         start,
@@ -1914,13 +1914,13 @@ pub(crate) fn cli_speedtest(o: &CommonOpts) -> ExitCode {
         Duration::from_secs(o.timeout_secs),
         |zones| {
             let done: u64 = zones.iter().map(|_| SPEED_CHUNK as u64).sum();
-            let _ = write!(std::io::stdout(), "\r{}", textos::tf("read_progress", &[&(done.min((end - start) as u64))]));
+            let _ = write!(std::io::stdout(), "\r{}", catalog::tf("read_progress", &[&(done.min((end - start) as u64))]));
             let _ = std::io::stdout().flush();
         },
     );
     let _ = writeln!(std::io::stdout());
-    println_safe!("{}", textos::tf("bulk_stats", &[&format!("{:.1}", rep.avg_mb_per_s()), &(rep.chunk_secs.len()), &(rep.scanned), &(rep.errors)]));
-    println_safe!("{}", textos::t("slow_zones"));
+    println_safe!("{}", catalog::tf("bulk_stats", &[&format!("{:.1}", rep.avg_mb_per_s()), &(rep.chunk_secs.len()), &(rep.scanned), &(rep.errors)]));
+    println_safe!("{}", catalog::t("slow_zones"));
     for z in rep.slowest(5) {
         println_safe!("  sector {}: {:.3} s", z.start, z.secs);
     }
@@ -1954,9 +1954,9 @@ fn default_result_map(import: &Path) -> PathBuf {
 /// Wording for «1 pending span» / «7 pending spans»: the noun agrees with the count.
 fn pending_spans(n: usize) -> String {
     if n == 1 {
-        textos::t("tramos_1")
+        catalog::t("tramos_1")
     } else {
-        textos::tf("tramos_pendentes", &[&(n)])
+        catalog::tf("tramos_pendentes", &[&(n)])
     }
 }
 
@@ -1988,16 +1988,16 @@ fn build_surgical_plan(
                 let map = match mapfile::MapFile::load(&map_path) {
                     Ok(m) if m.sector_count == total => Some(m),
                     Ok(m) => {
-                        eprintln_safe!("{}", textos::tf("result_map_domain", &[&(map_path.display()), &(m.sector_count), &(total)]));
+                        eprintln_safe!("{}", catalog::tf("result_map_domain", &[&(map_path.display()), &(m.sector_count), &(total)]));
                         return Err(ExitCode::from(1));
                     }
                     Err(e) => {
-                        eprintln_safe!("{}", textos::tf("surgical_resume_read_err", &[&(map_path.display()), &(e)]));
+                        eprintln_safe!("{}", catalog::tf("surgical_resume_read_err", &[&(map_path.display()), &(e)]));
                         return Err(ExitCode::from(1));
                     }
                 };
                 let pend: u64 = ranges.iter().map(|&(a, b)| (b - a) as u64).sum();
-                println_safe!("{}", textos::tf("surgical_resume", &[&(mode_word(mode)), &(pending_spans(ranges.len())), &(pend), &(rp.display())]));
+                println_safe!("{}", catalog::tf("surgical_resume", &[&(mode_word(mode)), &(pending_spans(ranges.len())), &(pend), &(rp.display())]));
                 let window = match (ranges.first(), ranges.last()) {
                     (Some(f), Some(l)) => (f.0, l.1),
                     _ => win,
@@ -2012,12 +2012,12 @@ fn build_surgical_plan(
                 }));
             }
             Ok(saved) => {
-                eprintln_safe!("{}", textos::tf("plan_of_other_unit", &[&(rp.display()), &(mode_word(saved.mode)), &(saved.unit)]));
+                eprintln_safe!("{}", catalog::tf("plan_of_other_unit", &[&(rp.display()), &(mode_word(saved.mode)), &(saved.unit)]));
                 return Err(ExitCode::from(1));
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => {
-                eprintln_safe!("{}", textos::tf("plan_read_err", &[&(rp.display()), &(e)]));
+                eprintln_safe!("{}", catalog::tf("plan_read_err", &[&(rp.display()), &(e)]));
                 return Err(ExitCode::from(1));
             }
         }
@@ -2033,7 +2033,7 @@ fn build_surgical_plan(
     let map = match mapfile::MapFile::import_text(import, total) {
         Ok(m) => m,
         Err(e) => {
-            eprintln_safe!("{}", textos::tf("import_map_err_path", &[&(import.display()), &(e)]));
+            eprintln_safe!("{}", catalog::tf("import_map_err_path", &[&(import.display()), &(e)]));
             return Err(ExitCode::from(2));
         }
     };
@@ -2044,19 +2044,19 @@ fn build_surgical_plan(
     let mut pend: u64 = 0;
     for &(a, len) in &raw {
         if a + len > u32::MAX as u64 {
-            eprintln_safe!("{}", textos::tf("map_above_domain", &[&(a + len), &(u32::MAX)]));
+            eprintln_safe!("{}", catalog::tf("map_above_domain", &[&(a + len), &(u32::MAX)]));
             return Err(ExitCode::from(1));
         }
         ranges.push((a as u32, (a + len) as u32));
         pend += len;
     }
-    println_safe!("{}", textos::tf("import_no_touch", &[&(import.display()), &(good)]));
+    println_safe!("{}", catalog::tf("import_no_touch", &[&(import.display()), &(good)]));
     let ventana = if win.0 == 0 && win.1 as u64 == total.min(u32::MAX as u64) {
-        textos::t("whole_disk")
+        catalog::t("whole_disk")
     } else {
-        textos::tf("sectores_window", &[&(win.0), &(win.1)])
+        catalog::tf("sectores_window", &[&(win.0), &(win.1)])
     };
-    println_safe!("{}", textos::tf("bisturi_note", &[&(pending_spans(ranges.len())), &(pend), &format!("{:.2}", pend as f64 * 512.0 / 1e9), &(scraped), &(ventana)]));
+    println_safe!("{}", catalog::tf("bisturi_note", &[&(pending_spans(ranges.len())), &(pend), &format!("{:.2}", pend as f64 * 512.0 / 1e9), &(scraped), &(ventana)]));
     let map_path = o.map_path.clone().unwrap_or_else(|| default_result_map(import));
     let window = match (ranges.first(), ranges.last()) {
         (Some(f), Some(l)) => (f.0, l.1),
@@ -2074,7 +2074,7 @@ fn build_surgical_plan(
         ranges: ranges.clone(),
     };
     if let Err(e) = saved.save(&rp) {
-        eprintln_safe!("{}", textos::tf("plan_save_err", &[&(rp.display()), &(e)]));
+        eprintln_safe!("{}", catalog::tf("plan_save_err", &[&(rp.display()), &(e)]));
         return Err(ExitCode::from(1));
     }
     Ok(Some(SurgicalPlan {
@@ -2096,11 +2096,11 @@ fn cli_pass(o0: &CommonOpts, mode: RunMode) -> ExitCode {
         match load_pending(&o.log_dir, o.id) {
             Ok(Some(cp)) => Some(cp),
             Ok(None) => {
-                eprintln_safe!("{}", textos::tf("no_checkpoint_zero", &[&(sp.display())]));
+                eprintln_safe!("{}", catalog::tf("no_checkpoint_zero", &[&(sp.display())]));
                 None
             }
             Err(e) => {
-                eprintln_safe!("{}", textos::tf("checkpoint_read_err_bare", &[&(e)]));
+                eprintln_safe!("{}", catalog::tf("checkpoint_read_err_bare", &[&(e)]));
                 return ExitCode::from(1);
             }
         }
@@ -2109,7 +2109,7 @@ fn cli_pass(o0: &CommonOpts, mode: RunMode) -> ExitCode {
     };
     if let Some(cp) = &pending {
         if cp.mode != mode {
-            eprintln_safe!("{}", textos::tf("checkpoint_other_mode", &[&(mode_word(cp.mode)), &(resume_note(cp)), &(state_path(&o.log_dir, o.id).display())]));
+            eprintln_safe!("{}", catalog::tf("checkpoint_other_mode", &[&(mode_word(cp.mode)), &(resume_note(cp)), &(state_path(&o.log_dir, o.id).display())]));
             return ExitCode::from(1);
         }
     }
@@ -2130,11 +2130,11 @@ fn cli_pass(o0: &CommonOpts, mode: RunMode) -> ExitCode {
                 o.start = plan.start;
                 o.end = Some(plan.end);
                 o.merge = true; // retomar implica preservar el histórico
-                println_safe!("{}", textos::tf("resume_completed", &[&(mode_word(mode)), &(plan.done), &(plan.start), &(plan.end)]));
+                println_safe!("{}", catalog::tf("resume_completed", &[&(mode_word(mode)), &(plan.done), &(plan.start), &(plan.end)]));
                 prev = Some(cp);
             }
             None => {
-                eprintln_safe!("{}", textos::tf("checkpoint_exhausted", &[&(resume_note(&cp)), &(state_path(&o.log_dir, o.id).display())]));
+                eprintln_safe!("{}", catalog::tf("checkpoint_exhausted", &[&(resume_note(&cp)), &(state_path(&o.log_dir, o.id).display())]));
                 return ExitCode::from(1);
             }
         }
@@ -2153,7 +2153,7 @@ fn cli_pass(o0: &CommonOpts, mode: RunMode) -> ExitCode {
     let plan = match plan {
         None => None,
         Some(p) if p.ranges.is_empty() => {
-            println_safe!("{}", textos::t("window_nothing"));
+            println_safe!("{}", catalog::t("window_nothing"));
             Checkpoint::remove(&state_path(&o.log_dir, o.id));
             state::RangePlan::remove(&state::ranges_path(&o.log_dir, o.id));
             return ExitCode::SUCCESS;
@@ -2185,16 +2185,16 @@ fn cli_pass(o0: &CommonOpts, mode: RunMode) -> ExitCode {
 /// Identity + version + license on screen. Only ReGrow, the author and the
 /// license appear.
 pub(crate) fn version_line() -> String {
-    textos::tf("version_note", &[&(env!("CARGO_PKG_VERSION"))])
+    catalog::tf("version_note", &[&(env!("CARGO_PKG_VERSION"))])
 }
 
 fn mode_word(mode: RunMode) -> String {
     match mode {
-        RunMode::Scan => textos::t("mode_scan"),
-        RunMode::Repair => textos::t("mode_repair"),
-        RunMode::Refresh => textos::t("mode_refresh"),
-        RunMode::Regenerate => textos::t("mode_regenerate"),
-        RunMode::TestWrite => textos::t("mode_testwrite"),
+        RunMode::Scan => catalog::t("mode_scan"),
+        RunMode::Repair => catalog::t("mode_repair"),
+        RunMode::Refresh => catalog::t("mode_refresh"),
+        RunMode::Regenerate => catalog::t("mode_regenerate"),
+        RunMode::TestWrite => catalog::t("mode_testwrite"),
     }
 }
 
@@ -2224,7 +2224,7 @@ pub(crate) fn gate_regenerate(media: MediaKind, ssd_wear_ok: bool) -> Regate {
 /// Current wear cost of a solid medium (for the gate warnings).
 fn wear_note(si: &smart::SmartInfo) -> String {
     let f = |v: Option<u64>| v.map(|x| x.to_string()).unwrap_or_else(|| "?".into());
-    textos::tf("wear_attr", &[&(f(si.percentage_used)), &(f(si.media_errors)), &(f(si.wear_leveling))])
+    catalog::tf("wear_attr", &[&(f(si.percentage_used)), &(f(si.media_errors)), &(f(si.wear_leveling))])
 }
 
 /// Severity used to aggregate cells when compressing the bar (WriteFail
@@ -2289,7 +2289,7 @@ fn live_rows(
     };
     // "|{bar}| {pct}%  restante HH:MM:SS": el espacio libre tras el prefijo
     // fijo decide el ancho de la barra (mínimo 10 celdas, máximo 50).
-    let tail = textos::tf("panel_remaining", &[&(pct), &(format_hms(eta))]);
+    let tail = catalog::tf("panel_remaining", &[&(pct), &(format_hms(eta))]);
     let bar_w = paint
         .width()
         .saturating_sub(tail.chars().count() + 1) // + la '|' inicial
@@ -2302,14 +2302,14 @@ fn live_rows(
     } else {
         stats.bad + stats.recovered
     };
-    let linea_danados = textos::tf("danados_detectados", &[&(danados)]);
+    let linea_danados = catalog::tf("danados_detectados", &[&(danados)]);
     let ultima = if mode == RunMode::Scan {
         let bands = stats.slow1 + stats.slow2 + stats.slow3;
         let d = if bands > 0 {
             // Bandas: T1..T3 aparte; `delays` es la banda T4 (retardo).
-            textos::tf("retardos_bands", &[&(stats.delays), &(stats.slow1), &(stats.slow2), &(stats.slow3)])
+            catalog::tf("retardos_bands", &[&(stats.delays), &(stats.slow1), &(stats.slow2), &(stats.slow3)])
         } else {
-            textos::tf("retardos_detectados", &[&(stats.delays)])
+            catalog::tf("retardos_detectados", &[&(stats.delays)])
         };
         if stats.delays > 0 || bands > 0 {
             paint.yellow(&d)
@@ -2317,14 +2317,14 @@ fn live_rows(
             d
         }
     } else if mode == RunMode::TestWrite {
-        let r = textos::tf("battery_split", &[&(stats.tested_ok), &(stats.marginal), &(stats.write_fail)]);
+        let r = catalog::tf("battery_split", &[&(stats.tested_ok), &(stats.marginal), &(stats.write_fail)]);
         if stats.marginal + stats.write_fail > 0 {
             paint.yellow(&r)
         } else {
             paint.cyan(&r)
         }
     } else {
-        let r = textos::tf("danados_recuperados", &[&(stats.recovered)]);
+        let r = catalog::tf("danados_recuperados", &[&(stats.recovered)]);
         if stats.recovered > 0 {
             paint.cyan(&r)
         } else {
@@ -2335,15 +2335,15 @@ fn live_rows(
     // destino y su coste medido (descargas y ya-buenas), sin promesas.
     let mut sync_tail = String::new();
     if stats.already_good > 0 {
-        sync_tail.push_str(&textos::tf("ya_buenas_frag", &[&(stats.already_good)]));
+        sync_tail.push_str(&catalog::tf("ya_buenas_frag", &[&(stats.already_good)]));
     }
     if stats.sync_writes > 0 {
-        sync_tail.push_str(&textos::tf("descargas_frag", &[&(stats.sync_writes), &(stats.sync_ms)]));
+        sync_tail.push_str(&catalog::tf("descargas_frag", &[&(stats.sync_writes), &(stats.sync_ms)]));
     }
     let dur_line: String = format!("{dur}{sync_tail}").chars().take(paint.width()).collect();
     vec![
         format!("|{bar}{tail}"),
-        textos::tf("sectores_inspeccionados", &[&(stats.scanned)]),
+        catalog::tf("sectores_inspeccionados", &[&(stats.scanned)]),
         if danados > 0 {
             paint.red(&linea_danados)
         } else {
@@ -2377,7 +2377,7 @@ fn prior_queue(o: &CommonOpts, unit: u32) -> Queue {
     match journal.read_records() {
         Ok(v) => Queue::Loaded(v),
         Err(e) => {
-            eprintln_safe!("{}", textos::tf("read_file_err", &[&(journal.path().display()), &(e)]));
+            eprintln_safe!("{}", catalog::tf("read_file_err", &[&(journal.path().display()), &(e)]));
             Queue::Unreadable
         }
     }
@@ -2447,28 +2447,28 @@ fn write_chain(
         absorbed = true;
     }
     if absorbed {
-        println_safe!("{}", textos::tf("records_recovered", &[&(recovered.len()), &(journal.path().display())]));
+        println_safe!("{}", catalog::tf("records_recovered", &[&(recovered.len()), &(journal.path().display())]));
     }
     if let Err(e) = rotate_log_chain(&log_path, 5) {
-        eprintln_safe!("{}", textos::tf("log_rotate_err", &[&(e)]));
+        eprintln_safe!("{}", catalog::tf("log_rotate_err", &[&(e)]));
         return 0;
     }
     if let Err(e) = write_log(&log_path, &new_log) {
-        eprintln_safe!("{}", textos::tf("log_write_err", &[&(log_path.display()), &(e)]));
+        eprintln_safe!("{}", catalog::tf("log_write_err", &[&(log_path.display()), &(e)]));
         return 0;
     }
     // La cola ya está representada en el `.LOG`: se retira. Si la escritura
     // falló arriba, este punto no se alcanza y lo medido sobrevive en el journal.
     if retirable {
         if let Err(e) = journal.remove() {
-            eprintln_safe!("{}", textos::tf("retire_err", &[&(journal.path().display()), &(e)]));
+            eprintln_safe!("{}", catalog::tf("retire_err", &[&(journal.path().display()), &(e)]));
         }
     }
     if let Err(e) = update_disklist(&o.log_dir.join("disklist.cfg"), unit, sectors) {
-        eprintln_safe!("{}", textos::tf("disklist_err", &[&(e)]));
+        eprintln_safe!("{}", catalog::tf("disklist_err", &[&(e)]));
         return 0;
     }
-    println_safe!("{}", textos::tf("log_written", &[&(log_path.display())]));
+    println_safe!("{}", catalog::tf("log_written", &[&(log_path.display())]));
     recovered.len()
 }
 
@@ -2519,7 +2519,7 @@ pub(crate) fn jobs_decision(
         Some(n) if continuous_scan => {
             let jobs = engine::resolve_jobs(media, Some(n))?;
             let aviso = if jobs != n {
-                Some(textos::tf("jobs_clamped", &[&(n), &(jobs)]))
+                Some(catalog::tf("jobs_clamped", &[&(n), &(jobs)]))
             } else {
                 None
             };
@@ -2527,7 +2527,7 @@ pub(crate) fn jobs_decision(
         }
         Some(n) if n > 1 => Ok((
             1,
-            Some(textos::t("jobs_mono_note")),
+            Some(catalog::t("jobs_mono_note")),
         )),
         Some(_) => Ok((1, None)),
         None if continuous_scan => Ok((engine::resolve_jobs(media, None).unwrap_or(1), None)),
@@ -2549,7 +2549,7 @@ fn import_scraped_hint(map: &mapfile::MapFile, imported: bool, requeued: bool) -
     if scraped == 0 {
         return None;
     }
-    Some(textos::tf("import_scraped_hint", &[&scraped]))
+    Some(catalog::tf("import_scraped_hint", &[&scraped]))
 }
 
 // El puente lo consume la capa viva (`ui`). En el build de campo, sin feature,
@@ -2659,7 +2659,7 @@ pub(crate) fn process_run(
     let mut opts = build_opts(o, mode, start, end, src.media(), plan.is_some());
     // Panel honesto (RF-6): garantía efectivamente aplicada en este destino
     // (resultado de la sonda de laboratorio), nada más que eso.
-    let dur_panel = textos::tf(
+    let dur_panel = catalog::tf(
         "dur_panel",
         &[
             &(opts.sync.word()),
@@ -2675,7 +2675,7 @@ pub(crate) fn process_run(
         let rp = state::ranges_path(&o.log_dir, o.id);
         if let Ok(saved) = state::RangePlan::load(&rp) {
             if saved.unit == o.id && saved.mode == mode {
-                eprintln_safe!("{}", textos::tf("surgical_pending_cli", &[&(mode_word(mode)), &(saved.total()), &(pending_spans(saved.ranges.len())), &(rp.display())]));
+                eprintln_safe!("{}", catalog::tf("surgical_pending_cli", &[&(mode_word(mode)), &(saved.total()), &(pending_spans(saved.ranges.len())), &(rp.display())]));
                 return ExitCode::from(1);
             }
         }
@@ -2763,7 +2763,7 @@ pub(crate) fn process_run(
     if o.verify && opts.prescan && src.supports_direct_verify() {
         let _ = src.verify_chunk(start as u64, 1, opts.op_timeout);
     }
-    say(textos::tf("pass_head", &[&(display), &(src.sector_count()), &(media.label()), &(start), &(end), &(mode_word(mode)), &(if o.verify && opts.prescan {
+    say(catalog::tf("pass_head", &[&(display), &(src.sector_count()), &(media.label()), &(start), &(end), &(mode_word(mode)), &(if o.verify && opts.prescan {
             verify_note(o, src)
         } else {
             String::new()
@@ -2774,27 +2774,27 @@ pub(crate) fn process_run(
         say(line);
     }
     if surgical {
-        say(textos::tf("surgical_note", &[&(pending_spans(plan_ranges)), &(sparse_total.unwrap_or(0))]));
+        say(catalog::tf("surgical_note", &[&(pending_spans(plan_ranges)), &(sparse_total.unwrap_or(0))]));
     }
     if phys != 512 {
-        say(textos::tf("phys_block_note", &[&(phys)]));
+        say(catalog::tf("phys_block_note", &[&(phys)]));
     }
 
     // Puerta de regenerate : bloqueada en SSD salvo flag.
     if mode == RunMode::Regenerate {
         match gate_regenerate(media, o.ssd_wear_ok) {
             Regate::Block => {
-                say(textos::t("gate_ssd_block"));
+                say(catalog::t("gate_ssd_block"));
                 return ExitCode::from(3);
             }
             Regate::Warn => {
                 if media == MediaKind::Ssd {
                     match &smart_before {
-                        Some(si) => say(textos::tf("ssd_wear_warn", &[&(wear_note(si))])),
-                        None => say(textos::t("gate_ssd_warn")),
+                        Some(si) => say(catalog::tf("ssd_wear_warn", &[&(wear_note(si))])),
+                        None => say(catalog::t("gate_ssd_warn")),
                     }
                 } else {
-                    say(textos::t("gate_media_warn"));
+                    say(catalog::t("gate_media_warn"));
                 }
             }
             Regate::Allow => {}
@@ -2811,7 +2811,7 @@ pub(crate) fn process_run(
     if mode == RunMode::TestWrite {
         if let Some(p) = dev_path {
             if let Some(mp) = mounted_overlap(p) {
-                say(textos::tf("battery_mounted", &[&(p.display()), &(mp)]));
+                say(catalog::tf("battery_mounted", &[&(p.display()), &(mp)]));
                 return ExitCode::from(3);
             }
         }
@@ -2819,29 +2819,29 @@ pub(crate) fn process_run(
         // pueden guardar dato rescatable: exigen sidecar o consentimiento.
         if o.backup_dir.is_none() && !o.allow_data_loss {
             say(if surgical {
-                textos::t("battery_block_surg")
+                catalog::t("battery_block_surg")
             } else {
-                textos::t("battery_block_full")
+                catalog::t("battery_block_full")
             });
             return ExitCode::from(3);
         }
         if !surgical {
             match gate_regenerate(media, o.ssd_wear_ok) {
                 Regate::Block => {
-                    say(textos::t("battery_gate_block"));
+                    say(catalog::t("battery_gate_block"));
                     return ExitCode::from(3);
                 }
                 Regate::Warn => {
                     if media == MediaKind::Ssd {
-                        say(textos::t("battery_gate_warn"));
+                        say(catalog::t("battery_gate_warn"));
                     } else {
-                        say(textos::t("battery_gate_media_warn"));
+                        say(catalog::t("battery_gate_media_warn"));
                     }
                 }
                 Regate::Allow => {}
             }
         } else if media == MediaKind::Ssd && !o.ssd_wear_ok {
-            say(textos::t("battery_surg_warn"));
+            say(catalog::t("battery_surg_warn"));
         }
     }
 
@@ -2850,7 +2850,7 @@ pub(crate) fn process_run(
         Some(d) => match FileBackup::open(d, o.id) {
             Ok(b) => Some(b),
             Err(e) => {
-                eprintln_safe!("{}", textos::tf("backup_open_err", &[&(d.display()), &(e)]));
+                eprintln_safe!("{}", catalog::tf("backup_open_err", &[&(d.display()), &(e)]));
                 return ExitCode::from(1);
             }
         },
@@ -2861,12 +2861,12 @@ pub(crate) fn process_run(
     let mut guard = match (o.max_temp, dev_path) {
         (Some(t), Some(p)) => {
             if !smart::smart_available() {
-                say(textos::tf("maxtemp_no_smartctl", &[&(t)]));
+                say(catalog::tf("maxtemp_no_smartctl", &[&(t)]));
             }
             Some(TemperatureGuard::new(p, t))
         }
         (Some(t), None) => {
-            println_safe!("{}", textos::tf("maxtemp_image", &[&(t)]));
+            println_safe!("{}", catalog::tf("maxtemp_image", &[&(t)]));
             None
         }
         _ => None,
@@ -2900,9 +2900,9 @@ pub(crate) fn process_run(
     // (cfmakeraw apaga ONLCR: imprimir con el raw activo escalona las filas).
     if live {
         if mode == RunMode::Regenerate {
-            println_safe!("{}", paint.green(&textos::t("regen_running")));
+            println_safe!("{}", paint.green(&catalog::t("regen_running")));
         }
-        println_safe!("{}", paint.yellow(&textos::t("esc_hint")));
+        println_safe!("{}", paint.yellow(&catalog::t("esc_hint")));
         let rows = live_rows(
             mode,
             &[Cell::Empty; GRID_CELLS],
@@ -2937,7 +2937,7 @@ pub(crate) fn process_run(
                 unit,
             };
             if let Err(e) = cp.save(&sp) {
-                eprintln_safe!("{}", textos::tf("checkpoint_save_err", &[&(e)]));
+                eprintln_safe!("{}", catalog::tf("checkpoint_save_err", &[&(e)]));
             }
         };
         // Hook ui: sondea interrupciones (ESC en el panel vivo; bandera SIGINT/
@@ -3005,11 +3005,11 @@ pub(crate) fn process_run(
                 // RF-6: en modo degradado la línea de estado también declara
                 // la actividad de durabilidad (descargas y ya-buenas).
                 let sync_extra = if stats.sync_writes > 0 || stats.already_good > 0 {
-                    textos::tf("descargas_yabuenas_frag", &[&(stats.sync_writes), &(stats.already_good)])
+                    catalog::tf("descargas_yabuenas_frag", &[&(stats.sync_writes), &(stats.already_good)])
                 } else {
                     String::new()
                 };
-                println_safe!("{}", textos::tf("live_line", &[&(sector), &format!("{:.2}", pct), &(stats.slow1), &(stats.slow2), &(stats.slow3), &(stats.delays), &(stats.bad), &(battery), &(sync_extra), &format!("{:.1}", done as f64 * 512.0 / 1e6), &(format_hms(el)), &(eta)]));
+                println_safe!("{}", catalog::tf("live_line", &[&(sector), &format!("{:.2}", pct), &(stats.slow1), &(stats.slow2), &(stats.slow3), &(stats.delays), &(stats.bad), &(battery), &(sync_extra), &format!("{:.1}", done as f64 * 512.0 / 1e6), &(format_hms(el)), &(eta)]));
             }
             if live {
                 let rows = live_rows(
@@ -3039,7 +3039,7 @@ pub(crate) fn process_run(
         let mut journal_hook = |recs: &[Record]| {
             if let Some(j) = journal_store.as_mut() {
                 if let Err(e) = j.append(recs) {
-                    eprintln_safe!("{}", textos::tf("queue_dump_err", &[&(j.path().display()), &(e)]));
+                    eprintln_safe!("{}", catalog::tf("queue_dump_err", &[&(j.path().display()), &(e)]));
                 }
             }
         };
@@ -3070,7 +3070,7 @@ pub(crate) fn process_run(
         if opts.jobs > 1 {
             // El motor paralelo reabre el objetivo en lectura independiente por
             // hebra; la fuente principal queda intacta para el after de la pasada.
-            say(textos::tf("parallel_note", &[&(opts.jobs)]));
+            say(catalog::tf("parallel_note", &[&(opts.jobs)]));
             report = engine::scan_parallel(parallel_opener(o), &opts, hooks, draw_bar);
         } else {
             report = run(src, &opts, hooks, draw_bar);
@@ -3109,15 +3109,15 @@ pub(crate) fn process_run(
             }
         }
         match map.save(map_path.as_path()) {
-            Ok(()) => say(textos::tf("result_map_note", &[&(certified), &(still), &(map_path.display())])),
+            Ok(()) => say(catalog::tf("result_map_note", &[&(certified), &(still), &(map_path.display())])),
             Err(e) => {
-                eprintln_safe!("{}", textos::tf("result_map_save_err", &[&(map_path.display()), &(e)]))
+                eprintln_safe!("{}", catalog::tf("result_map_save_err", &[&(map_path.display()), &(e)]))
             }
         }
         if let Some(x) = export_path.as_ref() {
             match map.export_text(x) {
-                Ok(()) => say(textos::tf("map_exported", &[&(x.display())])),
-                Err(e) => eprintln_safe!("{}", textos::tf("map_export_err", &[&(e)])),
+                Ok(()) => say(catalog::tf("map_exported", &[&(x.display())])),
+                Err(e) => eprintln_safe!("{}", catalog::tf("map_export_err", &[&(e)])),
             }
         }
     }
@@ -3127,54 +3127,54 @@ pub(crate) fn process_run(
         Some(p) => Checkpoint::merge_stats(p.stats, report.stats),
         None => report.stats,
     };
-    say(textos::tf("time_elapsed", &[&(format_hms(t_start.elapsed().as_secs()))]));
-    say(textos::tf("sectores_inspeccionados", &[&(totals.scanned)]));
-    say(textos::tf("danados_detectados", &[&(totals.bad + totals.recovered)]));
-    say(textos::tf("danados_recuperados", &[&(totals.recovered)]));
+    say(catalog::tf("time_elapsed", &[&(format_hms(t_start.elapsed().as_secs()))]));
+    say(catalog::tf("sectores_inspeccionados", &[&(totals.scanned)]));
+    say(catalog::tf("danados_detectados", &[&(totals.bad + totals.recovered)]));
+    say(catalog::tf("danados_recuperados", &[&(totals.recovered)]));
     if mode == RunMode::TestWrite {
-        say(textos::tf("battery_full", &[&(totals.tested_ok)]));
+        say(catalog::tf("battery_full", &[&(totals.tested_ok)]));
         if totals.marginal > 0 {
-            say(textos::tf("marginal_warn", &[&(totals.marginal)]));
+            say(catalog::tf("marginal_warn", &[&(totals.marginal)]));
         }
         if totals.write_fail > 0 {
-            say(textos::tf("badwrite_warn", &[&(totals.write_fail)]));
+            say(catalog::tf("badwrite_warn", &[&(totals.write_fail)]));
         }
     }
     if mode == RunMode::Scan {
-        say(textos::tf("retardos_detectados", &[&(totals.delays)]));
+        say(catalog::tf("retardos_detectados", &[&(totals.delays)]));
         if totals.slow1 + totals.slow2 + totals.slow3 > 0 {
             if let Some(b) = o.bands {
-                say(textos::tf("bands_slow_line", &[&(b[0]), &(totals.slow1), &(b[1]), &(totals.slow2), &(b[2]), &(totals.slow3)]));
+                say(catalog::tf("bands_slow_line", &[&(b[0]), &(totals.slow1), &(b[1]), &(totals.slow2), &(b[2]), &(totals.slow3)]));
             }
         }
     }
     if totals.healthy_skipped > 0 {
-        say(textos::tf("skipped_good", &[&(totals.healthy_skipped)]));
+        say(catalog::tf("skipped_good", &[&(totals.healthy_skipped)]));
     }
     if totals.already_good > 0 {
         // RF-4: escrituras omitidas porque el destino ya contenía
         // exactos esos bytes — sin fingir escritura ni registro.
-        say(textos::tf("already_good_units", &[&(totals.already_good)]));
+        say(catalog::tf("already_good_units", &[&(totals.already_good)]));
         if mode == RunMode::Repair {
             // RF-9: honestidad por diseño — en repair omitir la
             // escritura es contraproducente: no reescribir un sector pendiente
             // no fuerza su remapeo.
-            say(textos::t("compare_skip_note"));
+            say(catalog::t("compare_skip_note"));
         }
     }
     if totals.sync_writes > 0 {
         // RF-6: coste REAL medido de las descargas en esta pasada.
-        say(textos::tf("durability_note", &[&(totals.sync_writes), &(totals.sync_ms)]));
+        say(catalog::tf("durability_note", &[&(totals.sync_writes), &(totals.sync_ms)]));
     }
     if totals.backed_up > 0 {
-        say(textos::tf("backed_up_note", &[&(totals.backed_up)]));
+        say(catalog::tf("backed_up_note", &[&(totals.backed_up)]));
     }
     if totals.data_lost > 0 {
-        say(textos::tf("zeros_written_warn", &[&(totals.data_lost)]));
+        say(catalog::tf("zeros_written_warn", &[&(totals.data_lost)]));
     }
     if let Some(g) = &guard {
         if let Some(si) = &g.last {
-            say(textos::tf("smart_end", &[&(si.deltas_note())]));
+            say(catalog::tf("smart_end", &[&(si.deltas_note())]));
         }
     }
     // Deltas SMART de la pasada : primera instantánea → última.
@@ -3188,11 +3188,11 @@ pub(crate) fn process_run(
                     let fw = if matches!(mode, RunMode::Repair | RunMode::Refresh)
                         && totals.sync_writes > 0
                     {
-                        textos::tf("forced_writes_frag", &[&(totals.sync_writes)])
+                        catalog::tf("forced_writes_frag", &[&(totals.sync_writes)])
                     } else {
                         String::new()
                     };
-                    say(textos::tf("smart_during", &[&(d), &(fw)]));
+                    say(catalog::tf("smart_during", &[&(d), &(fw)]));
                 }
             }
             Err(_) => {}
@@ -3222,9 +3222,9 @@ pub(crate) fn process_run(
         if !o.no_log {
             write_chain(o, unit, report.records.clone(), src.sector_count(), queue);
         }
-        say(textos::tf("pass_aborted", &[&(report.last_sector), &(sp.display())]));
+        say(catalog::tf("pass_aborted", &[&(report.last_sector), &(sp.display())]));
         if surgical {
-            say(textos::tf("ranges_saved", &[&(state::ranges_path(&o.log_dir, unit).display())]));
+            say(catalog::tf("ranges_saved", &[&(state::ranges_path(&o.log_dir, unit).display())]));
         }
         return ExitCode::from(1);
     }
@@ -4132,9 +4132,9 @@ pub(crate) mod tests {
     #[test]
     fn flag_lang_se_parsea_es_en_y_ausente() {
         let o = parse_common(&["x.bin", "--lang", "es"].map(String::from));
-        assert_eq!(o.lang, Some(textos::Lang::Es));
+        assert_eq!(o.lang, Some(catalog::Lang::Es));
         let o2 = parse_common(&["x.bin", "--lang", "EN"].map(String::from));
-        assert_eq!(o2.lang, Some(textos::Lang::En));
+        assert_eq!(o2.lang, Some(catalog::Lang::En));
         let o3 = parse_common(&["x.bin"].map(String::from));
         assert_eq!(o3.lang, None);
     }

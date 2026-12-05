@@ -10,7 +10,7 @@
 
 use crate::mapfile::{crc32, MapFile, MapStatus};
 use crate::source::{FileImage, RawDisk, SectorSource, SECTOR_SIZE};
-use crate::textos;
+use crate::catalog;
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -582,11 +582,11 @@ pub fn walk_fat_with_map(
     let spc = bpb.sectors_per_cluster as u64;
     let data_sectors = bpb.total_sectors.saturating_sub(bpb.data_start);
     if spc == 0 || data_sectors < spc {
-        return Err(textos::t("fs_fat_no_data"));
+        return Err(catalog::t("fs_fat_no_data"));
     }
     let max_excl = 2 + (data_sectors / spc) as u32;
     if bpb.root_cluster < 2 || bpb.root_cluster >= max_excl {
-        return Err(textos::tf("fs_fat_root_bad", &[&(bpb.root_cluster)]));
+        return Err(catalog::tf("fs_fat_root_bad", &[&(bpb.root_cluster)]));
     }
     let mut w = FatWalk {
         entries: Vec::new(),
@@ -674,7 +674,7 @@ pub fn walk_fat_with_map(
                         }
                         status_label(g, f, s)
                     }
-                    None => textos::t("fs_st_sin_dato"),
+                    None => catalog::t("fs_st_sin_dato"),
                 };
                 let idx = w.entries.len();
                 w.entries.push(FatEntry {
@@ -1093,18 +1093,18 @@ pub fn range_status(m: &MapFile, start: u64, len: u64) -> (u64, u64, u64) {
 pub fn status_label(g: u64, f: u64, s: u64) -> String {
     let total = g + f + s;
     if total == 0 {
-        return textos::t("fs_st_sin_dato");
+        return catalog::t("fs_st_sin_dato");
     }
     if g == total {
-        return textos::t("ann_lbl_good");
+        return catalog::t("ann_lbl_good");
     }
     if f == 0 {
-        return textos::t("ann_lbl_scraped");
+        return catalog::t("ann_lbl_scraped");
     }
     if s == 0 {
-        return textos::t("ann_lbl_pending");
+        return catalog::t("ann_lbl_pending");
     }
-    textos::t("fs_st_mixto")
+    catalog::t("fs_st_mixto")
 }
 
 // ------------------------------------- solape de runs por entrada (spec 004) --
@@ -1264,13 +1264,13 @@ impl SectorSource for PartitionView<'_> {
     fn read_sector(&mut self, lba: u64, buf: &mut [u8; SECTOR_SIZE]) -> io::Result<()> {
         match self.base.checked_add(lba) {
             Some(abs) => self.src.read_sector(abs, buf),
-            None => Err(io::Error::new(io::ErrorKind::InvalidInput, textos::t("fs_lba_out"))),
+            None => Err(io::Error::new(io::ErrorKind::InvalidInput, catalog::t("fs_lba_out"))),
         }
     }
     fn write_sector(&mut self, _lba: u64, _buf: &[u8; SECTOR_SIZE]) -> io::Result<()> {
         Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            textos::t("fs_layer_readonly"),
+            catalog::t("fs_layer_readonly"),
         ))
     }
 }
@@ -1382,7 +1382,7 @@ pub fn walk_mft(
     max_entries: usize,
 ) -> Result<MftWalk, String> {
     let (mft_start, mft_sectors) =
-        mft_extent(src, layout).ok_or(textos::t("fs_mft_unreadable"))?;
+        mft_extent(src, layout).ok_or(catalog::t("fs_mft_unreadable"))?;
     let rs = rec_sectors(layout);
     let window = 2048usize; // 1 MiB
     let mut w = MftWalk {
@@ -1431,7 +1431,7 @@ pub fn walk_mft(
                             let (g, f, s) = range_status(m, rec_sector, rs as u64);
                             status_label(g, f, s)
                         }
-                        None => textos::t("fs_st_sin_dato"),
+                        None => catalog::t("fs_st_sin_dato"),
                     };
                     let deleted = rec.deleted || e5_marked(&name);
                     w.entries.push(MftEntry {
@@ -1509,7 +1509,7 @@ pub fn walk_mft_merged(
                 let (g, f, s) = range_status(m, rec_sector, rs as u64);
                 status_label(g, f, s)
             }
-            None => textos::t("fs_st_sin_dato"),
+            None => catalog::t("fs_st_sin_dato"),
         };
         let name = rec.name.unwrap();
         let deleted = rec.deleted || e5_marked(&name);
@@ -1890,7 +1890,7 @@ pub fn write_report_runs(w: &MftWalk, layout: &NtfsBpb, map: &MapFile, out: &mut
 // --------------------------------------------------------------------- CLI -----
 
 fn fs_usage() -> ExitCode {
-    eprintln_safe!("{}", textos::t("fs_usage"));
+    eprintln_safe!("{}", catalog::t("fs_usage"));
     ExitCode::from(2)
 }
 
@@ -1927,28 +1927,28 @@ fn parse_fs_args(rest: &[String]) -> Result<FsArgs, String> {
                 i += 1;
                 Ok(rest[i].clone())
             } else {
-                Err(textos::tf("rec_missing_value", &[&(name)]))
+                Err(catalog::tf("rec_missing_value", &[&(name)]))
             }
         };
         match flag {
             "--map" => a.map = Some(PathBuf::from(next("--map")?)),
             "--dev" => a.dev = Some(next("--dev")?),
             "--raw" => {
-                a.raw = Some(next("--raw")?.parse().map_err(|_| textos::t("fs_raw_bad"))?)
+                a.raw = Some(next("--raw")?.parse().map_err(|_| catalog::t("fs_raw_bad"))?)
             }
             "--partition" => {
-                a.partition = Some(next("--partition")?.parse().map_err(|_| textos::t("rec_need_partition"))?)
+                a.partition = Some(next("--partition")?.parse().map_err(|_| catalog::t("rec_need_partition"))?)
             }
             "--path" => a.path = next("--path")?,
             "--out" => a.out = Some(PathBuf::from(next("--out")?)),
             "--max-entries" => {
-                a.max_entries = next("--max-entries")?.parse().map_err(|_| textos::t("rec_need_max_entries"))?
+                a.max_entries = next("--max-entries")?.parse().map_err(|_| catalog::t("rec_need_max_entries"))?
             }
             "--runs" => a.runs = true,
-            _ if flag.starts_with('-') => return Err(textos::tf("rec_bad_flag", &[&(flag)])),
+            _ if flag.starts_with('-') => return Err(catalog::tf("rec_bad_flag", &[&(flag)])),
             _ => {
                 if a.image.is_some() {
-                    return Err(textos::tf("rec_extra_arg", &[&(flag)]));
+                    return Err(catalog::tf("rec_extra_arg", &[&(flag)]));
                 }
                 a.image = Some(flag.to_string());
             }
@@ -1965,24 +1965,24 @@ fn open_ro(fs: &FsArgs) -> Result<(String, Box<dyn SectorSource>), (String, Exit
         let name = RawDisk::native_name(n);
         return match RawDisk::open(Path::new(&name), false) {
             Ok(s) => Ok((name.clone(), Box::new(s))),
-            Err(e) => Err((textos::tf("rec_open_err", &[&(name), &(e)]), ExitCode::from(1))),
+            Err(e) => Err((catalog::tf("rec_open_err", &[&(name), &(e)]), ExitCode::from(1))),
         };
     }
     if let Some(p) = &fs.dev {
         let path = PathBuf::from(p);
         return match RawDisk::open(&path, false) {
             Ok(s) => Ok((p.clone(), Box::new(s))),
-            Err(e) => Err((textos::tf("rec_open_err", &[&(p), &(e)]), ExitCode::from(1))),
+            Err(e) => Err((catalog::tf("rec_open_err", &[&(p), &(e)]), ExitCode::from(1))),
         };
     }
     if let Some(p) = &fs.image {
         let path = PathBuf::from(p);
         return match FileImage::open_ro(&path) {
             Ok(s) => Ok((p.clone(), Box::new(s))),
-            Err(e) => Err((textos::tf("rec_open_err", &[&(p), &(e)]), ExitCode::from(2))),
+            Err(e) => Err((catalog::tf("rec_open_err", &[&(p), &(e)]), ExitCode::from(2))),
         };
     }
-    Err((textos::t("fs_need_source"), ExitCode::from(2)))
+    Err((catalog::t("fs_need_source"), ExitCode::from(2)))
 }
 
 fn read_sectors(src: &mut dyn SectorSource, at: u64, count: usize) -> Option<Vec<u8>> {
@@ -2015,12 +2015,12 @@ pub fn fs_report_lines(
     partition: Option<usize>,
 ) -> Result<Vec<String>, (Vec<String>, String)> {
     let mut out: Vec<String> = Vec::new();
-    out.push(textos::tf("fs_source_line", &[&(label), &(src.sector_count())]));
+    out.push(catalog::tf("fs_source_line", &[&(label), &(src.sector_count())]));
 
     // 1) capa de particionado en el sector 0 / LBA 1
     let s0 = match read_sectors(&mut *src, 0, 1) {
         Some(b) => b,
-        None => return Err((out, textos::t("fs_sector0_read_err"))),
+        None => return Err((out, catalog::t("fs_sector0_read_err"))),
     };
     let mbr = if detect_boot(&s0) == BootKind::Unknown {
         Mbr::parse(&s0)
@@ -2028,12 +2028,12 @@ pub fn fs_report_lines(
         // El sector 0 ya es un BPB (partición suelta, el caso del campo):
         // los bytes 446.. son código de arranque, no tabla de particiones.
         if partition.is_some() {
-            return Err((out, textos::t("fs_loose_part")));
+            return Err((out, catalog::t("fs_loose_part")));
         }
         None
     };
     let mut base = 0u64;
-    let mut base_note = textos::t("fs_base_sector0");
+    let mut base_note = catalog::t("fs_base_sector0");
     let mut gpt_shown = false;
     if src.sector_count() > 1 {
         if let Some(h) = read_sectors(&mut *src, 1, 1) {
@@ -2052,7 +2052,7 @@ pub fn fs_report_lines(
                         if g.entries_crc_ok { "OK" } else { "ROTO" },
                         g.entries_declared
                     ));
-                    out.push(textos::tf("fs_gpt_domain", &[&(g.first_usable), &(g.last_usable), &(g.entries_lba)]));
+                    out.push(catalog::tf("fs_gpt_domain", &[&(g.first_usable), &(g.last_usable), &(g.entries_lba)]));
                     if g.alternate_lba < src.sector_count() {
                         if let Some(bh) = read_sectors(&mut *src, g.alternate_lba, 1) {
                             let bnum = u32::from_le_bytes(bh[80..84].try_into().unwrap()) as usize;
@@ -2066,20 +2066,20 @@ pub fn fs_report_lines(
                                     if bg.header_crc_ok { "OK" } else { "ROTO" },
                                     if bg.entries_crc_ok { "OK" } else { "ROTO" }
                                 )),
-                                None => out.push(textos::tf("fs_gpt_backup_bad", &[&(g.alternate_lba)])),
+                                None => out.push(catalog::tf("fs_gpt_backup_bad", &[&(g.alternate_lba)])),
                             }
                         }
                     }
                     for (i, p) in g.partitions.iter().enumerate() {
-                        out.push(textos::tf("fs_part_row", &[&(i + 1), &(p.start_lba), &(p.end_lba), &(p.type_guid), &(p.name), &(pos_status(map, p.start_lba, p.end_lba - p.start_lba + 1))]));
+                        out.push(catalog::tf("fs_part_row", &[&(i + 1), &(p.start_lba), &(p.end_lba), &(p.type_guid), &(p.name), &(pos_status(map, p.start_lba, p.end_lba - p.start_lba + 1))]));
                     }
                     if let Some(n) = partition {
                         match g.partitions.get(n.wrapping_sub(1)) {
                             Some(p) => {
                                 base = p.start_lba;
-                                base_note = textos::tf("fs_gpt_part_sel", &[&(n), &(p.start_lba)]);
+                                base_note = catalog::tf("fs_gpt_part_sel", &[&(n), &(p.start_lba)]);
                             }
-                            None => return Err((out, textos::tf("fs_no_gpt", &[&(n)]))),
+                            None => return Err((out, catalog::tf("fs_no_gpt", &[&(n)]))),
                         }
                     }
                 }
@@ -2091,7 +2091,7 @@ pub fn fs_report_lines(
             let dominio = src.sector_count();
             let vivos: Vec<&MbrEntry> = m.entries.iter().filter(|e| e.sectors > 0 && e.kind != 0).collect();
             if m.is_gpt_protective() {
-                out.push(textos::t("fs_mbr_protector"));
+                out.push(catalog::t("fs_mbr_protector"));
             }
             // T45: sobre basura el sector 0 lista entradas con LBAs absurdos
             // que se leen como una tabla real. Aritmética en u64 (un LBA +
@@ -2110,20 +2110,20 @@ pub fn fs_report_lines(
                     if !marca.is_empty() {
                         marca.push(' ');
                     }
-                    marca.push_str(&textos::t("fs_mbr_beyond"));
+                    marca.push_str(&catalog::t("fs_mbr_beyond"));
                 }
-                out.push(textos::tf("fs_mbr_row", &[&(i + 1), &format!("{:#04X}", e.kind), &ini, &fin, &marca]));
+                out.push(catalog::tf("fs_mbr_row", &[&(i + 1), &format!("{:#04X}", e.kind), &ini, &fin, &marca]));
             }
             if todas_fuera {
-                out.push(textos::t("fs_mbr_all_beyond"));
+                out.push(catalog::t("fs_mbr_all_beyond"));
             }
             if let Some(n) = partition {
                 match m.entries.get(n.wrapping_sub(1)) {
                     Some(e) if e.sectors > 0 => {
                         base = e.start_lba;
-                        base_note = textos::tf("fs_mbr_sel", &[&(n), &(e.start_lba)]);
+                        base_note = catalog::tf("fs_mbr_sel", &[&(n), &(e.start_lba)]);
                     }
-                    _ => return Err((out, textos::tf("fs_no_mbr", &[&(n)]))),
+                    _ => return Err((out, catalog::tf("fs_no_mbr", &[&(n)]))),
                 }
             }
         }
@@ -2131,50 +2131,50 @@ pub fn fs_report_lines(
 
     // 2) sistema de archivos en la base elegida
     let mut view = PartitionView { src, base };
-    out.push(textos::tf("fs_base_line", &[&(base_note)]));
+    out.push(catalog::tf("fs_base_line", &[&(base_note)]));
     let sec0 = match read_sectors(&mut view, 0, 1) {
         Some(b) => b,
-        None => return Err((out, textos::t("fs_base_boot_read_err"))),
+        None => return Err((out, catalog::t("fs_base_boot_read_err"))),
     };
     match detect_boot(&sec0) {
         BootKind::Ntfs => {
-            out.push(textos::t("fs_sig_ntfs"));
+            out.push(catalog::t("fs_sig_ntfs"));
             let layout = match parse_ntfs_bpb(&sec0) {
                 Some(l) => l,
                 None => match locate_mft_by_scan(&mut view) {
                     Some((l, note)) => {
-                        out.push(textos::tf("fs_bpb_unreadable", &[&(note)]));
+                        out.push(catalog::tf("fs_bpb_unreadable", &[&(note)]));
                         l
                     }
                     None => {
-                        out.push(textos::t("fs_layout_nderivable"));
+                        out.push(catalog::t("fs_layout_nderivable"));
                         return Ok(out);
                     }
                 },
             };
-            out.push(textos::tf("fs_geom_ntfs", &[&(layout.sector_size), &(layout.sectors_per_cluster), &(layout.cluster_size), &(layout.cluster_count), &(layout.mft_record_size), &(layout.clusters_per_mft_record)]));
-            out.push(textos::tf("fs_mft_row", &[&format!("{:>12}", layout.mft_sector), &(pos_status(map, layout.mft_sector, 8 * layout.sectors_per_cluster as u64))]));
-            out.push(textos::tf("fs_mftmirr_row", &[&format!("{:>12}", layout.mftmirr_sector), &(pos_status(map, layout.mftmirr_sector, 8 * layout.sectors_per_cluster as u64))]));
-            out.push(textos::tf("fs_backup_row", &[&format!("{:>12}", layout.backup_boot_sector), &(pos_status(map, layout.backup_boot_sector, 1))]));
+            out.push(catalog::tf("fs_geom_ntfs", &[&(layout.sector_size), &(layout.sectors_per_cluster), &(layout.cluster_size), &(layout.cluster_count), &(layout.mft_record_size), &(layout.clusters_per_mft_record)]));
+            out.push(catalog::tf("fs_mft_row", &[&format!("{:>12}", layout.mft_sector), &(pos_status(map, layout.mft_sector, 8 * layout.sectors_per_cluster as u64))]));
+            out.push(catalog::tf("fs_mftmirr_row", &[&format!("{:>12}", layout.mftmirr_sector), &(pos_status(map, layout.mftmirr_sector, 8 * layout.sectors_per_cluster as u64))]));
+            out.push(catalog::tf("fs_backup_row", &[&format!("{:>12}", layout.backup_boot_sector), &(pos_status(map, layout.backup_boot_sector, 1))]));
         }
         BootKind::Fat32 => {
-            out.push(textos::t("fs_sig_fat32"));
+            out.push(catalog::t("fs_sig_fat32"));
             match parse_fat32_bpb(&sec0) {
                 Some(l) => {
-                    out.push(textos::tf("fs_geom_fat", &[&(l.sector_size), &(l.sectors_per_cluster), &(l.reserved_sectors), &(l.num_fats), &(l.fat_size), &(l.data_start), &(l.root_cluster), &(l.fsinfo_sector), &(l.backup_boot_offset)]));
-                    out.push(textos::tf("fs_state_fs", &[&(pos_status(map, 0, 1))]));
-                    out.push(textos::tf("fs_state_fat", &[&(pos_status(map, l.reserved_sectors as u64, 8))]));
+                    out.push(catalog::tf("fs_geom_fat", &[&(l.sector_size), &(l.sectors_per_cluster), &(l.reserved_sectors), &(l.num_fats), &(l.fat_size), &(l.data_start), &(l.root_cluster), &(l.fsinfo_sector), &(l.backup_boot_offset)]));
+                    out.push(catalog::tf("fs_state_fs", &[&(pos_status(map, 0, 1))]));
+                    out.push(catalog::tf("fs_state_fat", &[&(pos_status(map, l.reserved_sectors as u64, 8))]));
                 }
-                None => out.push(textos::t("fs_fat_layout_nderivable")),
+                None => out.push(catalog::t("fs_fat_layout_nderivable")),
             }
         }
-        BootKind::Fat16 => out.push(textos::t("fs_sig_fat16")),
-        BootKind::ExFat => out.push(textos::t("fs_sig_exfat")),
+        BootKind::Fat16 => out.push(catalog::t("fs_sig_fat16")),
+        BootKind::ExFat => out.push(catalog::t("fs_sig_exfat")),
         BootKind::Unknown => {
             if has_boot_marker(&sec0) {
-                out.push(textos::t("fs_boot_55aa"));
+                out.push(catalog::t("fs_boot_55aa"));
             } else {
-                out.push(textos::t("fs_no_boot"));
+                out.push(catalog::t("fs_no_boot"));
             }
         }
     }
@@ -2211,26 +2211,26 @@ fn cmd_status(a: &FsArgs) -> ExitCode {
 }
 
 pub(crate) fn ntfs_layout_for(src: &mut dyn SectorSource) -> Result<NtfsBpb, String> {
-    let sec0 = read_sectors(src, 0, 1).ok_or(textos::t("fs_boot_read_err"))?;
+    let sec0 = read_sectors(src, 0, 1).ok_or(catalog::t("fs_boot_read_err"))?;
     if detect_boot(&sec0) != BootKind::Ntfs {
-        return Err(textos::t("fs_no_ntfs"));
+        return Err(catalog::t("fs_no_ntfs"));
     }
     if let Some(l) = parse_ntfs_bpb(&sec0) {
         return Ok(l);
     }
     locate_mft_by_scan(src)
         .map(|(l, note)| {
-            eprintln_safe!("{}", textos::tf("fs_bpb_warn", &[&(note)]));
+            eprintln_safe!("{}", catalog::tf("fs_bpb_warn", &[&(note)]));
             l
         })
-        .ok_or_else(|| textos::t("fs_bpb_no_mft"))
+        .ok_or_else(|| catalog::t("fs_bpb_no_mft"))
 }
 
 /// BPB FAT32 desde el sector de arranque de la base actual (para el `recover`
 /// guiado cuando no hay NTFS).
 pub(crate) fn fat32_layout_for(src: &mut dyn SectorSource) -> Result<Fat32Bpb, String> {
-    let sec0 = read_sectors(src, 0, 1).ok_or(textos::t("fs_boot_read_err"))?;
-    parse_fat32_bpb(&sec0).ok_or(textos::t("fs_fat_no_bpb"))
+    let sec0 = read_sectors(src, 0, 1).ok_or(catalog::t("fs_boot_read_err"))?;
+    parse_fat32_bpb(&sec0).ok_or(catalog::t("fs_fat_no_bpb"))
 }
 
 // --------------------------------------------- $Bitmap y tramos reclamados --
@@ -2336,11 +2336,11 @@ fn cmd_ls(a: &FsArgs) -> ExitCode {
     };
     let ch = children_map(&w);
     let Some(root) = root_index(&w) else {
-        return fs_err(textos::t("fs_no_root_dir"));
+        return fs_err(catalog::t("fs_no_root_dir"));
     };
-    println_safe!("{}", textos::tf("fs_mft_line", &[&(label), &(w.mft_start), &(w.mft_sectors), &(w.records_scanned), &(w.records_bad)]));
+    println_safe!("{}", catalog::tf("fs_mft_line", &[&(label), &(w.mft_start), &(w.mft_sectors), &(w.records_scanned), &(w.records_bad)]));
     let Some(target) = resolve_path(&w, &ch, root, &a.path) else {
-        return fs_err(textos::tf("fs_path_not_found", &[&(a.path)]));
+        return fs_err(catalog::tf("fs_path_not_found", &[&(a.path)]));
     };
     fn print_tree(
         w: &MftWalk,
@@ -2359,8 +2359,8 @@ fn cmd_ls(a: &FsArgs) -> ExitCode {
             if e.is_directory { "[d] " } else { "    " },
             e.name,
             e.map_status,
-            if e.deleted { textos::t("ls_deleted_frag") } else { String::new() },
-            if e.fixups_ok { String::new() } else { textos::t("ls_fixups_frag") },
+            if e.deleted { catalog::t("ls_deleted_frag") } else { String::new() },
+            if e.fixups_ok { String::new() } else { catalog::t("ls_fixups_frag") },
             if e.is_directory { String::new() } else { format!("  {} B", e.real_size) }
         );
         if let Some(kids) = ch.get(&e.number) {
@@ -2372,7 +2372,7 @@ fn cmd_ls(a: &FsArgs) -> ExitCode {
     let mut seen = std::collections::HashSet::new();
     print_tree(&w, &ch, target, 0, &mut seen);
     if w.truncated {
-        eprintln_safe!("{}", textos::tf("rec_truncated", &[&(w.entries.len())]));
+        eprintln_safe!("{}", catalog::tf("rec_truncated", &[&(w.entries.len())]));
     }
     ExitCode::SUCCESS
 }
@@ -2385,7 +2385,7 @@ pub fn dir_listing_lines(w: &MftWalk, ch: &HashMap<u64, Vec<usize>>, idx: usize)
     let mut v = Vec::new();
     let e = &w.entries[idx];
     let kids = ch.get(&e.number).cloned().unwrap_or_default();
-    v.push(textos::tf("fs_ruta_line", &[&(path_of(w, idx)), &(kids.len())]));
+    v.push(catalog::tf("fs_ruta_line", &[&(path_of(w, idx)), &(kids.len())]));
     for (i, &k) in kids.iter().enumerate() {
         let c = &w.entries[k];
         v.push(format!(
@@ -2394,8 +2394,8 @@ pub fn dir_listing_lines(w: &MftWalk, ch: &HashMap<u64, Vec<usize>>, idx: usize)
             if c.is_directory { "[d] " } else { "    " },
             c.name,
             c.map_status,
-            if c.deleted { textos::t("ls_deleted_frag") } else { String::new() },
-            if c.fixups_ok { String::new() } else { textos::t("ls_fixups_frag") },
+            if c.deleted { catalog::t("ls_deleted_frag") } else { String::new() },
+            if c.fixups_ok { String::new() } else { catalog::t("ls_fixups_frag") },
             if c.is_directory {
                 String::new()
             } else {
@@ -2472,7 +2472,7 @@ impl FsViewer {
         let ch = children_map(&walk);
         let Some(root) = root_index(&walk) else {
             return Err((
-                textos::t("fs_no_root_dir"),
+                catalog::t("fs_no_root_dir"),
                 ExitCode::from(1),
             ));
         };
@@ -2512,7 +2512,7 @@ impl FsViewer {
 }
 
 pub(crate) fn partition_base(src: &mut dyn SectorSource, n: usize) -> Result<u64, String> {
-    let s0 = read_sectors(src, 0, 1).ok_or(textos::t("fs_sector0_read_err"))?;
+    let s0 = read_sectors(src, 0, 1).ok_or(catalog::t("fs_sector0_read_err"))?;
     if src.sector_count() > 1 {
         if let Some(h) = read_sectors(src, 1, 1) {
             if h[0..8] == *b"EFI PART" {
@@ -2525,7 +2525,7 @@ pub(crate) fn partition_base(src: &mut dyn SectorSource, n: usize) -> Result<u64
                         .partitions
                         .get(n.wrapping_sub(1))
                         .map(|p| p.start_lba)
-                        .ok_or(textos::tf("fs_no_gpt", &[&(n)]));
+                        .ok_or(catalog::tf("fs_no_gpt", &[&(n)]));
                 }
             }
         }
@@ -2536,14 +2536,14 @@ pub(crate) fn partition_base(src: &mut dyn SectorSource, n: usize) -> Result<u64
             .get(n.wrapping_sub(1))
             .filter(|e| e.sectors > 0)
             .map(|e| e.start_lba)
-            .ok_or(textos::tf("fs_no_mbr", &[&(n)]));
+            .ok_or(catalog::tf("fs_no_mbr", &[&(n)]));
     }
-    Err(textos::tf("fs_no_part_table", &[&(n)]))
+    Err(catalog::tf("fs_no_part_table", &[&(n)]))
 }
 
 fn cmd_report(a: &FsArgs) -> ExitCode {
     let Some(map_path) = &a.map else {
-        return fs_err(textos::t("fs_report_need_map"));
+        return fs_err(catalog::t("fs_report_need_map"));
     };
     let map = match MapFile::load(map_path) {
         Ok(m) => m,
@@ -2573,7 +2573,7 @@ fn cmd_report(a: &FsArgs) -> ExitCode {
         Some(p) => {
             let file = match std::fs::File::create(p) {
                 Ok(f) => f,
-                Err(e) => return fs_err(textos::tf("write_err", &[&(p.display()), &(e)])),
+                Err(e) => return fs_err(catalog::tf("write_err", &[&(p.display()), &(e)])),
             };
             let mut buf = std::io::BufWriter::new(file);
             let res = if a.runs {
@@ -2584,12 +2584,12 @@ fn cmd_report(a: &FsArgs) -> ExitCode {
             match res {
                 Ok(()) => {
                     if buf.flush().is_err() {
-                        return fs_err(textos::t("fs_report_close_err"));
+                        return fs_err(catalog::t("fs_report_close_err"));
                     }
-                    eprintln_safe!("{}", textos::tf("fs_report_done", &[&(p.display()), &(w.records_scanned), &(w.entries.len())]));
+                    eprintln_safe!("{}", catalog::tf("fs_report_done", &[&(p.display()), &(w.records_scanned), &(w.entries.len())]));
                     ExitCode::SUCCESS
                 }
-                Err(e) => fs_err(textos::tf("fs_report_write_err", &[&(e)])),
+                Err(e) => fs_err(catalog::tf("fs_report_write_err", &[&(e)])),
             }
         }
         None => {
@@ -2602,7 +2602,7 @@ fn cmd_report(a: &FsArgs) -> ExitCode {
             };
             match res {
                 Ok(()) => ExitCode::SUCCESS,
-                Err(e) => fs_err(textos::tf("fs_report_write_err", &[&(e)])),
+                Err(e) => fs_err(catalog::tf("fs_report_write_err", &[&(e)])),
             }
         }
     }

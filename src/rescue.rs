@@ -28,7 +28,7 @@ use std::time::{Duration, Instant};
 
 use crate::mapfile::{MapFile, MapStatus};
 use crate::source::{FileImage, SectorSource, SECTOR_SIZE};
-use crate::textos;
+use crate::catalog;
 
 pub const RESCUE_BLOCK_DEFAULT: usize = 128; // sectores (64 KiB por bloque)
 pub const RESCUE_RETRIES_DEFAULT: u8 = 3;
@@ -52,10 +52,10 @@ pub enum Phase {
 impl Phase {
     pub fn label(self) -> String {
         match self {
-            Phase::Direct => textos::t("phase_direct"),
-            Phase::Split => textos::t("phase_split"),
-            Phase::Scrape => textos::t("phase_scrape"),
-            Phase::Reverse => textos::t("phase_reverse"),
+            Phase::Direct => catalog::t("phase_direct"),
+            Phase::Split => catalog::t("phase_split"),
+            Phase::Scrape => catalog::t("phase_scrape"),
+            Phase::Reverse => catalog::t("phase_reverse"),
         }
     }
 }
@@ -186,7 +186,7 @@ pub fn prepare_image(path: &Path, sectors: u64) -> io::Result<FileImage> {
         if len != want {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                crate::textos::tf("rescue_image_size", &[&(len), &(want)]),
+                crate::catalog::tf("rescue_image_size", &[&(len), &(want)]),
             ));
         }
         FileImage::open_rw(path)
@@ -412,7 +412,7 @@ fn try_block(
         if scratch[..n * SECTOR_SIZE] != buf[..n * SECTOR_SIZE] {
             return Err(TryErr::Fatal(io::Error::new(
                 io::ErrorKind::Other,
-                crate::textos::tf("rescue_write_mismatch", &[&(lba), &(lba + n as u64)]),
+                crate::catalog::tf("rescue_write_mismatch", &[&(lba), &(lba + n as u64)]),
             )));
         }
     }
@@ -511,7 +511,7 @@ pub fn run_rescue(
     let rate_abort = || {
         io::Error::new(
             io::ErrorKind::Other,
-            textos::t("rescue_rate_abort"),
+            catalog::t("rescue_rate_abort"),
         )
     };
     // Presupuesto de lectura de la fase directa según --min-read-rate.
@@ -537,7 +537,7 @@ pub fn run_rescue(
             commit_map(dst, map, map_path)?;
             return Err(io::Error::new(
                 io::ErrorKind::Interrupted,
-                textos::t("rescue_interrupted"),
+                catalog::t("rescue_interrupted"),
             ));
         }
         *ops += 1;
@@ -556,7 +556,7 @@ pub fn run_rescue(
                     if let Some(t0) = si.temperature_c {
                         let mut t = t0;
                         if t > max {
-                            eprintln_safe!("{}", crate::textos::tf("rescue_cooling", &[&(t), &(max)]));
+                            eprintln_safe!("{}", crate::catalog::tf("rescue_cooling", &[&(t), &(max)]));
                             let tc = Instant::now();
                             while t > max.saturating_sub(2) {
                                 thread::sleep(Duration::from_secs(10));
@@ -564,7 +564,7 @@ pub fn run_rescue(
                                     commit_map(dst, map, map_path)?;
                                     return Err(io::Error::new(
                                         io::ErrorKind::TimedOut,
-                                        crate::textos::tf("rescue_still_hot", &[&(t)]),
+                                        crate::catalog::tf("rescue_still_hot", &[&(t)]),
                                     ));
                                 }
                                 if let Ok(si2) = crate::smart::query(dev) {
@@ -573,7 +573,7 @@ pub fn run_rescue(
                                     }
                                 }
                             }
-                            println_safe!("{}", crate::textos::tf("rescue_temp_recovered", &[&(t)]));
+                            println_safe!("{}", crate::catalog::tf("rescue_temp_recovered", &[&(t)]));
                         }
                     }
                 }
@@ -607,7 +607,7 @@ pub fn run_rescue(
                 Err(TryErr::Slow(dur)) => {
                     slow_deferred += 1;
                     if let Some(bud) = budget {
-                        eprintln_safe!("{}", crate::textos::tf("rescue_slow_block", &[&(n), &(pos), &(dur.as_millis()), &(bud.as_millis())]));
+                        eprintln_safe!("{}", crate::catalog::tf("rescue_slow_block", &[&(n), &(pos), &(dur.as_millis()), &(bud.as_millis())]));
                     }
                 }
                 Err(TryErr::Read(_, dur)) => {
@@ -645,7 +645,7 @@ pub fn run_rescue(
                     pos += leap as u64;
                     adaptive_leaps += 1;
                     if leap >= 8 * opts.block.max(1) {
-                        eprintln_safe!("{}", crate::textos::tf("rescue_adaptive_leap", &[&(leap)]));
+                        eprintln_safe!("{}", crate::catalog::tf("rescue_adaptive_leap", &[&(leap)]));
                     }
                 }
             }
@@ -732,7 +732,7 @@ pub fn run_rescue(
     let spans: Vec<(u64, u64)> = map.pending_ranges(opts.start, opts.end, &[MapStatus::Failed]);
     let candidates: u64 = spans.iter().map(|(_, len)| *len).sum();
     if candidates > 0 {
-        eprintln_safe!("{}", crate::textos::tf("rescue_scrape_start", &[&(candidates), &(opts.retries.max(1)), &(if opts.retries.max(1) > 1 { "s" } else { "" })]));
+        eprintln_safe!("{}", crate::catalog::tf("rescue_scrape_start", &[&(candidates), &(opts.retries.max(1)), &(if opts.retries.max(1) > 1 { "s" } else { "" })]));
     }
     for (a, len) in spans {
         for lba in a..a + len {

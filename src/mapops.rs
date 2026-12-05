@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use crate::mapfile::{crc32, MapFile, MapStatus};
-use crate::textos;
+use crate::catalog;
 
 const SECTOR_BYTES: u64 = crate::source::SECTOR_SIZE as u64;
 
@@ -88,11 +88,11 @@ pub fn maps_stats_lines(m: &MapFile) -> Vec<String> {
     let a_scraped = areas.iter().filter(|a| a.2 == MapStatus::Scraped).count();
     let a_failed = areas.len() - a_scraped;
     vec![
-        textos::tf("maps_dom", &[&(m.sector_count), &(gib_of(m.sector_count)), &(m.entries().len())]),
-        textos::tf("maps_st_good", &[&format!("{:>12}", good), &format!("{:6.2}", pct(good, m.sector_count))]),
-        textos::tf("maps_st_pending", &[&format!("{:>12}", failed + untried), &format!("{:>12}", failed), &format!("{:>12}", untried)]),
-        textos::tf("maps_st_scraped", &[&format!("{:>12}", scraped), &format!("{:6.2}", pct(scraped, m.sector_count))]),
-        textos::tf("maps_st_damage", &[&format!("{:>12}", areas.len()), &(a_failed), &(a_scraped)]),
+        catalog::tf("maps_dom", &[&(m.sector_count), &(gib_of(m.sector_count)), &(m.entries().len())]),
+        catalog::tf("maps_st_good", &[&format!("{:>12}", good), &format!("{:6.2}", pct(good, m.sector_count))]),
+        catalog::tf("maps_st_pending", &[&format!("{:>12}", failed + untried), &format!("{:>12}", failed), &format!("{:>12}", untried)]),
+        catalog::tf("maps_st_scraped", &[&format!("{:>12}", scraped), &format!("{:6.2}", pct(scraped, m.sector_count))]),
+        catalog::tf("maps_st_damage", &[&format!("{:>12}", areas.len()), &(a_failed), &(a_scraped)]),
     ]
 }
 
@@ -163,12 +163,12 @@ fn combine_two(a: &[(u64, u64, MapStatus)], b: &[(u64, u64, MapStatus)], total: 
 /// Fusiona dos o más mapas (mismo dominio) con la operación pedida.
 pub fn merge(maps: &[MapFile], mode: MergeMode) -> Result<MapFile, String> {
     if maps.len() < 2 {
-        return Err(textos::t("maps_merge_need_two"));
+        return Err(catalog::t("maps_merge_need_two"));
     }
     let dom = maps[0].sector_count;
     for m in maps.iter().skip(1) {
         if m.sector_count != dom {
-            return Err(textos::tf("maps_merge_dom_diff", &[&(dom), &(m.sector_count)]));
+            return Err(catalog::tf("maps_merge_dom_diff", &[&(dom), &(m.sector_count)]));
         }
     }
     let mut cur = coverage(&maps[0]);
@@ -189,7 +189,7 @@ pub fn merge(maps: &[MapFile], mode: MergeMode) -> Result<MapFile, String> {
 /// diferencia, solo importa quién es `+`.
 pub fn diff(a: &MapFile, b: &MapFile, finished_only: bool) -> Result<Vec<(u64, u64, MapStatus, MapStatus)>, String> {
     if a.sector_count != b.sector_count {
-        return Err(textos::tf("maps_diff_dom_diff", &[&(a.sector_count), &(b.sector_count)]));
+        return Err(catalog::tf("maps_diff_dom_diff", &[&(a.sector_count), &(b.sector_count)]));
     }
     let ca = coverage(a);
     let cb = coverage(b);
@@ -329,11 +329,11 @@ pub fn annotate_text(m: &MapFile, now: &str) -> String {
     let a_scraped = areas.iter().filter(|a| a.2 == MapStatus::Scraped).count();
     let a_failed = areas.len() - a_scraped;
     let mut s = String::new();
-    s.push_str(&textos::tf("ann_h1", &[&(now)]));
-    s.push_str(&textos::tf("ann_h2", &[&(total), &(gib_of(total)), &(m.entries().len())]));
-    s.push_str(&textos::tf("ann_h3", &[&(good), &format!("{:.2}", pct(good, total)), &(failed + untried), &(scraped), &format!("{:.2}", pct(scraped, total))]));
-    s.push_str(&textos::tf("ann_h4", &[&(areas.len()), &(a_failed), &(a_scraped), &(if areas.is_empty() {
-            textos::t("ann_done_frag")
+    s.push_str(&catalog::tf("ann_h1", &[&(now)]));
+    s.push_str(&catalog::tf("ann_h2", &[&(total), &(gib_of(total)), &(m.entries().len())]));
+    s.push_str(&catalog::tf("ann_h3", &[&(good), &format!("{:.2}", pct(good, total)), &(failed + untried), &(scraped), &format!("{:.2}", pct(scraped, total))]));
+    s.push_str(&catalog::tf("ann_h4", &[&(areas.len()), &(a_failed), &(a_scraped), &(if areas.is_empty() {
+            catalog::t("ann_done_frag")
         } else {
             String::new()
         })]));
@@ -355,18 +355,18 @@ pub fn annotate_text(m: &MapFile, now: &str) -> String {
             }
         };
         let label = match st {
-            MapStatus::Good => textos::t("ann_lbl_good"),
-            MapStatus::Scraped => textos::t("ann_lbl_scraped"),
-            MapStatus::Failed if retries.is_some() => textos::t("ann_lbl_pending"),
-            MapStatus::Failed => textos::t("ann_lbl_unmapped"),
+            MapStatus::Good => catalog::t("ann_lbl_good"),
+            MapStatus::Scraped => catalog::t("ann_lbl_scraped"),
+            MapStatus::Failed if retries.is_some() => catalog::t("ann_lbl_pending"),
+            MapStatus::Failed => catalog::t("ann_lbl_unmapped"),
         };
-        let mut line = textos::tf("ann_row", &[&format!("{:08x}", start * SECTOR_BYTES), &format!("{:08x}", len * SECTOR_BYTES), &(st.char()), &(label), &(human_of(len)), &format!("{:.2}", pct(len, total))]);
+        let mut line = catalog::tf("ann_row", &[&format!("{:08x}", start * SECTOR_BYTES), &format!("{:08x}", len * SECTOR_BYTES), &(st.char()), &(label), &(human_of(len)), &format!("{:.2}", pct(len, total))]);
         if let Some(n) = area_id {
-            line.push_str(&textos::tf("ann_area", &[&(n)]));
+            line.push_str(&catalog::tf("ann_area", &[&(n)]));
         }
         if let Some(r) = retries {
             if r > 0 {
-                line.push_str(&textos::tf("ann_retries", &[&(r)]));
+                line.push_str(&catalog::tf("ann_retries", &[&(r)]));
             }
         }
         s.push_str(&line);
@@ -432,7 +432,7 @@ pub fn bitmap_bytes(m: &MapFile, wanted: &[MapStatus], big_endian: bool) -> Vec<
 /// bloques malos no dice el tamaño del disco).
 pub fn from_list(text: &str, domain: u64) -> Result<MapFile, String> {
     if domain == 0 {
-        return Err(textos::t("maps_list_need_domain"));
+        return Err(catalog::t("maps_list_need_domain"));
     }
     let mut m = MapFile::new(domain);
     m.set(0, domain, MapStatus::Good, 0);
@@ -469,10 +469,10 @@ pub fn from_list(text: &str, domain: u64) -> Result<MapFile, String> {
         listed += end - start + 1;
     }
     if !bad.is_empty() {
-        return Err(textos::tf("maps_list_bad", &[&(bad)]));
+        return Err(catalog::tf("maps_list_bad", &[&(bad)]));
     }
     if listed == 0 {
-        return Err(textos::t("maps_list_empty"));
+        return Err(catalog::t("maps_list_empty"));
     }
     Ok(m)
 }
@@ -482,12 +482,12 @@ pub fn from_list(text: &str, domain: u64) -> Result<MapFile, String> {
 /// 8 sectores.
 pub fn from_bitmap(bytes: &[u8], domain: u64, big_endian: bool) -> Result<MapFile, String> {
     if bytes.is_empty() {
-        return Err(textos::t("maps_bitmap_empty"));
+        return Err(catalog::t("maps_bitmap_empty"));
     }
     let bits_available = bytes.len() as u64 * 8;
     let dom = if domain == 0 { bits_available } else { domain };
     if dom > bits_available {
-        return Err(textos::tf("maps_bitmap_dom_small", &[&(bits_available), &(dom)]));
+        return Err(catalog::tf("maps_bitmap_dom_small", &[&(bits_available), &(dom)]));
     }
     let mut m = MapFile::new(dom);
     m.set(0, dom, MapStatus::Good, 0);
@@ -563,7 +563,7 @@ pub fn min_domain_from_text(text: &str) -> Option<u64> {
 // ----------------------------------------------------------------- CLI -------
 
 fn maps_usage() -> ExitCode {
-    eprintln_safe!("{}", textos::t("maps_usage"));
+    eprintln_safe!("{}", catalog::t("maps_usage"));
     ExitCode::from(2)
 }
 
@@ -751,11 +751,11 @@ pub fn cli_maps(args: &[String]) -> ExitCode {
             match MapFile::load(&PathBuf::from(path)) {
                 Ok(m) => {
                     if is_done(&m) {
-                        println!("{}", textos::tf("maps_done_ok", &[&(m.sector_count)]));
+                        println!("{}", catalog::tf("maps_done_ok", &[&(m.sector_count)]));
                         ExitCode::SUCCESS
                     } else {
                         let (g, _, _, _) = m.stats();
-                        println!("{}", textos::tf("maps_done_incomplete", &[&(g), &(m.sector_count), &format!("{:.2}", pct(g, m.sector_count))]));
+                        println!("{}", catalog::tf("maps_done_incomplete", &[&(g), &(m.sector_count), &format!("{:.2}", pct(g, m.sector_count))]));
                         ExitCode::from(1)
                     }
                 }
@@ -778,7 +778,7 @@ pub fn cli_maps(args: &[String]) -> ExitCode {
                 Err(e) => return err(e),
             };
             if ranges.is_empty() {
-                println!("{}", textos::tf("maps_diff_equal", &[&(a.sector_count)]));
+                println!("{}", catalog::tf("maps_diff_equal", &[&(a.sector_count)]));
                 return ExitCode::SUCCESS;
             }
             let shown = ranges.iter().take(40);
@@ -793,10 +793,10 @@ pub fn cli_maps(args: &[String]) -> ExitCode {
                 );
             }
             if ranges.len() > 40 {
-                println!("{}", textos::tf("maps_diff_more", &[&(ranges.len() - 40)]));
+                println!("{}", catalog::tf("maps_diff_more", &[&(ranges.len() - 40)]));
             }
             let total: u64 = ranges.iter().map(|r| r.1).sum();
-            println!("{}", textos::tf("maps_diff_differ", &[&(total), &(ranges.len())]));
+            println!("{}", catalog::tf("maps_diff_differ", &[&(total), &(ranges.len())]));
             ExitCode::from(1)
         }
         "merge" => {
@@ -812,7 +812,7 @@ pub fn cli_maps(args: &[String]) -> ExitCode {
                             "or" => MergeMode::Or,
                             "and" => MergeMode::And,
                             "xor" => MergeMode::Xor,
-                            _ => return err(textos::tf("maps_merge_mode_bad", &[&(v)])),
+                            _ => return err(catalog::tf("maps_merge_mode_bad", &[&(v)])),
                         });
                         i += 1;
                     }
@@ -822,11 +822,11 @@ pub fn cli_maps(args: &[String]) -> ExitCode {
                 i += 1;
             }
             let Some(mode) = mode else {
-                return err(textos::t("maps_merge_need_mode"));
+                return err(catalog::t("maps_merge_need_mode"));
             };
-            let Some(out) = out else { return err(textos::t("maps_need_out")) };
+            let Some(out) = out else { return err(catalog::t("maps_need_out")) };
             if maps.len() < 2 {
-                return err(textos::t("maps_merge_need_two"));
+                return err(catalog::t("maps_merge_need_two"));
             }
             let loaded: Vec<MapFile> = match maps.iter().map(|p| MapFile::load(p)).collect::<Result<Vec<_>, _>>() {
                 Ok(v) => v,
@@ -837,10 +837,10 @@ pub fn cli_maps(args: &[String]) -> ExitCode {
                     match m.save(&out) {
                         Ok(()) => {
                             let (g, _, _, _) = m.stats();
-                            println!("{}", textos::tf("maps_merge_done", &[&(format!("{:?}", mode).to_lowercase()), &(g), &(m.sector_count), &(out.display())]));
+                            println!("{}", catalog::tf("maps_merge_done", &[&(format!("{:?}", mode).to_lowercase()), &(g), &(m.sector_count), &(out.display())]));
                             ExitCode::SUCCESS
                         }
-                        Err(e) => err(textos::tf("write_err", &[&(out.display()), &(e)])),
+                        Err(e) => err(catalog::tf("write_err", &[&(out.display()), &(e)])),
                     }
                 }
                 Err(e) => err(e),
@@ -861,7 +861,7 @@ pub fn cli_maps(args: &[String]) -> ExitCode {
                         let Some(v) = args.get(i + 1) else { return maps_usage() };
                         let c = v.chars().next().unwrap_or(' ');
                         let Some(st) = parse_status_char(c) else {
-                            return err(textos::tf("maps_status_bad", &[&(v)]));
+                            return err(catalog::tf("maps_status_bad", &[&(v)]));
                         };
                         fill = st;
                         i += 1;
@@ -870,7 +870,7 @@ pub fn cli_maps(args: &[String]) -> ExitCode {
                         let Some(v) = args.get(i + 1) else { return maps_usage() };
                         for c in v.chars() {
                             let Some(st) = parse_status_char(c) else {
-                                return err(textos::tf("maps_status_bad_from", &[&(c)]));
+                                return err(catalog::tf("maps_status_bad_from", &[&(c)]));
                             };
                             from.push(st);
                         }
@@ -880,7 +880,7 @@ pub fn cli_maps(args: &[String]) -> ExitCode {
                         let Some(v) = args.get(i + 1) else { return maps_usage() };
                         let c = v.chars().next().unwrap_or(' ');
                         let Some(st) = parse_status_char(c) else {
-                            return err(textos::tf("maps_status_bad", &[&(v)]));
+                            return err(catalog::tf("maps_status_bad", &[&(v)]));
                         };
                         to = Some(st);
                         i += 1;
@@ -889,15 +889,15 @@ pub fn cli_maps(args: &[String]) -> ExitCode {
                         let Some(v) = args.get(i + 1) else { return maps_usage() };
                         match v.parse::<i64>() {
                             Ok(n) => delta = Some(n),
-                            Err(_) => return err(textos::tf("maps_shift_bad", &[&(v)])),
+                            Err(_) => return err(catalog::tf("maps_shift_bad", &[&(v)])),
                         }
                         i += 1;
                     }
-                    _ => return err(textos::tf("maps_bad_option", &[&(args[i])])),
+                    _ => return err(catalog::tf("maps_bad_option", &[&(args[i])])),
                 }
                 i += 1;
             }
-            let Some(out) = out else { return err(textos::t("maps_need_out")) };
+            let Some(out) = out else { return err(catalog::t("maps_need_out")) };
             let m = match MapFile::load(&PathBuf::from(path)) {
                 Ok(m) => m,
                 Err(e) => return err(e),
@@ -906,14 +906,14 @@ pub fn cli_maps(args: &[String]) -> ExitCode {
                 "invert" => invert(&m),
                 "complete" => complete(&m, fill),
                 "retype" => {
-                    let Some(to) = to else { return err(textos::t("maps_retype_need_to")) };
+                    let Some(to) = to else { return err(catalog::t("maps_retype_need_to")) };
                     if from.is_empty() {
-                        return err(textos::t("maps_retype_need_from"));
+                        return err(catalog::t("maps_retype_need_from"));
                     }
                     retype(&m, &from, to)
                 }
                 _ => {
-                    let Some(delta) = delta else { return err(textos::t("maps_shift_need")) };
+                    let Some(delta) = delta else { return err(catalog::t("maps_shift_need")) };
                     shift(&m, delta)
                 }
             };
@@ -922,10 +922,10 @@ pub fn cli_maps(args: &[String]) -> ExitCode {
                     for line in maps_stats_lines(&result) {
                         println!("{line}");
                     }
-                    println!("{}", textos::tf("maps_saved", &[&(out.display())]));
+                    println!("{}", catalog::tf("maps_saved", &[&(out.display())]));
                     ExitCode::SUCCESS
                 }
-                Err(e) => err(textos::tf("write_err", &[&(out.display()), &(e)])),
+                Err(e) => err(catalog::tf("write_err", &[&(out.display()), &(e)])),
             }
         }
         "list" => {
@@ -941,7 +941,7 @@ pub fn cli_maps(args: &[String]) -> ExitCode {
                         wanted.clear();
                         for c in v.chars() {
                             let Some(st) = parse_status_char(c) else {
-                                return err(textos::tf("maps_status_bad_types", &[&(c)]));
+                                return err(catalog::tf("maps_status_bad_types", &[&(c)]));
                             };
                             wanted.push(st);
                         }
@@ -950,13 +950,13 @@ pub fn cli_maps(args: &[String]) -> ExitCode {
                     "--format" => {
                         let Some(v) = args.get(i + 1) else { return maps_usage() };
                         if v != "list" && v != "bitmap-be" && v != "bitmap-le" {
-                            return err(textos::tf("maps_format_bad", &[&(v)]));
+                            return err(catalog::tf("maps_format_bad", &[&(v)]));
                         }
                         format = v;
                         i += 1;
                     }
                     "--out" => out = take_out(args, &mut i),
-                    _ => return err(textos::tf("maps_bad_option", &[&(args[i])])),
+                    _ => return err(catalog::tf("maps_bad_option", &[&(args[i])])),
                 }
                 i += 1;
             }
@@ -969,9 +969,9 @@ pub fn cli_maps(args: &[String]) -> ExitCode {
                 match &out {
                     Some(p) => {
                         if let Err(e) = std::fs::write(p, text.as_bytes()) {
-                            return err(textos::tf("write_err", &[&(p.display()), &(e)]));
+                            return err(catalog::tf("write_err", &[&(p.display()), &(e)]));
                         }
-                        println!("{}", textos::tf("maps_saved", &[&(p.display())]));
+                        println!("{}", catalog::tf("maps_saved", &[&(p.display())]));
                     }
                     None => print!("{text}"),
                 }
@@ -980,14 +980,14 @@ pub fn cli_maps(args: &[String]) -> ExitCode {
                 let big_endian = format == "bitmap-be";
                 let bytes = bitmap_bytes(&m, &wanted, big_endian);
                 let Some(out) = out else {
-                    return err(textos::t("maps_bitmap_need_out"));
+                    return err(catalog::t("maps_bitmap_need_out"));
                 };
                 match std::fs::write(&out, &bytes) {
                     Ok(()) => {
-                        println!("{}", textos::tf("maps_bitmap_done", &[&(format), &(bytes.len()), &(m.sector_count), &(out.display())]));
+                        println!("{}", catalog::tf("maps_bitmap_done", &[&(format), &(bytes.len()), &(m.sector_count), &(out.display())]));
                         ExitCode::SUCCESS
                     }
-                    Err(e) => err(textos::tf("write_err", &[&(out.display()), &(e)])),
+                    Err(e) => err(catalog::tf("write_err", &[&(out.display()), &(e)])),
                 }
             }
         }
@@ -1002,7 +1002,7 @@ pub fn cli_maps(args: &[String]) -> ExitCode {
                     "--format" => {
                         let Some(v) = args.get(i + 1) else { return maps_usage() };
                         if v != "list" && v != "bitmap-be" && v != "bitmap-le" {
-                            return err(textos::tf("maps_format_bad", &[&(v)]));
+                            return err(catalog::tf("maps_format_bad", &[&(v)]));
                         }
                         format = v;
                         i += 1;
@@ -1011,21 +1011,21 @@ pub fn cli_maps(args: &[String]) -> ExitCode {
                         let Some(v) = args.get(i + 1) else { return maps_usage() };
                         match v.parse::<u64>() {
                             Ok(n) => domain = n,
-                            Err(_) => return err(textos::tf("maps_domain_bad", &[&(v)])),
+                            Err(_) => return err(catalog::tf("maps_domain_bad", &[&(v)])),
                         }
                         i += 1;
                     }
                     "--out" => out = take_out(args, &mut i),
-                    _ => return err(textos::tf("maps_bad_option", &[&(args[i])])),
+                    _ => return err(catalog::tf("maps_bad_option", &[&(args[i])])),
                 }
                 i += 1;
             }
-            let Some(out) = out else { return err(textos::t("maps_need_out")) };
+            let Some(out) = out else { return err(catalog::t("maps_need_out")) };
             let path = Path::new(path);
             let m = if format == "list" {
                 let text = match std::fs::read_to_string(path) {
                     Ok(t) => t,
-                    Err(e) => return err(textos::tf("maps_cant_read", &[&(path.display()), &(e)])),
+                    Err(e) => return err(catalog::tf("maps_cant_read", &[&(path.display()), &(e)])),
                 };
                 match from_list(&text, domain) {
                     Ok(m) => m,
@@ -1034,7 +1034,7 @@ pub fn cli_maps(args: &[String]) -> ExitCode {
             } else {
                 let bytes = match std::fs::read(path) {
                     Ok(b) => b,
-                    Err(e) => return err(textos::tf("maps_cant_read", &[&(path.display()), &(e)])),
+                    Err(e) => return err(catalog::tf("maps_cant_read", &[&(path.display()), &(e)])),
                 };
                 match from_bitmap(&bytes, domain, format == "bitmap-be") {
                     Ok(m) => m,
@@ -1046,10 +1046,10 @@ pub fn cli_maps(args: &[String]) -> ExitCode {
                     for line in maps_stats_lines(&m) {
                         println!("{line}");
                     }
-                    println!("{}", textos::tf("maps_saved", &[&(out.display())]));
+                    println!("{}", catalog::tf("maps_saved", &[&(out.display())]));
                     ExitCode::SUCCESS
                 }
-                Err(e) => err(textos::tf("write_err", &[&(out.display()), &(e)])),
+                Err(e) => err(catalog::tf("write_err", &[&(out.display()), &(e)])),
             }
         }
         "annotate" => {
@@ -1059,16 +1059,16 @@ pub fn cli_maps(args: &[String]) -> ExitCode {
             while i < args.len() {
                 match args[i].as_str() {
                     "--out" => out = take_out(args, &mut i),
-                    _ => return err(textos::tf("maps_bad_option", &[&(args[i])])),
+                    _ => return err(catalog::tf("maps_bad_option", &[&(args[i])])),
                 }
                 i += 1;
             }
             let Some(out) = out else {
-                return err(textos::t("maps_annotate_need_out"));
+                return err(catalog::t("maps_annotate_need_out"));
             };
             let inp = Path::new(path);
             if same_path(inp, &out) {
-                return err(textos::t("maps_annotate_no_overwrite"));
+                return err(catalog::t("maps_annotate_no_overwrite"));
             }
             let m = match MapFile::load(inp) {
                 Ok(m) => m,
@@ -1083,10 +1083,10 @@ pub fn cli_maps(args: &[String]) -> ExitCode {
             match write_text_atomic(&out, &annotate_text(&m, &now)) {
                 Ok(()) => {
                     let areas = damage_areas(&m);
-                    println!("{}", textos::tf("maps_annotate_done", &[&(out.display()), &(areas.len()), &(areas.iter().filter(|a| a.2 == MapStatus::Failed).count()), &(areas.iter().filter(|a| a.2 == MapStatus::Scraped).count())]));
+                    println!("{}", catalog::tf("maps_annotate_done", &[&(out.display()), &(areas.len()), &(areas.iter().filter(|a| a.2 == MapStatus::Failed).count()), &(areas.iter().filter(|a| a.2 == MapStatus::Scraped).count())]));
                     ExitCode::SUCCESS
                 }
-                Err(e) => err(textos::tf("write_err", &[&(out.display()), &(e)])),
+                Err(e) => err(catalog::tf("write_err", &[&(out.display()), &(e)])),
             }
         }
         "dfxml" => {
@@ -1102,12 +1102,12 @@ pub fn cli_maps(args: &[String]) -> ExitCode {
                         source = Some(v.clone());
                         i += 1;
                     }
-                    _ => return err(textos::tf("maps_bad_option", &[&(args[i])])),
+                    _ => return err(catalog::tf("maps_bad_option", &[&(args[i])])),
                 }
                 i += 1;
             }
             let Some(out) = out else {
-                return err(textos::t("maps_dfxml_need_out"));
+                return err(catalog::t("maps_dfxml_need_out"));
             };
             let m = match MapFile::load(Path::new(path)) {
                 Ok(m) => m,
@@ -1116,10 +1116,10 @@ pub fn cli_maps(args: &[String]) -> ExitCode {
             let label = source.unwrap_or_else(|| path.to_string());
             match write_text_atomic(&out, &dfxml_document(&m, &label)) {
                 Ok(()) => {
-                    println!("{}", textos::tf("maps_dfxml_done", &[&(out.display()), &(m.sector_count), &(m.entries().len())]));
+                    println!("{}", catalog::tf("maps_dfxml_done", &[&(out.display()), &(m.sector_count), &(m.entries().len())]));
                     ExitCode::SUCCESS
                 }
-                Err(e) => err(textos::tf("write_err", &[&(out.display()), &(e)])),
+                Err(e) => err(catalog::tf("write_err", &[&(out.display()), &(e)])),
             }
         }
         "import" => {
@@ -1133,30 +1133,30 @@ pub fn cli_maps(args: &[String]) -> ExitCode {
                         let Some(v) = args.get(i + 1) else { return maps_usage() };
                         match v.parse::<u64>() {
                             Ok(n) => domain = n,
-                            Err(_) => return err(textos::tf("maps_domain_bad", &[&(v)])),
+                            Err(_) => return err(catalog::tf("maps_domain_bad", &[&(v)])),
                         }
                         i += 1;
                     }
                     "--out" => out = take_out(args, &mut i),
-                    _ => return err(textos::tf("maps_bad_option", &[&(args[i])])),
+                    _ => return err(catalog::tf("maps_bad_option", &[&(args[i])])),
                 }
                 i += 1;
             }
-            let Some(out) = out else { return err(textos::t("maps_need_out")) };
+            let Some(out) = out else { return err(catalog::t("maps_need_out")) };
             let path = Path::new(path);
             let text = match std::fs::read_to_string(path) {
                 Ok(t) => t,
-                Err(e) => return err(textos::tf("maps_cant_read", &[&(path.display()), &(e)])),
+                Err(e) => return err(catalog::tf("maps_cant_read", &[&(path.display()), &(e)])),
             };
             let domain = if domain > 0 {
                 domain
             } else {
                 match min_domain_from_text(&text) {
                     Some(d) => {
-                        eprintln!("{}", textos::tf("maps_import_domain_note", &[&(d)]));
+                        eprintln!("{}", catalog::tf("maps_import_domain_note", &[&(d)]));
                         d
                     }
-                    None => return err(textos::t("maps_import_no_domain")),
+                    None => return err(catalog::t("maps_import_no_domain")),
                 }
             };
             match MapFile::import_text(path, domain) {
@@ -1165,10 +1165,10 @@ pub fn cli_maps(args: &[String]) -> ExitCode {
                         for line in maps_stats_lines(&m) {
                             println!("{line}");
                         }
-                        println!("{}", textos::tf("maps_saved", &[&(out.display())]));
+                        println!("{}", catalog::tf("maps_saved", &[&(out.display())]));
                         ExitCode::SUCCESS
                     }
-                    Err(e) => err(textos::tf("write_err", &[&(out.display()), &(e)])),
+                    Err(e) => err(catalog::tf("write_err", &[&(out.display()), &(e)])),
                 },
                 Err(e) => err(e),
             }
@@ -1183,7 +1183,7 @@ pub fn cli_maps(args: &[String]) -> ExitCode {
                 match args[i].as_str() {
                     "--out" => out = take_out(args, &mut i),
                     _ if out.is_none() && !args[i].starts_with("--") => out = Some(PathBuf::from(&args[i])),
-                    _ => return err(textos::tf("maps_bad_option", &[&(args[i])])),
+                    _ => return err(catalog::tf("maps_bad_option", &[&(args[i])])),
                 }
                 i += 1;
             }
@@ -1194,10 +1194,10 @@ pub fn cli_maps(args: &[String]) -> ExitCode {
             };
             match m.export_text(&out) {
                 Ok(()) => {
-                    println!("{}", textos::tf("maps_export_done", &[&(path), &(out.display())]));
+                    println!("{}", catalog::tf("maps_export_done", &[&(path), &(out.display())]));
                     ExitCode::SUCCESS
                 }
-                Err(e) => err(textos::tf("write_err", &[&(out.display()), &(e)])),
+                Err(e) => err(catalog::tf("write_err", &[&(out.display()), &(e)])),
             }
         }
         _ => maps_usage(),

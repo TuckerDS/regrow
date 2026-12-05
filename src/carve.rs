@@ -8,7 +8,7 @@
 
 /// Firma de tallado: cabecera (con alternativas y offset), pie opcional,
 /// tope de tamaño y alineación opcional.
-use crate::textos;
+use crate::catalog;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Signature {
@@ -49,12 +49,12 @@ pub fn parse_sigs(text: &str) -> (Vec<Signature>, Vec<String>) {
         match parse_sig(&parts) {
             Ok(s) => {
                 if !usados.insert(s.name.to_lowercase()) {
-                    avisos.push(textos::tf("carve_dup_sig", &[&(n + 1), &(s.name)]));
+                    avisos.push(catalog::tf("carve_dup_sig", &[&(n + 1), &(s.name)]));
                 } else {
                     sigs.push(s);
                 }
             }
-            Err(e) => avisos.push(textos::tf("carve_line_bad", &[&(n + 1), &(e)])),
+            Err(e) => avisos.push(catalog::tf("carve_line_bad", &[&(n + 1), &(e)])),
         }
     }
     (sigs, avisos)
@@ -67,7 +67,7 @@ pub fn baseline_sigs() -> Vec<Signature> {
 
 fn parse_sig(parts: &[&str]) -> Result<Signature, String> {
     if parts.len() < 2 {
-        return Err(textos::tf("carve_missing_fields", &[&(parts.join(" "))]));
+        return Err(catalog::tf("carve_missing_fields", &[&(parts.join(" "))]));
     }
     let name = parts[0].to_string();
     let mut heads: Option<(Vec<Vec<u8>>, Option<u64>)> = None;
@@ -84,7 +84,7 @@ fn parse_sig(parts: &[&str]) -> Result<Signature, String> {
             if align.is_some() {
                 return Err(format!("align duplicado: {p}"));
             }
-            let n: u64 = al.parse().map_err(|_| textos::tf("carve_align_bad", &[&(p)]))?;
+            let n: u64 = al.parse().map_err(|_| catalog::tf("carve_align_bad", &[&(p)]))?;
             if n == 0 || n > 4096 || n.count_ones() != 1 {
                 return Err(format!("align debe ser potencia de 2 entre 1 y 4096: {p}"));
             }
@@ -100,7 +100,7 @@ fn parse_sig(parts: &[&str]) -> Result<Signature, String> {
             }
         }
     }
-    let (heads, head_offset) = heads.ok_or(textos::t("carve_no_header"))?;
+    let (heads, head_offset) = heads.ok_or(catalog::t("carve_no_header"))?;
     let (tails, tail_offset) = tails.unwrap_or_default();
     Ok(Signature {
         name,
@@ -119,14 +119,14 @@ fn parse_hex_spec(spec: &str) -> Result<(Vec<Vec<u8>>, Option<u64>), String> {
     let (body, off) = match spec.rsplit_once('@') {
         Some((b, o)) => (
             b,
-            Some(o.parse::<u64>().map_err(|_| textos::tf("carve_offset_bad", &[&(spec)]))?),
+            Some(o.parse::<u64>().map_err(|_| catalog::tf("carve_offset_bad", &[&(spec)]))?),
         ),
         None => (spec, None),
     };
     let mut alts: Vec<Vec<u8>> = Vec::new();
     for a in body.split('|') {
         if a.is_empty() || a.len() % 2 != 0 || !a.bytes().all(|c| c.is_ascii_hexdigit()) {
-            return Err(textos::tf("carve_hex_bad", &[&(spec)]));
+            return Err(catalog::tf("carve_hex_bad", &[&(spec)]));
         }
         let mut bytes = Vec::with_capacity(a.len() / 2);
         for i in (0..a.len()).step_by(2) {
@@ -149,10 +149,10 @@ fn parse_size(s: &str) -> Result<u64, String> {
     } else {
         (low.as_str(), 1)
     };
-    let v: u64 = num.parse().map_err(|_| textos::tf("carve_size_bad", &[&(s)]))?;
-    let total = v.checked_mul(mult).ok_or(textos::tf("carve_size_overflow", &[&(s)]))?;
+    let v: u64 = num.parse().map_err(|_| catalog::tf("carve_size_bad", &[&(s)]))?;
+    let total = v.checked_mul(mult).ok_or(catalog::tf("carve_size_overflow", &[&(s)]))?;
     if total == 0 {
-        return Err(textos::tf("carve_max_bad", &[&(s)]));
+        return Err(catalog::tf("carve_max_bad", &[&(s)]));
     }
     Ok(total)
 }
@@ -305,7 +305,7 @@ where
         let want = (bend - bstart) + overlap.min(to - bend);
         match read(bstart, want as usize) {
             Ok(data) => (i, Ok(auto.scan_chunk(&data, bstart, bend))),
-            Err(e) => (i, Err(textos::tf("carve_sector_err", &[&(bstart), &(e)]))),
+            Err(e) => (i, Err(catalog::tf("carve_sector_err", &[&(bstart), &(e)]))),
         }
     };
     let per_worker: std::sync::Mutex<Vec<ChunkResult>> = std::sync::Mutex::new(Vec::new());

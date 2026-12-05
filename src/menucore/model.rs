@@ -14,7 +14,7 @@ use super::app::Action;
 use crate::engine::{self, RunMode};
 use crate::source::{FileImage, MediaKind, NativeDisk, RawDisk, SectorSource};
 use crate::state::{load_pending, resume_plan};
-use crate::textos;
+use crate::catalog;
 use crate::CommonOpts;
 
 /// Where the raw sectors come from: a native unit or a file image.
@@ -259,12 +259,12 @@ pub fn effective_options(
     let mut rows = Vec::new();
     rows.push(OptRow {
         key: "opt_bulk",
-        value: textos::tf("opt_val_bulk", &[&(bulk_chunk)]),
+        value: catalog::tf("opt_val_bulk", &[&(bulk_chunk)]),
         available: prescan,
         reason: if prescan {
-            textos::t("opt_bulk_m_on")
+            catalog::t("opt_bulk_m_on")
         } else {
-            textos::t("opt_bulk_m_off")
+            catalog::t("opt_bulk_m_off")
         },
     });
     rows.push(OptRow {
@@ -272,13 +272,13 @@ pub fn effective_options(
         value: if prefetch { "ON" } else { "OFF" }.to_string(),
         available: prefetch,
         reason: if o.verify {
-            textos::t("opt_prefetch_m_verify")
+            catalog::t("opt_prefetch_m_verify")
         } else if o.no_prefetch {
-            textos::t("opt_prefetch_m_flag")
+            catalog::t("opt_prefetch_m_flag")
         } else if !prescan {
-            textos::t("opt_prefetch_m_no_bulk")
+            catalog::t("opt_prefetch_m_no_bulk")
         } else {
-            textos::t("opt_prefetch_m_on")
+            catalog::t("opt_prefetch_m_on")
         },
     });
     rows.push(OptRow {
@@ -287,24 +287,24 @@ pub fn effective_options(
         available: jobs > 1,
         reason: match jobs_motivo {
             Some(m) => m, // el motivo es el del motor, palabra por palabra
-            None if surgical => textos::t("opt_jobs_m_surgical"),
-            None if jobs > 1 => textos::tf("opt_jobs_m_ssd", &[&(jobs), &(engine::MAX_JOBS)]),
+            None if surgical => catalog::t("opt_jobs_m_surgical"),
+            None if jobs > 1 => catalog::tf("opt_jobs_m_ssd", &[&(jobs), &(engine::MAX_JOBS)]),
             None if continuous_scan => match info.media {
-                MediaKind::Hdd => textos::t("opt_jobs_m_hdd"),
-                MediaKind::Ssd => textos::t("opt_jobs_m_one"),
-                MediaKind::Unknown => textos::t("opt_jobs_m_unknown"),
+                MediaKind::Hdd => catalog::t("opt_jobs_m_hdd"),
+                MediaKind::Ssd => catalog::t("opt_jobs_m_one"),
+                MediaKind::Unknown => catalog::t("opt_jobs_m_unknown"),
             },
-            None => textos::t("opt_jobs_m_not_cont"),
+            None => catalog::t("opt_jobs_m_not_cont"),
         },
     });
     rows.push(OptRow {
         key: "opt_durability",
-        value: textos::tf("opt_val_sync", &[&(sync.word())]),
+        value: catalog::tf("opt_val_sync", &[&(sync.word())]),
         available: true,
         reason: if mode == RunMode::Scan {
-            textos::t("opt_dur_m_scan")
+            catalog::t("opt_dur_m_scan")
         } else {
-            textos::t("opt_dur_m_level")
+            catalog::t("opt_dur_m_level")
         },
     });
     rows.push(OptRow {
@@ -312,10 +312,10 @@ pub fn effective_options(
         value: if o.verify { "ON" } else { "OFF" }.to_string(),
         available: o.verify && matches!(mode, RunMode::Repair | RunMode::Refresh | RunMode::Regenerate),
         reason: match mode {
-            RunMode::Scan => textos::t("opt_verify_m_scan"),
-            RunMode::TestWrite => textos::t("opt_verify_m_battery"),
-            _ if o.verify => textos::t("opt_verify_m_on"),
-            _ => textos::t("opt_verify_m_off"),
+            RunMode::Scan => catalog::t("opt_verify_m_scan"),
+            RunMode::TestWrite => catalog::t("opt_verify_m_battery"),
+            _ if o.verify => catalog::t("opt_verify_m_on"),
+            _ => catalog::t("opt_verify_m_off"),
         },
     });
     rows.push(OptRow {
@@ -323,15 +323,15 @@ pub fn effective_options(
         value: if compare { "ON" } else { "OFF" }.to_string(),
         available: compare,
         reason: if o.compare.is_some() {
-            textos::t("opt_cmp_m_explicit")
+            catalog::t("opt_cmp_m_explicit")
         } else if compare {
-            textos::t("opt_cmp_m_auto_on")
+            catalog::t("opt_cmp_m_auto_on")
         } else if mode == RunMode::Scan {
-            textos::t("opt_cmp_m_scan")
+            catalog::t("opt_cmp_m_scan")
         } else if mode == RunMode::TestWrite {
-            textos::t("opt_cmp_m_battery")
+            catalog::t("opt_cmp_m_battery")
         } else {
-            textos::t("opt_cmp_m_auto_off")
+            catalog::t("opt_cmp_m_auto_off")
         },
     });
     rows.push(OptRow {
@@ -339,19 +339,19 @@ pub fn effective_options(
         value: if prescan { "ON" } else { "OFF" }.to_string(),
         available: prescan,
         reason: if surgical {
-            textos::t("opt_prescan_m_surgical")
+            catalog::t("opt_prescan_m_surgical")
         } else if mode == RunMode::Regenerate {
-            textos::t("opt_prescan_m_regen")
+            catalog::t("opt_prescan_m_regen")
         } else if mode == RunMode::TestWrite {
-            textos::t("opt_prescan_m_battery")
+            catalog::t("opt_prescan_m_battery")
         } else if prescan && mode == RunMode::Scan {
-            textos::t("opt_prescan_m_scan")
+            catalog::t("opt_prescan_m_scan")
         } else if prescan {
-            textos::t("opt_prescan_m_optin")
+            catalog::t("opt_prescan_m_optin")
         } else if o.no_prescan {
-            textos::t("opt_prescan_m_off")
+            catalog::t("opt_prescan_m_off")
         } else {
-            textos::t("opt_prescan_m_default")
+            catalog::t("opt_prescan_m_default")
         },
     });
     if mode == RunMode::Regenerate {
@@ -359,15 +359,15 @@ pub fn effective_options(
         rows.push(OptRow {
             key: "opt_bulk_write",
             value: if bulk_write {
-                textos::tf("opt_val_bulk_write_on", &[&(bulk_chunk)])
+                catalog::tf("opt_val_bulk_write_on", &[&(bulk_chunk)])
             } else {
                 "OFF".to_string()
             },
             available: bulk_write,
             reason: if bulk_write {
-                textos::t("opt_bulkw_m_regen")
+                catalog::t("opt_bulkw_m_regen")
             } else {
-                textos::t("opt_bulkw_m_sync_sector")
+                catalog::t("opt_bulkw_m_sync_sector")
             },
         });
     }
@@ -843,7 +843,7 @@ mod tests {
             assert_eq!(r("opt_compare").value, if e.compare { "ON" } else { "OFF" }, "compare {mode:?} {media:?}");
             assert_eq!(r("opt_compare").available, e.compare);
             assert_eq!(r("opt_verify").value, if e.verify { "ON" } else { "OFF" });
-            assert_eq!(r("opt_durability").value, textos::tf("opt_val_sync", &[&(e.sync.word())]), "sync {mode:?}");
+            assert_eq!(r("opt_durability").value, catalog::tf("opt_val_sync", &[&(e.sync.word())]), "sync {mode:?}");
             assert_eq!(
                 r("opt_prefetch").available,
                 e.prefetch && !e.verify && e.prescan,

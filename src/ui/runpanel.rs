@@ -22,7 +22,7 @@ use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
 use super::watch::{self, Pump};
 
 use crate::engine::{Cell, EngineStats, GRID_CELLS};
-use crate::textos;
+use crate::catalog;
 use crate::menucore::app::{RunReport, PostRun};
 use crate::{
     panel_install, panel_remove, PanelBridge, PanelEnd, PanelMsg, PanelTick, PANEL_REFRESCO_MS,
@@ -81,25 +81,25 @@ pub fn progress_bar(done: u64, total: u64, ancho: usize) -> String {
 /// Panel footer: what the keys do here, said with the real guarantee (the
 /// checkpoint is written by the engine on abort, not by the panel).
 pub fn panel_footer() -> String {
-    textos::t("rp_pie_panel")
+    catalog::t("rp_pie_panel")
 }
 
 /// Footer of the pause overlay (PAUSE DURING RUN mockup).
 pub fn pause_footer() -> String {
-    textos::t("rp_pie_pausa")
+    catalog::t("rp_pie_pausa")
 }
 
 /// Footer of the statistics seen from the pause: saying what they do NOT do
 /// (abort the run) is as important as saying what they do.
 pub fn stats_footer() -> String {
-    textos::t("rp_pie_estadisticas")
+    catalog::t("rp_pie_estadisticas")
 }
 
 /// The pause's five options, in the order of the normative mockup. The engine
 /// always writes its checkpoint on abort; what the option chooses is where the
 /// menu goes back to.
 pub fn pause_options() -> Vec<String> {
-    ["rp_opt1", "rp_opt2", "rp_opt3", "rp_opt4", "rp_opt5"].iter().map(|k| textos::t(k)).collect()
+    ["rp_opt1", "rp_opt2", "rp_opt3", "rp_opt4", "rp_opt5"].iter().map(|k| catalog::t(k)).collect()
 }
 
 /// Header + advance + counters: the engine's measure so far. The panel, the
@@ -127,22 +127,22 @@ fn progress_lines(
                 .checked_mul(100)
                 .and_then(|m| m.checked_div(total))
                 .unwrap_or(0);
-            v.push(textos::tf("rp_sector", &[&(t.sector), &(done), &(total), &(pct)]));
+            v.push(catalog::tf("rp_sector", &[&(t.sector), &(done), &(total), &(pct)]));
             v.push(format!("  [{}]", progress_bar(done, total, ancho_avance)));
             // el mapa del motor solo aparece si tiene algo que decir
             if t.cells.iter().any(|c| *c != Cell::Empty) {
-                v.push(textos::tf("rp_map_live", &[&(cell_bar(Some(&t.cells), ancho_mapa))]));
+                v.push(catalog::tf("rp_map_live", &[&(cell_bar(Some(&t.cells), ancho_mapa))]));
             }
-            v.push(textos::tf("rp_counts", &[&(s.scanned.saturating_sub(s.bad)), &(s.slow1), &(s.slow2), &(s.slow3), &(s.delays), &(s.bad)]));
+            v.push(catalog::tf("rp_counts", &[&(s.scanned.saturating_sub(s.bad)), &(s.slow1), &(s.slow2), &(s.slow3), &(s.delays), &(s.bad)]));
             if s.recovered > 0 || s.regenerated_ok > 0 {
-                v.push(textos::tf("rp_recogen", &[&(s.recovered), &(s.regenerated_ok)]));
+                v.push(catalog::tf("rp_recogen", &[&(s.recovered), &(s.regenerated_ok)]));
             }
             if s.sync_writes > 0 {
-                v.push(textos::tf("rp_flushes", &[&(s.sync_writes), &(s.sync_ms)]));
+                v.push(catalog::tf("rp_flushes", &[&(s.sync_writes), &(s.sync_ms)]));
             }
         }
         None => {
-            v.push(textos::t("rp_wait_tick"));
+            v.push(catalog::t("rp_wait_tick"));
             v.push(format!("  [{}]", progress_bar(0, total, ancho_avance)));
         }
     }
@@ -163,7 +163,7 @@ fn progress_lines(
         }
         None => "?".to_string(),
     };
-    v.push(textos::tf("rp_elapsed", &[&format!("{:02}", secs / 3600), &format!("{:02}", (secs / 60) % 60), &format!("{:02}", secs % 60), &(eta)]));
+    v.push(catalog::tf("rp_elapsed", &[&format!("{:02}", secs / 3600), &format!("{:02}", (secs / 60) % 60), &format!("{:02}", secs % 60), &(eta)]));
     v
 }
 
@@ -182,7 +182,7 @@ fn clamp_rows(v: &mut Vec<String>, cuerpo: usize, usable: usize, reservado: usiz
         perdidas += 1;
     }
     if perdidas > 0 {
-        v.push(textos::tf("rp_rows_dropped", &[&(perdidas)]));
+        v.push(catalog::tf("rp_rows_dropped", &[&(perdidas)]));
     }
 }
 
@@ -201,10 +201,10 @@ pub fn panel_lines(
     usable: usize,
     rango: (u32, u32),
 ) -> Vec<String> {
-    let cabecera = textos::tf("rp_head_exec", &[&(objetivo), &(if est.cancelled {
-            textos::t("rp_cancelling")
+    let cabecera = catalog::tf("rp_head_exec", &[&(objetivo), &(if est.cancelled {
+            catalog::t("rp_cancelling")
         } else {
-            textos::t("rp_in_progress")
+            catalog::t("rp_in_progress")
         })]);
     let mut v = progress_lines(est, &cabecera, started, rango, usable);
     let hay_notas = !est.notes.is_empty();
@@ -231,10 +231,10 @@ pub fn panel_lines(
         desde -= 1;
     }
     if hay_notas {
-        v.push(textos::t("rp_notes_bar"));
+        v.push(catalog::t("rp_notes_bar"));
     }
     if desde > 0 {
-        v.push(textos::tf("rp_lines_above", &[&(desde)]));
+        v.push(catalog::tf("rp_lines_above", &[&(desde)]));
     }
     v.extend(est.notes[desde..].iter().cloned());
     v.push(panel_footer());
@@ -252,7 +252,7 @@ pub fn pause_lines(
     usable: usize,
     rango: (u32, u32),
 ) -> Vec<String> {
-    let cabecera = textos::tf("rp_paused_header", &[&(objetivo)]);
+    let cabecera = catalog::tf("rp_paused_header", &[&(objetivo)]);
     let mut v = progress_lines(est, &cabecera, started, rango, usable);
     // el menú y su pie tienen prioridad: si la terminal es corta se sueltan
     // contadores, nunca opciones
@@ -267,33 +267,33 @@ pub fn pause_lines(
 /// Run statistics (pause option 2): only what the engine measured. They are seen
 /// with the run paused, without aborting it nor rewriting anything.
 pub fn stats_lines(est: &PanelState, cuerpo: usize, usable: usize, rango: (u32, u32)) -> Vec<String> {
-    let mut v = vec![textos::t("rp_stats_title")];
+    let mut v = vec![catalog::t("rp_stats_title")];
     match &est.tick {
         Some(t) => {
             let s: &EngineStats = &t.stats;
             let (start, end) = rango;
             let total = (end - start) as u64;
             let done = (t.sector as u64).saturating_sub(start as u64);
-            v.push(textos::tf("rp_progress", &[&(t.sector), &(done), &(total)]));
-            v.push(textos::tf("rp_s_inspected", &[&(s.scanned), &(s.scanned.saturating_sub(s.bad)), &(s.bad)]));
-            v.push(textos::tf("rp_s_slow", &[&(s.slow1), &(s.slow2), &(s.slow3), &(s.delays)]));
-            v.push(textos::tf("rp_s_damage", &[&(s.bad + s.recovered), &(s.recovered), &(s.regenerated_ok)]));
+            v.push(catalog::tf("rp_progress", &[&(t.sector), &(done), &(total)]));
+            v.push(catalog::tf("rp_s_inspected", &[&(s.scanned), &(s.scanned.saturating_sub(s.bad)), &(s.bad)]));
+            v.push(catalog::tf("rp_s_slow", &[&(s.slow1), &(s.slow2), &(s.slow3), &(s.delays)]));
+            v.push(catalog::tf("rp_s_damage", &[&(s.bad + s.recovered), &(s.recovered), &(s.regenerated_ok)]));
             if s.backed_up > 0 {
-                v.push(textos::tf("rp_s_backed", &[&(s.backed_up)]));
+                v.push(catalog::tf("rp_s_backed", &[&(s.backed_up)]));
             }
             if s.data_lost > 0 {
-                v.push(textos::tf("rp_s_zeros", &[&(s.data_lost)]));
+                v.push(catalog::tf("rp_s_zeros", &[&(s.data_lost)]));
             }
             if s.healthy_skipped > 0 {
-                v.push(textos::tf("rp_s_skipped", &[&(s.healthy_skipped)]));
+                v.push(catalog::tf("rp_s_skipped", &[&(s.healthy_skipped)]));
             }
-            v.push(textos::tf("rp_s_dur", &[&(s.sync_writes), &(s.sync_ms)]));
+            v.push(catalog::tf("rp_s_dur", &[&(s.sync_writes), &(s.sync_ms)]));
             if t.cells.iter().any(|c| *c != Cell::Empty) {
                 let ancho = usable.saturating_sub(20).clamp(10, 72);
-                v.push(textos::tf("rp_map_stats", &[&(cell_bar(Some(&t.cells), ancho))]));
+                v.push(catalog::tf("rp_map_stats", &[&(cell_bar(Some(&t.cells), ancho))]));
             }
         }
-        None => v.push(textos::t("rp_no_measure")),
+        None => v.push(catalog::t("rp_no_measure")),
     }
     clamp_rows(&mut v, cuerpo, usable, layout::wrapped_rows(&stats_footer(), usable));
     v.push(stats_footer());
@@ -304,23 +304,23 @@ pub fn stats_lines(est: &PanelState, cuerpo: usize, usable: usize, rango: (u32, 
 /// (the SAME ones its printed summary used), without reinterpreting them.
 pub fn summary_lines(fin: &PanelEnd) -> Vec<String> {
     let s = &fin.totals;
-    let mut v = vec![textos::tf("rp_fin_inspected", &[&(s.scanned), &(s.bad + s.recovered), &(s.recovered)])];
+    let mut v = vec![catalog::tf("rp_fin_inspected", &[&(s.scanned), &(s.bad + s.recovered), &(s.recovered)])];
     if s.regenerated_ok > 0 {
-        v.push(textos::tf("rp_fin_rewritten", &[&(s.regenerated_ok)]));
+        v.push(catalog::tf("rp_fin_rewritten", &[&(s.regenerated_ok)]));
     }
     if s.backed_up > 0 {
-        v.push(textos::tf("rp_fin_backed", &[&(s.backed_up)]));
+        v.push(catalog::tf("rp_fin_backed", &[&(s.backed_up)]));
     }
     if s.data_lost > 0 {
-        v.push(textos::tf("rp_fin_zeros", &[&(s.data_lost)]));
+        v.push(catalog::tf("rp_fin_zeros", &[&(s.data_lost)]));
     }
     if s.delays > 0 || s.slow1 + s.slow2 + s.slow3 > 0 {
-        v.push(textos::tf("rp_fin_slow", &[&(s.slow1), &(s.slow2), &(s.slow3), &(s.delays)]));
+        v.push(catalog::tf("rp_fin_slow", &[&(s.slow1), &(s.slow2), &(s.slow3), &(s.delays)]));
     }
     if s.marginal > 0 || s.write_fail > 0 {
-        v.push(textos::tf("rp_fin_battery", &[&(s.marginal), &(s.write_fail)]));
+        v.push(catalog::tf("rp_fin_battery", &[&(s.marginal), &(s.write_fail)]));
     }
-    v.push(textos::tf("rp_fin_dur", &[&(s.sync_writes), &(s.sync_ms)]));
+    v.push(catalog::tf("rp_fin_dur", &[&(s.sync_writes), &(s.sync_ms)]));
     v
 }
 
@@ -419,15 +419,15 @@ pub fn run_pass(
         let el = engine_clock(t0.elapsed(), pausado, pausa_activa);
         let (titulo, lines) = match vista {
             PanelView::Running => (
-                textos::t("rp_title_live"),
+                catalog::t("rp_title_live"),
                 panel_lines(&est, objetivo, el, cuerpo, usable, rango),
             ),
             PanelView::Paused => (
-                textos::t("rp_title_pause"),
+                catalog::t("rp_title_pause"),
                 pause_lines(&est, objetivo, el, cuerpo, usable, rango),
             ),
             PanelView::Stats => (
-                textos::t("rp_title_stats"),
+                catalog::t("rp_title_stats"),
                 stats_lines(&est, cuerpo, usable, rango),
             ),
         };
@@ -642,7 +642,7 @@ fn paint_or_degrade(
             let _ = write!(
                 std::io::stdout(),
                 "\r{}",
-                textos::tf("rp_sector", &[&(t.sector), &(done), &(total), &(pct)])
+                catalog::tf("rp_sector", &[&(t.sector), &(done), &(total), &(pct)])
             );
         }
     }

@@ -30,7 +30,7 @@
 
 use std::fmt;
 
-use crate::textos;
+use crate::catalog;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Flag {
@@ -166,11 +166,11 @@ pub enum ParseError {
 impl fmt::Display for ParseError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            ParseError::LineTooLong => write!(f, "{}", textos::t("log_err_line_long")),
-            ParseError::InvalidSector => write!(f, "{}", textos::t("log_err_sector")),
-            ParseError::InvalidFlag => write!(f, "{}", textos::t("log_err_flag")),
-            ParseError::InvalidRun => write!(f, "{}", textos::t("log_err_run")),
-            ParseError::MissingRun => write!(f, "{}", textos::t("log_err_missing_run")),
+            ParseError::LineTooLong => write!(f, "{}", catalog::t("log_err_line_long")),
+            ParseError::InvalidSector => write!(f, "{}", catalog::t("log_err_sector")),
+            ParseError::InvalidFlag => write!(f, "{}", catalog::t("log_err_flag")),
+            ParseError::InvalidRun => write!(f, "{}", catalog::t("log_err_run")),
+            ParseError::MissingRun => write!(f, "{}", catalog::t("log_err_missing_run")),
         }
     }
 }

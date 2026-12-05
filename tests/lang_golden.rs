@@ -1,6 +1,6 @@
 //! T21 (spec 006): regresión de idioma a nivel de proceso.
 //!
-//! El catálogo (`textos`) ya se prueba unidad por unidad; aquí se prueba el
+//! El catálogo (`catalog`) ya se prueba unidad por unidad; aquí se prueba el
 //! binario real: los tres caminos del idioma (sin LANG ⇒ inglés, locale
 //! es ⇒ español, `--lang en` sobre locale es ⇒ inglés) y el golden de spec
 //! 003 LLEVADO al contraste bilingüe: los artefactos que escribe una pasada
@@ -9,7 +9,7 @@
 //! excepción es la estampa `Created=<asctime>` del log: es hora local de
 //! reloj murano, no gramática, y se enmascara con OK de la spec.
 //!
-//! Se usa `CARGO_BIN_EXE_regrow` porque `textos::init_env`/`set_override`
+//! Se usa `CARGO_BIN_EXE_regrow` porque `catalog::init_env`/`set_override`
 //! son `OnceLock` a nivel de proceso: dentro de un mismo binario de tests
 //! no se puede cambiar de idioma sin contaminar los fixtures en inglés.
 

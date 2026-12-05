@@ -12,7 +12,7 @@ use std::io;
 use std::path::Path;
 
 use crate::engine::{EngineStats, RunMode};
-use crate::textos;
+use crate::catalog;
 
 /// Estado serializable de una pasada en curso (o interrumpida).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -111,22 +111,22 @@ impl Checkpoint {
             }
             let (k, v) = match line.split_once('=') {
                 Some(p) => p,
-                None => return Err(io::Error::other(textos::t("st_bad_checkpoint"))),
+                None => return Err(io::Error::other(catalog::t("st_bad_checkpoint"))),
             };
             match k {
-                "mode" => mode = Some(parse_mode(v).ok_or_else(|| io::Error::other(textos::t("st_bad_mode")))?),
+                "mode" => mode = Some(parse_mode(v).ok_or_else(|| io::Error::other(catalog::t("st_bad_mode")))?),
                 _ => {
                     let n = v
                         .parse::<u64>()
-                        .map_err(|_| io::Error::other(textos::t("st_bad_checkpoint")))?;
+                        .map_err(|_| io::Error::other(catalog::t("st_bad_checkpoint")))?;
                     kv.insert(k.to_string(), n);
                 }
             }
         }
         let get = |k: &str| -> io::Result<u64> {
-            kv.get(k).copied().ok_or_else(|| io::Error::other(crate::textos::tf("st_missing_field", &[&(k)])))
+            kv.get(k).copied().ok_or_else(|| io::Error::other(crate::catalog::tf("st_missing_field", &[&(k)])))
         };
-        let mode = mode.ok_or_else(|| io::Error::other(textos::tf("st_missing_field", &[&"mode"])))?;
+        let mode = mode.ok_or_else(|| io::Error::other(catalog::tf("st_missing_field", &[&"mode"])))?;
         Ok(Checkpoint {
             mode,
             unit: get("unit")? as u32,
@@ -258,7 +258,7 @@ impl RangePlan {
 
     pub fn load(path: &Path) -> io::Result<RangePlan> {
         let text = fs::read_to_string(path)?;
-        let bad = || io::Error::other(textos::t("st_ranges_bad"));
+        let bad = || io::Error::other(catalog::t("st_ranges_bad"));
         let num = |s: &str| s.parse::<u32>().map_err(|_| bad());
         let mut mode: Option<RunMode> = None;
         let mut unit: Option<u32> = None;
@@ -274,7 +274,7 @@ impl RangePlan {
             if let Some((k, v)) = line.split_once('=') {
                 match k {
                     "mode" => {
-                        mode = Some(parse_mode(v).ok_or_else(|| io::Error::other(textos::t("st_bad_mode")))?);
+                        mode = Some(parse_mode(v).ok_or_else(|| io::Error::other(catalog::t("st_bad_mode")))?);
                     }
                     "unit" => unit = Some(num(v)?),
                     "window" => {
@@ -290,13 +290,13 @@ impl RangePlan {
                 ranges.push((num(a)?, num(b)?));
             }
         }
-        let mode = mode.ok_or_else(|| io::Error::other(textos::tf("st_missing_field", &[&"mode"])))?;
-        let unit = unit.ok_or_else(|| io::Error::other(textos::tf("st_missing_field", &[&"unit"])))?;
-        let (window_start, window_end) = window.ok_or_else(|| io::Error::other(textos::tf("st_missing_field", &[&"window"])))?;
+        let mode = mode.ok_or_else(|| io::Error::other(catalog::tf("st_missing_field", &[&"mode"])))?;
+        let unit = unit.ok_or_else(|| io::Error::other(catalog::tf("st_missing_field", &[&"unit"])))?;
+        let (window_start, window_end) = window.ok_or_else(|| io::Error::other(catalog::tf("st_missing_field", &[&"window"])))?;
         if ranges.iter().any(|&(a, b)| a >= b)
             || ranges.windows(2).any(|w| w[0].1 > w[1].0 || w[0].1 > w[1].1)
         {
-            return Err(io::Error::other(textos::t("st_ranges_corrupt")));
+            return Err(io::Error::other(catalog::t("st_ranges_corrupt")));
         }
         Ok(RangePlan {
             mode,
@@ -345,7 +345,7 @@ pub fn resume_plan(cp: &Checkpoint, mode: RunMode, total_sectors: u64) -> Option
 
 /// Una línea legible del estado interrumpido (menú y panel de estadísticas).
 pub fn resume_note(cp: &Checkpoint) -> String {
-    crate::textos::tf("resume_note", &[&(crate::mode_word(cp.mode)), &(cp.stats.scanned), &(cp.last_sector.saturating_add(1)), &(cp.start), &(cp.end)])
+    crate::catalog::tf("resume_note", &[&(crate::mode_word(cp.mode)), &(cp.stats.scanned), &(cp.last_sector.saturating_add(1)), &(cp.start), &(cp.end)])
 }
 
 /// Checkpoint pendiente de una unidad. `Ok(None)` si no hay archivo o el

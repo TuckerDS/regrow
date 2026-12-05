@@ -13,7 +13,7 @@ use crate::fsops::{
 };
 use crate::mapfile::{MapEntry, MapFile, MapStatus};
 use crate::source::{FileImage, SectorSource};
-use crate::textos;
+use crate::catalog;
 
 pub(crate) mod namer;
 
@@ -26,7 +26,7 @@ pub fn cli_recover(args: &[String]) -> ExitCode {
         Err(e) => return rec_err(format!("error: {e}")),
     };
     if !a.image.is_file() {
-        return rec_err(textos::tf("rec_no_image", &[&(a.image.display())]));
+        return rec_err(catalog::tf("rec_no_image", &[&(a.image.display())]));
     }
     if let Err(e) = guard_out(&a.out, &a.image, &a.map) {
         return rec_err(e);
@@ -83,7 +83,7 @@ fn extract_run(ctx: &RunCtx, interrupt: &dyn Fn() -> bool) -> ExitCode {
     };
     let mut src = match FileImage::open_ro(ctx.img) {
         Ok(s) => Box::new(s) as Box<dyn SectorSource>,
-        Err(e) => return rec_err(textos::tf("rec_open_err", &[&(ctx.img.display()), &(e)])),
+        Err(e) => return rec_err(catalog::tf("rec_open_err", &[&(ctx.img.display()), &(e)])),
     };
     let base = match ctx.partition {
         Some(n) => match partition_base(&mut *src, n) {
@@ -108,7 +108,7 @@ fn extract_run(ctx: &RunCtx, interrupt: &dyn Fn() -> bool) -> ExitCode {
             };
             let ovs = entry_overlap(&w, &layout, &map);
             if let Err(e) = fs::create_dir_all(ctx.out) {
-                return rec_err(textos::tf("rec_cant_out", &[&(ctx.out.display()), &(e)]));
+                return rec_err(catalog::tf("rec_cant_out", &[&(ctx.out.display()), &(e)]));
             }
             let a = match extract_guided(&mut view, &map, &w, &ovs, ctx.out, &mut objs, interrupt) {
                 Ok(a) => a,
@@ -125,7 +125,7 @@ fn extract_run(ctx: &RunCtx, interrupt: &dyn Fn() -> bool) -> ExitCode {
                     Err(e) => return rec_err(e),
                 };
                 if let Err(e) = fs::create_dir_all(ctx.out) {
-                    return rec_err(textos::tf("rec_cant_out", &[&(ctx.out.display()), &(e)]));
+                    return rec_err(catalog::tf("rec_cant_out", &[&(ctx.out.display()), &(e)]));
                 }
                 let a = match extract_fat(&mut view, &map, &w, ctx.out, &mut objs, interrupt) {
                     Ok(a) => a,
@@ -139,9 +139,9 @@ fn extract_run(ctx: &RunCtx, interrupt: &dyn Fn() -> bool) -> ExitCode {
             }
             Err(fat_err) => {
                 if ctx.carve == crate::carve::CarveMode::Off {
-                    return rec_err(textos::tf("rec_no_fs", &[&(ntfs_err), &(fat_err)]));
+                    return rec_err(catalog::tf("rec_no_fs", &[&(ntfs_err), &(fat_err)]));
                 }
-                eprintln_safe!("{}", textos::tf("rec_degrade", &[&(ntfs_err), &(fat_err)]));
+                eprintln_safe!("{}", catalog::tf("rec_degrade", &[&(ntfs_err), &(fat_err)]));
                 sin_fs = true;
                 false
             }
@@ -158,15 +158,15 @@ fn extract_run(ctx: &RunCtx, interrupt: &dyn Fn() -> bool) -> ExitCode {
                 let text = match fs::read_to_string(p) {
                     Ok(t) => t,
                     Err(e) => {
-                        return rec_err(textos::tf("rec_sigs_read", &[&(p.display()), &(e)]))
+                        return rec_err(catalog::tf("rec_sigs_read", &[&(p.display()), &(e)]))
                     }
                 };
                 let (s, warns) = crate::carve::parse_sigs(&text);
                 for w in warns {
-                    eprintln_safe!("{}", textos::tf("rec_bad_sig", &[&(w)]));
+                    eprintln_safe!("{}", catalog::tf("rec_bad_sig", &[&(w)]));
                 }
                 if s.is_empty() {
-                    eprintln_safe!("{}", textos::t("rec_no_sigs"));
+                    eprintln_safe!("{}", catalog::t("rec_no_sigs"));
                 }
                 s
             }
@@ -191,7 +191,7 @@ fn extract_run(ctx: &RunCtx, interrupt: &dyn Fn() -> bool) -> ExitCode {
         let _ = d.sync_all();
     }
     if aborted {
-        eprintln_safe!("{}", textos::t("rec_clean"));
+        eprintln_safe!("{}", catalog::t("rec_clean"));
     }
     ExitCode::SUCCESS
 }
@@ -228,7 +228,7 @@ fn extract_guided(
             continue; // la raíz es --out mismo
         }
         if e.is_directory {
-            fs::create_dir_all(out.join(&rel)).map_err(|er| textos::tf("rec_cant_create", &[&(rel), &(er)]))?;
+            fs::create_dir_all(out.join(&rel)).map_err(|er| catalog::tf("rec_cant_create", &[&(rel), &(er)]))?;
             dirs += 1;
             continue;
         }
@@ -328,9 +328,9 @@ fn extract_guided(
             ..Default::default()
         });
     }
-    println_safe!("{}", textos::tf("rec_inv_ntfs", &[&(w.entries.len()), &(dirs), &(extraidos), &(completos), &(gaps), &(pospuestos)]));
+    println_safe!("{}", catalog::tf("rec_inv_ntfs", &[&(w.entries.len()), &(dirs), &(extraidos), &(completos), &(gaps), &(pospuestos)]));
     if w.truncated {
-        eprintln_safe!("{}", textos::tf("rec_truncated", &[&(w.entries.len())]));
+        eprintln_safe!("{}", catalog::tf("rec_truncated", &[&(w.entries.len())]));
     }
     Ok(aborted)
 }
@@ -378,7 +378,7 @@ fn materialize(
                             let need = (size - off).min(blen).div_ceil(512);
                             let mut buf = vec![0u8; (need as usize) * 512];
                             src.read_chunk(cstart, need as usize, &mut buf)
-                                .map_err(|er| textos::tf("rec_sector_read", &[&(cstart), &(er)]))?;
+                                .map_err(|er| catalog::tf("rec_sector_read", &[&(cstart), &(er)]))?;
                             let take = ((size - off).min(blen)) as usize;
                             bytes[off as usize..off as usize + take].copy_from_slice(&buf[..take]);
                         }
@@ -425,7 +425,7 @@ fn extract_fat(
             continue; // la raíz es --out mismo
         }
         if e.is_directory {
-            fs::create_dir_all(out.join(&rel)).map_err(|er| textos::tf("rec_cant_create", &[&(rel), &(er)]))?;
+            fs::create_dir_all(out.join(&rel)).map_err(|er| catalog::tf("rec_cant_create", &[&(rel), &(er)]))?;
             dirs += 1;
             continue;
         }
@@ -509,9 +509,9 @@ fn extract_fat(
             ..Default::default()
         });
     }
-    println_safe!("{}", textos::tf("rec_inv_fat32", &[&(w.entries.len()), &(dirs), &(extraidos), &(completos), &(gaps), &(pospuestos), &(w.chain_warnings)]));
+    println_safe!("{}", catalog::tf("rec_inv_fat32", &[&(w.entries.len()), &(dirs), &(extraidos), &(completos), &(gaps), &(pospuestos), &(w.chain_warnings)]));
     if w.truncated {
-        eprintln_safe!("{}", textos::tf("rec_truncated", &[&(w.entries.len())]));
+        eprintln_safe!("{}", catalog::tf("rec_truncated", &[&(w.entries.len())]));
     }
     Ok(aborted)
 }
@@ -595,7 +595,7 @@ fn materialize_carve(
         if kind == "good" {
             let mut buf = vec![0u8; clen as usize * 512];
             src.read_chunk(cstart, clen as usize, &mut buf)
-                .map_err(|er| textos::tf("rec_sector_read", &[&(cstart), &(er)]))?;
+                .map_err(|er| catalog::tf("rec_sector_read", &[&(cstart), &(er)]))?;
             let s0 = (d0 as i64 - base) as usize;
             bytes[d0 as usize..d1 as usize].copy_from_slice(&buf[s0..s0 + (d1 - d0) as usize]);
         }
@@ -644,7 +644,7 @@ fn extract_carved(
     if ranges.is_empty() {
         return Ok(());
     }
-    fs::create_dir_all(out).map_err(|e| textos::tf("rec_cant_out", &[&(out.display()), &(e)]))?;
+    fs::create_dir_all(out).map_err(|e| catalog::tf("rec_cant_out", &[&(out.display()), &(e)]))?;
     let auto = crate::carve::SigAutomaton::from_sigs(sigs);
     // Fase 1: escaneo y resolución por rango (las lecturas van por mutex
     // para que varios jobs compartan una fuente; el orden final es por
@@ -656,7 +656,7 @@ fn extract_carved(
         for &(rs, rl) in ranges {
             if rs >= map.sector_count || rl == 0 {
                 avisos += 1;
-                eprintln_safe!("{}", textos::tf("rec_range_out", &[&(rs), &(rs.saturating_add(rl))]));
+                eprintln_safe!("{}", catalog::tf("rec_range_out", &[&(rs), &(rs.saturating_add(rl))]));
                 continue;
             }
             let from = rs.saturating_mul(512);
@@ -677,7 +677,7 @@ fn extract_carved(
                 Ok(hits) => tallados.extend(crate::carve::resolve_objects(sigs, &hits, to)),
                 Err(e) => {
                     avisos += 1;
-                    eprintln_safe!("{}", textos::tf("rec_range_unscan", &[&(rs), &(rs + rl), &(e)]));
+                    eprintln_safe!("{}", catalog::tf("rec_range_unscan", &[&(rs), &(rs + rl), &(e)]));
                 }
             }
         }
@@ -801,7 +801,7 @@ fn extract_carved(
         let id = stable_id(regla, &rel.to_lowercase(), obj.start);
         let cand = out.join(&rel);
         if let Some(par) = cand.parent() {
-            fs::create_dir_all(par).map_err(|er| textos::tf("rec_cant_create", &[&(par.display()), &(er)]))?;
+            fs::create_dir_all(par).map_err(|er| catalog::tf("rec_cant_create", &[&(par.display()), &(er)]))?;
         }
         write_atomic(&cand, &bytes)?;
         if let Some((_, oi)) = best {
@@ -827,7 +827,7 @@ fn extract_carved(
             completos += 1;
         }
     }
-    println_safe!("{}", textos::tf("rec_carve_done", &[&(ok), &(completos), &(avisos)]));
+    println_safe!("{}", catalog::tf("rec_carve_done", &[&(ok), &(completos), &(avisos)]));
     Ok(())
 }
 
@@ -1035,9 +1035,9 @@ fn dfxml_recover(img_label: &str, objs: &[ObjRecord]) -> String {
 
 /// Escritura atómica: tmp en el mismo directorio + fsync + rename.
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    let parent = path.parent().ok_or(textos::t("rec_no_parent"))?;
-    fs::create_dir_all(parent).map_err(|e| textos::tf("rec_cant_create", &[&(parent.display()), &(e)]))?;
-    let name = path.file_name().ok_or(textos::t("rec_no_name"))?;
+    let parent = path.parent().ok_or(catalog::t("rec_no_parent"))?;
+    fs::create_dir_all(parent).map_err(|e| catalog::tf("rec_cant_create", &[&(parent.display()), &(e)]))?;
+    let name = path.file_name().ok_or(catalog::t("rec_no_name"))?;
     let tmp = parent.join(format!(".tmp-{}-{}", std::process::id(), name.to_string_lossy()));
     let res = (|| -> std::io::Result<()> {
         let mut f = fs::File::create(&tmp)?;
@@ -1047,11 +1047,11 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     })();
     if let Err(e) = res {
         let _ = fs::remove_file(&tmp);
-        return Err(textos::tf("rec_cant_write", &[&(path.display()), &(e)]));
+        return Err(catalog::tf("rec_cant_write", &[&(path.display()), &(e)]));
     }
     fs::rename(&tmp, path).map_err(|e| {
         let _ = fs::remove_file(&tmp);
-        textos::tf("rec_cant_publish", &[&(path.display()), &(e)])
+        catalog::tf("rec_cant_publish", &[&(path.display()), &(e)])
     })
 }
 
@@ -1060,13 +1060,13 @@ fn deny_source(p: &Path, img: &Path, mp: &Path) -> Result<(), String> {
     let canon = |x: &Path| x.canonicalize().unwrap_or_else(|_| x.to_path_buf());
     let (pc, i, m) = (canon(p), canon(img), canon(mp));
     if pc == i {
-        return Err(textos::tf("rec_report_image", &[&(p.display())]));
+        return Err(catalog::tf("rec_report_image", &[&(p.display())]));
     }
     if pc == m {
-        return Err(textos::tf("rec_report_map", &[&(p.display())]));
+        return Err(catalog::tf("rec_report_map", &[&(p.display())]));
     }
     if p.is_dir() {
-        return Err(textos::tf("rec_report_path", &[&(p.display())]));
+        return Err(catalog::tf("rec_report_path", &[&(p.display())]));
     }
     Ok(())
 }
@@ -1075,7 +1075,7 @@ fn deny_source(p: &Path, img: &Path, mp: &Path) -> Result<(), String> {
 /// existente ni estar vacío.
 fn guard_out(out: &Path, img: &Path, mp: &Path) -> Result<(), String> {
     if out.exists() && !out.is_dir() {
-        return Err(textos::tf("rec_out_file", &[&(out.display())]));
+        return Err(catalog::tf("rec_out_file", &[&(out.display())]));
     }
     let canon = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
     let (o, i, m) = (canon(out), canon(img), canon(mp));
@@ -1122,7 +1122,7 @@ fn parse_recover_args(rest: &[String]) -> Result<RecoverArgs, String> {
                 i += 1;
                 Ok(rest[i].clone())
             } else {
-                Err(textos::tf("rec_missing_value", &[&(name)]))
+                Err(catalog::tf("rec_missing_value", &[&(name)]))
             }
         };
         match flag {
@@ -1130,29 +1130,29 @@ fn parse_recover_args(rest: &[String]) -> Result<RecoverArgs, String> {
             "--out" => out = Some(PathBuf::from(next("--out")?)),
             "--manifest" => manifest = Some(PathBuf::from(next("--manifest")?)),
             "--dfxml" => dfxml = Some(PathBuf::from(next("--dfxml")?)),
-            "--partition" => partition = Some(next("--partition")?.parse().map_err(|_| textos::t("rec_need_partition"))?),
-            "--max-entries" => max_entries = next("--max-entries")?.parse().map_err(|_| textos::t("rec_need_max_entries"))?,
+            "--partition" => partition = Some(next("--partition")?.parse().map_err(|_| catalog::t("rec_need_partition"))?),
+            "--max-entries" => max_entries = next("--max-entries")?.parse().map_err(|_| catalog::t("rec_need_max_entries"))?,
             "--carve" => {
                 let v = next("--carve")?;
                 carve = crate::carve::CarveMode::parse(&v)
-                    .ok_or_else(|| textos::tf("rec_carve_bad", &[&(v)]))?;
+                    .ok_or_else(|| catalog::tf("rec_carve_bad", &[&(v)]))?;
             }
             "--sigs" => sigs = Some(PathBuf::from(next("--sigs")?)),
             "--jobs" => {
                 let v = next("--jobs")?;
-                jobs = v.parse().map_err(|_| textos::tf("rec_jobs_bad", &[&(v)]))?;
+                jobs = v.parse().map_err(|_| catalog::tf("rec_jobs_bad", &[&(v)]))?;
                 if !(1..=8).contains(&jobs) {
-                    return Err(textos::tf("rec_jobs_range", &[&(jobs)]));
+                    return Err(catalog::tf("rec_jobs_range", &[&(jobs)]));
                 }
             }
             "--where" => {
                 let v = next("--where")?;
                 region.extend(parse_region(&v)?);
             }
-            _ if flag.starts_with('-') => return Err(textos::tf("rec_bad_flag", &[&(flag)])),
+            _ if flag.starts_with('-') => return Err(catalog::tf("rec_bad_flag", &[&(flag)])),
             _ => {
                 if image.is_some() {
-                    return Err(textos::tf("rec_extra_arg", &[&(flag)]));
+                    return Err(catalog::tf("rec_extra_arg", &[&(flag)]));
                 }
                 image = Some(PathBuf::from(flag));
             }
@@ -1160,9 +1160,9 @@ fn parse_recover_args(rest: &[String]) -> Result<RecoverArgs, String> {
         i += 1;
     }
     Ok(RecoverArgs {
-        image: image.ok_or(textos::t("rec_need_image"))?,
-        map: map.ok_or(textos::t("rec_need_map"))?,
-        out: out.ok_or(textos::t("rec_need_out_dir"))?,
+        image: image.ok_or(catalog::t("rec_need_image"))?,
+        map: map.ok_or(catalog::t("rec_need_map"))?,
+        out: out.ok_or(catalog::t("rec_need_out_dir"))?,
         manifest,
         dfxml,
         partition,
@@ -1183,14 +1183,14 @@ fn parse_region(s: &str) -> Result<Vec<(u64, u64)>, String> {
         let part = part.trim();
         let (a, b) = match part.split_once('-') {
             Some((a, b)) => (a, b),
-            None => return Err(textos::tf("rec_where_bad", &[&(part)])),
+            None => return Err(catalog::tf("rec_where_bad", &[&(part)])),
         };
         let (a, b): (u64, u64) = match (a.trim().parse(), b.trim().parse()) {
             (Ok(a), Ok(b)) => (a, b),
-            _ => return Err(textos::tf("rec_where_num", &[&(part)])),
+            _ => return Err(catalog::tf("rec_where_num", &[&(part)])),
         };
         if a > b {
-            return Err(textos::tf("rec_where_inverted", &[&(part)]));
+            return Err(catalog::tf("rec_where_inverted", &[&(part)]));
         }
         out.push((a, b - a + 1));
     }
@@ -1198,7 +1198,7 @@ fn parse_region(s: &str) -> Result<Vec<(u64, u64)>, String> {
 }
 
 fn usage_recover() -> ExitCode {
-    eprintln_safe!("{}", textos::t("rec_usage"));
+    eprintln_safe!("{}", catalog::t("rec_usage"));
     ExitCode::from(2)
 }
 

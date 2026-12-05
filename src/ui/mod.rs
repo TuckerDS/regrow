@@ -68,7 +68,7 @@ pub fn menu_entry(o: &crate::CommonOpts) -> ExitCode {
     });
     if !terminal_capable(stdin_tty, stdout_tty, term.as_deref(), size) {
         // aviso de una línea y semántica 0.7.0 (RF-2 / RNF-4)
-        println_safe!("{}", crate::textos::t("degrade_notice"));
+        println_safe!("{}", crate::catalog::t("degrade_notice"));
         return crate::menucore::render_text::run(o);
     }
     let _guard = guard::TermGuard::enter();

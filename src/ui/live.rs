@@ -69,7 +69,7 @@ pub(crate) fn bajar_a_plano_hot() {
     PLAIN.store(true, Ordering::SeqCst);
     DEGRADED.store(true, Ordering::SeqCst);
     if !DEGRADE_SHOWN.swap(true, Ordering::SeqCst) {
-        let _ = writeln!(io::stdout(), "{}", crate::textos::t("degrade_notice"));
+        let _ = writeln!(io::stdout(), "{}", crate::catalog::t("degrade_notice"));
     }
 }
 

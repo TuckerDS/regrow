@@ -28,7 +28,7 @@ use std::time::Instant;
 use crate::mapfile::{MapFile, MapStatus};
 use crate::rescue::ImageBackup;
 use crate::source::{FileImage, SectorSource, SECTOR_SIZE};
-use crate::textos;
+use crate::catalog;
 
 pub const FILL_SAVE_EVERY_OPS: usize = 256;
 
@@ -217,7 +217,7 @@ pub fn run_fill(
             map.save(map_path)?;
             return Err(io::Error::new(
                 io::ErrorKind::Interrupted,
-                textos::t("fill_interrupted"),
+                catalog::t("fill_interrupted"),
             ));
         }
         *ops += 1;
@@ -277,7 +277,7 @@ pub fn run_fill(
                     Err(ChunkErr::Donor(e)) => {
                         // El donante no lee este bloque: queda pendiente.
                         donor_errors += n as u64;
-                        eprintln_safe!("{}", crate::textos::tf("fill_donor_unreadable", &[&(pos), &(e)]));
+                        eprintln_safe!("{}", crate::catalog::tf("fill_donor_unreadable", &[&(pos), &(e)]));
                     }
                     Err(ChunkErr::Fatal(e)) => {
                         // Respaldo o escritura fallida: abortar con el mapa
