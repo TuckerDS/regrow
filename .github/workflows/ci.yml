@@ -45,3 +45,29 @@ jobs:
         env:
           RUST_BACKTRACE: full
         run: cargo test ${{ matrix.extra }} -- --test-threads=1 --nocapture
+
+  # El libro de docs es parte de la superficie pública (RF-4/RF-6): un enlace
+  # intra-doc roto o un doc-test roto rompen la rama igual que un test.
+  docs:
+    name: docs · ${{ matrix.label }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [viva, campo]
+        include:
+          - variant: viva
+            label: interfaz viva (default)
+            extra: ''
+          - variant: campo
+            label: build de campo (sin interfaz)
+            extra: '--no-default-features'
+    env:
+      RUSTDOCFLAGS: --deny rustdoc::broken_intra_doc_links
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Libro de docs sin enlaces rotos
+        run: cargo doc --no-deps ${{ matrix.extra }}
+      - name: Doc-tests
+        run: cargo test --doc ${{ matrix.extra }}
