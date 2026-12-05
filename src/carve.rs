@@ -1,6 +1,8 @@
 //! Tallado «carving-lite»: gramática y archivo de firmas.
 //! Un registro por línea:
-//!   nombre cabecera_hex[@offset] [pie_hex[@offset]] [max=SIZE] [align=N]
+//! ```text
+//! nombre cabecera_hex[@offset] [pie_hex[@offset]] [max=SIZE] [align=N]
+//! ```
 //! `|` = alternativas de cabecera (o de pie). Registro mal formado ⇒ aviso,
 //! se ignora: un archivo de firmas nunca aborta una recuperación (RF-4).
 
