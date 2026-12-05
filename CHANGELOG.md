@@ -33,6 +33,10 @@ y el versionado sigue [Semantic Versioning](https://semver.org/lang/es/).
   rango nuevo de verdad: dejar la respuesta vacía retoma exactamente donde
   quedó la pasada, y teclear un número lo cambia. Antes el menú volvía al
   lanzamiento con el rango viejo sin preguntar nada.
+- En `fs status`, una entrada MBR cuyo rango no cabe en el dominio se marca
+  «fuera del disco» en vez de presentarse como una fila más; cuando ninguna
+  entrada cabe, el informe lo declara explícitamente: eso se lee como basura
+  residual del sector 0, no como una tabla de particiones.
 
 ## [0.8.1] - 2026-12-04
 

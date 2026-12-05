@@ -2088,12 +2088,34 @@ pub fn fs_report_lines(
     }
     if !gpt_shown {
         if let Some(m) = &mbr {
+            let dominio = src.sector_count();
             let vivos: Vec<&MbrEntry> = m.entries.iter().filter(|e| e.sectors > 0 && e.kind != 0).collect();
             if m.is_gpt_protective() {
                 out.push(textos::t("fs_mbr_protector"));
             }
+            // T45: sobre basura el sector 0 lista entradas con LBAs absurdos
+            // que se leen como una tabla real. Aritmética en u64 (un LBA +
+            // tamaño pueden pasar de u32) y cada entrada fuera del dominio se
+            // marca como lo que es: un descarte honesto, no una fila más.
+            let mut todas_fuera = !vivos.is_empty();
             for (i, e) in vivos.iter().enumerate() {
-                out.push(textos::tf("fs_mbr_row", &[&(i + 1), &format!("{:#04X}", e.kind), &(e.start_lba), &(e.start_lba + e.sectors - 1), &(if e.bootable { "arrancable" } else { "" })]));
+                let ini = e.start_lba;
+                let fin = ini + e.sectors - 1;
+                let fuera = ini >= dominio || fin >= dominio;
+                if !fuera {
+                    todas_fuera = false;
+                }
+                let mut marca = if e.bootable { "arrancable".to_string() } else { String::new() };
+                if fuera {
+                    if !marca.is_empty() {
+                        marca.push(' ');
+                    }
+                    marca.push_str(&textos::t("fs_mbr_beyond"));
+                }
+                out.push(textos::tf("fs_mbr_row", &[&(i + 1), &format!("{:#04X}", e.kind), &ini, &fin, &marca]));
+            }
+            if todas_fuera {
+                out.push(textos::t("fs_mbr_all_beyond"));
             }
             if let Some(n) = partition {
                 match m.entries.get(n.wrapping_sub(1)) {
@@ -2888,6 +2910,26 @@ pub(crate) mod tests {
         s[48..50].copy_from_slice(&1u16.to_le_bytes());
         s[50..52].copy_from_slice(&6u16.to_le_bytes());
         s
+    }
+
+    #[test]
+    fn fs_status_marca_las_entradas_mbr_que_no_caben_en_el_disco() {
+        // T45: sobre basura el sector 0 lista entradas con LBAs absurdos que
+        // se leen como una tabla real. Fuera del dominio se declaran como lo
+        // que son, y la tabla entera se lee honestamente.
+        let mut s = sector0_blank();
+        s[446 + 4] = 0x07; // tipo NTFS/FAT
+        s[446 + 8..446 + 12].copy_from_slice(&2_000_000_000u32.to_le_bytes());
+        s[446 + 12..446 + 16].copy_from_slice(&1_500_000_000u32.to_le_bytes());
+        let mut src = ImgSrc { data: s };
+        let l = match fs_report_lines("basura", &mut src, None, None) {
+            Ok(v) => v,
+            Err((v, _)) => v, // el arranque puede fallar después de decir lo dicho
+        };
+        assert!(l.iter().any(|x| x.contains("beyond the disk")), "{l:?}");
+        assert!(l.iter().any(|x| x.contains("leftover garbage")), "{l:?}");
+        // y el LBA absurdo sale con su aritmética completa, sin envoltorios
+        assert!(l.iter().any(|x| x.contains("2000000000..3499999999")), "{l:?}");
     }
 
     #[test]
