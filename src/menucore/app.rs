@@ -71,15 +71,15 @@ impl Action {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Group {
-    Pasadas,
-    Rescate,
-    Forense,
-    Mapas,
-    Medio,
+    Runs,
+    Rescue,
+    Forensics,
+    Maps,
+    Media,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum MapasItem {
+pub enum MapsItem {
     Stats,
     Diff,
     Export,
@@ -98,10 +98,10 @@ pub enum SmartItem {
 /// modos del motor: jamás escriben datos).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum SelftestKind {
-    Corto,
-    Largo,
+    Short,
+    Long,
     Conveyance,
-    Abortar,
+    Abort,
 }
 
 /// Modo de recuperación elegido en el panel FORENSE · recover. Decide hasta
@@ -109,35 +109,35 @@ pub enum SelftestKind {
 /// renombra, mueve o borra nada sobre el medio (RESCUE.md).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum RecoverMode {
-    Metadatos, // metadatos guiados (default)
+    Metadata, // metadatos guiados (default)
     Carving,   // tallado por firmas
-    Ambos,     // metadatos + carving de relleno
+    Both,     // metadatos + carving de relleno
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Screen {
-    Objetivo,
+    Target,
     HomeSimple,
     HomeExpert,
     Group(Group),
     Launch(Action),
     Run,
     Pause,
-    Ajuste,
+    Tuning,
     /// Pantalla intermedia de un campo del panel AJUSTE (T29): menú de
     /// opciones para valores cerrados, entrada inline para valores libres.
-    AjusteCampo(u8),
-    Estado,
+    TuningField(u8),
+    Status,
     DriveMap,
-    Reanudar,
-    Islotes,
-    IslotesVentana,
+    Resume,
+    Islands,
+    IslandsWindow,
     ViewerFs,
-    ViewerMaps(MapasItem),
+    ViewerMaps(MapsItem),
     ViewerSmart(SmartItem),
     /// Resumen al terminar una pasada: sin pendientes lleva al menú; con
     /// pendientes abre ISLOTES (M17).
-    Cierre { pendientes: bool },
+    Closure { pending: bool },
 }
 
 /// Tecla normalizada por el renderer (ratón y teclado llegan aquí igual).
@@ -346,7 +346,7 @@ impl AppState {
     /// Toda sesión: primero OBJETIVO, y el menú siempre abre en SIMPLE.
     pub fn nuevo(objetivos: Vec<MediaInfo>, pendientes: Vec<Pendiente>) -> Self {
         AppState {
-            screen: Screen::Objetivo,
+            screen: Screen::Target,
             modo: Modo::Simple,
             objetivos,
             objetivo: 0,
@@ -364,7 +364,7 @@ impl AppState {
             reanudar_unit: None,
             ejecutando: None,
             speed_seek: false,
-            recover_mode: RecoverMode::Metadatos,
+            recover_mode: RecoverMode::Metadata,
             aviso_bad: false,
             reprogramar_rango: false,
         }
@@ -459,7 +459,7 @@ impl AppState {
         // ISLOTES tiene que poder decir «no hay daño registrado» en lugar de
         // pedir un --map que nadie pidió.
         self.danos_registrados = Some(pendientes);
-        let s = Screen::Cierre { pendientes };
+        let s = Screen::Closure { pending: pendientes };
         self.screen = s;
         Transition::Ir(s)
     }
@@ -489,7 +489,7 @@ impl AppState {
                 None => None,
             },
             PostPasada::CambiarModo => {
-                let s = Screen::Group(Group::Pasadas);
+                let s = Screen::Group(Group::Runs);
                 if self.screen == s {
                     Some(Transition::Ir(s))
                 } else {
@@ -614,8 +614,8 @@ impl AppState {
     }
 
     pub fn next(&mut self, key: Key) -> Transition {        use Screen::{
-            Ajuste, AjusteCampo, Cierre, DriveMap, Estado, HomeExpert, HomeSimple, Islotes,
-            IslotesVentana, Launch, Objetivo, Pause, Reanudar, Run, ViewerFs, ViewerMaps,
+            Tuning, TuningField, Closure, DriveMap, Status, HomeExpert, HomeSimple, Islands,
+            IslandsWindow, Launch, Target, Pause, Resume, Run, ViewerFs, ViewerMaps,
             ViewerSmart,
         };
         // T41: la marca de tropiezo (aviso_bad) vive un solo tecleo; toda
@@ -630,8 +630,8 @@ impl AppState {
         if matches!(key, Key::Char('q') | Key::Char('Q')) {
             return Transition::Salir;
         }
-        if key == Key::Char('o') && self.screen != Objetivo {
-            return self.ir(Objetivo);
+        if key == Key::Char('o') && self.screen != Target {
+            return self.ir(Target);
         }
         if key == Key::Char('e') {
             match self.screen {
@@ -647,7 +647,7 @@ impl AppState {
             }
         }
         match self.screen {
-            Objetivo => match key {
+            Target => match key {
                 Key::Num(n) if n >= 1 && n <= self.objetivos.len() => {
                     self.objetivo = n - 1;
                     self.volver()
@@ -663,8 +663,8 @@ impl AppState {
                 Key::Num(1) => self.ir(Launch(Action::Repair)),
                 Key::Num(2) => self.ir(Launch(Action::Scan)),
                 Key::Num(3) => self.ir(Launch(Action::Regenerate)),
-                Key::Num(4) => self.ir(Estado),
-                Key::Num(5) => self.ir(Reanudar),
+                Key::Num(4) => self.ir(Status),
+                Key::Num(5) => self.ir(Resume),
                 Key::Num(9) => {
                     self.modo = Modo::Expert;
                     self.ir(HomeExpert)
@@ -674,13 +674,13 @@ impl AppState {
             },
             HomeExpert => match key {
                 Key::Esc => Transition::Salir, // T36: raíz ⇒ salida limpia
-                Key::Num(1) => self.ir(Screen::Group(Group::Pasadas)),
-                Key::Num(2) => self.ir(Screen::Group(Group::Rescate)),
-                Key::Num(3) => self.ir(Screen::Group(Group::Forense)),
-                Key::Num(4) => self.ir(Screen::Group(Group::Mapas)),
-                Key::Num(5) => self.ir(Screen::Group(Group::Medio)),
-                Key::Num(6) => self.ir(Ajuste),
-                Key::Num(7) => self.ir(Islotes),
+                Key::Num(1) => self.ir(Screen::Group(Group::Runs)),
+                Key::Num(2) => self.ir(Screen::Group(Group::Rescue)),
+                Key::Num(3) => self.ir(Screen::Group(Group::Forensics)),
+                Key::Num(4) => self.ir(Screen::Group(Group::Maps)),
+                Key::Num(5) => self.ir(Screen::Group(Group::Media)),
+                Key::Num(6) => self.ir(Tuning),
+                Key::Num(7) => self.ir(Islands),
                 Key::Num(9) => {
                     self.modo = Modo::Simple;
                     self.ir(HomeSimple)
@@ -691,26 +691,26 @@ impl AppState {
             Screen::Group(g) => match key {
                 Key::Esc => self.volver(),
                 Key::Num(n) => match (g, n) {
-                    (Group::Pasadas, 1) => self.ir(Launch(Action::Scan)),
-                    (Group::Pasadas, 2) => self.ir(Launch(Action::Repair)),
-                    (Group::Pasadas, 3) => self.ir(Launch(Action::Refresh)),
-                    (Group::Pasadas, 4) => self.ir(Launch(Action::Regenerate)),
-                    (Group::Pasadas, 5) => self.ir(Launch(Action::Prescan)),
-                    (Group::Pasadas, 6) => self.ir(Launch(Action::Speedtest)),
-                    (Group::Rescate, 1) => self.ir(Launch(Action::Rescue)),
-                    (Group::Rescate, 2) => self.ir(Launch(Action::Clone)),
-                    (Group::Forense, 1) => self.ir(ViewerFs),
-                    (Group::Forense, 2) => self.ir(Launch(Action::Recover)),
-                    (Group::Mapas, 1) => self.ir(ViewerMaps(MapasItem::Stats)),
-                    (Group::Mapas, 2) => self.ir(ViewerMaps(MapasItem::Diff)),
-                    (Group::Mapas, 3) => self.ir(ViewerMaps(MapasItem::Export)),
-                    (Group::Mapas, 4) => self.ir(ViewerMaps(MapasItem::Import)),
-                    (Group::Mapas, 5) => self.ir(ViewerMaps(MapasItem::Annotate)),
-                    (Group::Mapas, 6) => self.ir(ViewerMaps(MapasItem::Surfmap)),
-                    (Group::Medio, 1) => self.ir(ViewerSmart(SmartItem::Smart)),
-                    (Group::Medio, 2) => self.ir(ViewerSmart(SmartItem::Selftest)),
-                    (Group::Medio, 3) => self.ir(Launch(Action::Testwrite)),
-                    (Group::Medio, 4) => self.ir(Launch(Action::Sanitize)),
+                    (Group::Runs, 1) => self.ir(Launch(Action::Scan)),
+                    (Group::Runs, 2) => self.ir(Launch(Action::Repair)),
+                    (Group::Runs, 3) => self.ir(Launch(Action::Refresh)),
+                    (Group::Runs, 4) => self.ir(Launch(Action::Regenerate)),
+                    (Group::Runs, 5) => self.ir(Launch(Action::Prescan)),
+                    (Group::Runs, 6) => self.ir(Launch(Action::Speedtest)),
+                    (Group::Rescue, 1) => self.ir(Launch(Action::Rescue)),
+                    (Group::Rescue, 2) => self.ir(Launch(Action::Clone)),
+                    (Group::Forensics, 1) => self.ir(ViewerFs),
+                    (Group::Forensics, 2) => self.ir(Launch(Action::Recover)),
+                    (Group::Maps, 1) => self.ir(ViewerMaps(MapsItem::Stats)),
+                    (Group::Maps, 2) => self.ir(ViewerMaps(MapsItem::Diff)),
+                    (Group::Maps, 3) => self.ir(ViewerMaps(MapsItem::Export)),
+                    (Group::Maps, 4) => self.ir(ViewerMaps(MapsItem::Import)),
+                    (Group::Maps, 5) => self.ir(ViewerMaps(MapsItem::Annotate)),
+                    (Group::Maps, 6) => self.ir(ViewerMaps(MapsItem::Surfmap)),
+                    (Group::Media, 1) => self.ir(ViewerSmart(SmartItem::Smart)),
+                    (Group::Media, 2) => self.ir(ViewerSmart(SmartItem::Selftest)),
+                    (Group::Media, 3) => self.ir(Launch(Action::Testwrite)),
+                    (Group::Media, 4) => self.ir(Launch(Action::Sanitize)),
                     _ => self.invalida(key),
                 },
                 _ => self.invalida(key),
@@ -747,7 +747,7 @@ impl AppState {
                 // recover: m/c/a eligen hasta dónde llega el carving (el mismo
                 // --carve de la CLI); ninguna de ellas ejecuta por sí sola
                 Key::Char('m') if a == Action::Recover => {
-                    self.recover_mode = RecoverMode::Metadatos;
+                    self.recover_mode = RecoverMode::Metadata;
                     Transition::Nada
                 }
                 Key::Char('c') if a == Action::Recover => {
@@ -755,7 +755,7 @@ impl AppState {
                     Transition::Nada
                 }
                 Key::Char('a') if a == Action::Recover => {
-                    self.recover_mode = RecoverMode::Ambos;
+                    self.recover_mode = RecoverMode::Both;
                     Transition::Nada
                 }
                 // T41: en LAUNCH solo tienen papel Enter/Esc/o y las teclas de
@@ -782,49 +782,49 @@ impl AppState {
                     Some(a) => self.ir(Launch(a)), // cambiar rango, mantiene checkpoint
                     None => Transition::Nada,
                 },
-                Key::Num(4) => self.ir(Screen::Group(Group::Pasadas)), // cambiar modo de pasada
+                Key::Num(4) => self.ir(Screen::Group(Group::Runs)), // cambiar modo de pasada
                 Key::Num(5) => Transition::Salir, // checkpoint primero, siempre
                 _ => Transition::Nada,
             },
-            Ajuste => match key {
+            Tuning => match key {
                 Key::Esc => self.volver(),
                 // la edición de valores es del ajuste puro (set_bulk & Cía.),
                 // no de la navegación
                 _ => Transition::Nada,
             },
-            AjusteCampo(_) => match key {
+            TuningField(_) => match key {
                 // el subpanel devuelve SIEMPRE al panel AJUSTE; la aplicación
                 // de valores es del ajuste puro, no de la navegación (T29)
                 Key::Esc => self.volver(),
                 _ => Transition::Nada,
             },
-            Estado | DriveMap | IslotesVentana | ViewerFs | ViewerMaps(_) | ViewerSmart(_) => {
+            Status | DriveMap | IslandsWindow | ViewerFs | ViewerMaps(_) | ViewerSmart(_) => {
                 match key {
                     Key::Esc => self.volver(),
-                    _ if self.screen == IslotesVentana && key == Key::Enter => {
+                    _ if self.screen == IslandsWindow && key == Key::Enter => {
                         // El anuncio de la ventana derivada se CONFIRMA en el
                         // panel de LANZAMIENTO (flujo §1: ningún atajo salta ese
                         // panel, que es donde se ven las puertas reales).
                         self.ir(Screen::Launch(Action::Regenerate))
                     }
-                    _ if self.screen == ViewerMaps(MapasItem::Surfmap) && key == Key::Enter => {
+                    _ if self.screen == ViewerMaps(MapsItem::Surfmap) && key == Key::Enter => {
                         Transition::EjecutarLigero(Action::Surfmap)
                     }
                     // MEDIO · selftest: la letra manda un mandato smartctl
                     // (registro + iniciar/abortar); la pantalla es el resultado.
                     Key::Char(c) if self.screen == ViewerSmart(SmartItem::Selftest) => {
                         match c {
-                            'c' => Transition::EjecutarLigero(Action::Selftest(SelftestKind::Corto)),
-                            'l' => Transition::EjecutarLigero(Action::Selftest(SelftestKind::Largo)),
+                            'c' => Transition::EjecutarLigero(Action::Selftest(SelftestKind::Short)),
+                            'l' => Transition::EjecutarLigero(Action::Selftest(SelftestKind::Long)),
                             'v' => Transition::EjecutarLigero(Action::Selftest(SelftestKind::Conveyance)),
-                            'a' => Transition::EjecutarLigero(Action::Selftest(SelftestKind::Abortar)),
+                            'a' => Transition::EjecutarLigero(Action::Selftest(SelftestKind::Abort)),
                             _ => Transition::Nada,
                         }
                     }
                     _ => Transition::Nada,
                 }
             }
-            Reanudar => match key {
+            Resume => match key {
                 Key::Num(n) if n >= 1 && n <= self.pendientes.len() => {
                     self.reanudar_unit = Some(self.pendientes[n - 1].unit);
                     self.ir(Launch(Action::Reanudar))
@@ -832,7 +832,7 @@ impl AppState {
                 Key::Esc => self.volver(),
                 _ => self.invalida(key),
             },
-            Islotes => match key {
+            Islands => match key {
                 Key::Num(n) => {
                     // marcar/desmarcar es toggle; la pantalla no cambia. Con
                     // lista paginada la página salta a la fila marcada para
@@ -844,7 +844,7 @@ impl AppState {
                         self.invalida(key)
                     }
                 }
-                Key::Char('l') => self.ir(IslotesVentana),
+                Key::Char('l') => self.ir(IslandsWindow),
                 // T43: la lista cabida en pantalla se recorre con páginas
                 // honestas (se agotan en los extremos, jamás rodean).
                 Key::Char('n') => {
@@ -858,7 +858,7 @@ impl AppState {
                 Key::Esc => self.volver(),
                 _ => Transition::Nada,
             },
-            Cierre { pendientes } => match key {
+            Closure { pending: pendientes } => match key {
                 Key::Enter | Key::Esc => {
                     if pendientes {
                         // El cierre con pendientes abre ISLOTES SOBRE LA CASA: la
@@ -867,8 +867,8 @@ impl AppState {
                         // pila, Esc desde ISLOTES devuelve al mismo cierre y
                         // cierre↔islotes se persiguen sin salida al menú.
                         self.back = vec![home_of(self.modo)];
-                        self.screen = Islotes;
-                        Transition::Ir(Islotes)
+                        self.screen = Islands;
+                        Transition::Ir(Islands)
                     } else {
                         self.ejecutando = None;
                         self.ir(home_of(self.modo))
@@ -965,7 +965,7 @@ mod tests {
     #[test]
     fn entrada_objetivo_y_menu_simple_sin_recordar() {
         let mut a = app();
-        assert_eq!(a.screen, Screen::Objetivo, "toda sesión abre en OBJETIVO");
+        assert_eq!(a.screen, Screen::Target, "toda sesión abre en OBJETIVO");
         assert_eq!(a.modo, Modo::Simple, "el modo no se recuerda: simple");
         // `r` pide ruta explicita (desde el propio selector)
         assert_eq!(a.next(Key::Char('r')), Transition::PedirRuta);
@@ -1088,30 +1088,30 @@ mod tests {
         let todas = [
             Screen::HomeSimple,
             Screen::HomeExpert,
-            Screen::Group(Group::Pasadas),
-            Screen::Group(Group::Rescate),
-            Screen::Group(Group::Forense),
-            Screen::Group(Group::Mapas),
-            Screen::Group(Group::Medio),
+            Screen::Group(Group::Runs),
+            Screen::Group(Group::Rescue),
+            Screen::Group(Group::Forensics),
+            Screen::Group(Group::Maps),
+            Screen::Group(Group::Media),
             Screen::Launch(Action::Scan),
-            Screen::Ajuste,
-            Screen::AjusteCampo(1),
-            Screen::Estado,
+            Screen::Tuning,
+            Screen::TuningField(1),
+            Screen::Status,
             Screen::DriveMap,
-            Screen::Reanudar,
-            Screen::Islotes,
-            Screen::IslotesVentana,
+            Screen::Resume,
+            Screen::Islands,
+            Screen::IslandsWindow,
             Screen::ViewerFs,
-            Screen::ViewerMaps(MapasItem::Stats),
+            Screen::ViewerMaps(MapsItem::Stats),
             Screen::ViewerSmart(SmartItem::Smart),
-            Screen::Cierre { pendientes: true },
+            Screen::Closure { pending: true },
         ];
         for s in todas {
             let mut a = app();
             a.screen = s;
             assert_eq!(a.next(Key::Char('q')), Transition::Salir, "q sale desde {s:?}");
             a.screen = s;
-            assert_eq!(a.next(Key::Char('o')), Transition::Ir(Screen::Objetivo), "O alcanza objetivo desde {s:?}");
+            assert_eq!(a.next(Key::Char('o')), Transition::Ir(Screen::Target), "O alcanza objetivo desde {s:?}");
             // elegir objetivo ⇒ volver a la pantalla previa
             a.next(Key::Num(1));
             assert_eq!(a.screen, s, "O vuelve a {s:?}");
@@ -1137,7 +1137,7 @@ mod tests {
         // pausa 4: cambiar el modo de pasada ⇒ la lista de pasadas
         assert_eq!(
             a.pausa_salida(PostPasada::CambiarModo),
-            Some(Transition::Ir(Screen::Group(Group::Pasadas))),
+            Some(Transition::Ir(Screen::Group(Group::Runs))),
         );
         // pausa 5 / ESC: eso lo decide el cierre de la pasada, no la pausa
         assert_eq!(a.pausa_salida(PostPasada::Abortada), None);
@@ -1178,10 +1178,10 @@ mod tests {
     fn grupos_navegan_a_lanzamientos_y_vistas() {
         let mut a = app();
         a.screen = Screen::HomeExpert;
-        assert_eq!(a.next(Key::Num(1)), Transition::Ir(Screen::Group(Group::Pasadas)));
+        assert_eq!(a.next(Key::Num(1)), Transition::Ir(Screen::Group(Group::Runs)));
         assert_eq!(a.next(Key::Num(1)), Transition::Ir(Screen::Launch(Action::Scan)));
         assert_eq!(a.next(Key::Esc), Transition::Volver);
-        assert_eq!(a.screen, Screen::Group(Group::Pasadas));
+        assert_eq!(a.screen, Screen::Group(Group::Runs));
         assert_eq!(a.next(Key::Num(2)), Transition::Ir(Screen::Launch(Action::Repair)));
         a.next(Key::Esc);
         assert_eq!(a.next(Key::Num(6)), Transition::Ir(Screen::Launch(Action::Speedtest)));
@@ -1189,18 +1189,18 @@ mod tests {
         a.screen = Screen::HomeExpert;
         a.next(Key::Num(2)); // rescate
         assert_eq!(a.next(Key::Num(2)), Transition::Ir(Screen::Launch(Action::Clone)));
-        a.screen = Screen::Group(Group::Forense);
+        a.screen = Screen::Group(Group::Forensics);
         assert_eq!(a.next(Key::Num(1)), Transition::Ir(Screen::ViewerFs));
-        a.screen = Screen::Group(Group::Forense);
+        a.screen = Screen::Group(Group::Forensics);
         assert_eq!(a.next(Key::Num(2)), Transition::Ir(Screen::Launch(Action::Recover)));
-        a.screen = Screen::Group(Group::Mapas);
-        assert_eq!(a.next(Key::Num(6)), Transition::Ir(Screen::ViewerMaps(MapasItem::Surfmap)));
-        a.screen = Screen::Group(Group::Medio);
+        a.screen = Screen::Group(Group::Maps);
+        assert_eq!(a.next(Key::Num(6)), Transition::Ir(Screen::ViewerMaps(MapsItem::Surfmap)));
+        a.screen = Screen::Group(Group::Media);
         assert_eq!(a.next(Key::Num(1)), Transition::Ir(Screen::ViewerSmart(SmartItem::Smart)));
-        a.screen = Screen::Group(Group::Medio);
+        a.screen = Screen::Group(Group::Media);
         assert_eq!(a.next(Key::Num(4)), Transition::Ir(Screen::Launch(Action::Sanitize)));
         // surfmap: pantalla = resultado, Enter = lectura corta (no EJECUCIÓN VIVA)
-        a.screen = Screen::ViewerMaps(MapasItem::Surfmap);
+        a.screen = Screen::ViewerMaps(MapsItem::Surfmap);
         assert_eq!(a.next(Key::Enter), Transition::EjecutarLigero(Action::Surfmap));
         // forense fs: su pantalla ES el resultado; Enter no lanza nada
         a.screen = Screen::ViewerFs;
@@ -1215,12 +1215,12 @@ mod tests {
         a.screen = Screen::ViewerSmart(SmartItem::Selftest);
         assert_eq!(
             a.next(Key::Char('c')),
-            Transition::EjecutarLigero(Action::Selftest(SelftestKind::Corto))
+            Transition::EjecutarLigero(Action::Selftest(SelftestKind::Short))
         );
         a.screen = Screen::ViewerSmart(SmartItem::Selftest);
         assert_eq!(
             a.next(Key::Char('l')),
-            Transition::EjecutarLigero(Action::Selftest(SelftestKind::Largo))
+            Transition::EjecutarLigero(Action::Selftest(SelftestKind::Long))
         );
         a.screen = Screen::ViewerSmart(SmartItem::Selftest);
         assert_eq!(
@@ -1230,7 +1230,7 @@ mod tests {
         a.screen = Screen::ViewerSmart(SmartItem::Selftest);
         assert_eq!(
             a.next(Key::Char('a')),
-            Transition::EjecutarLigero(Action::Selftest(SelftestKind::Abortar))
+            Transition::EjecutarLigero(Action::Selftest(SelftestKind::Abort))
         );
         a.screen = Screen::ViewerSmart(SmartItem::Selftest);
         assert_eq!(a.next(Key::Esc), Transition::Volver);
@@ -1264,13 +1264,13 @@ mod tests {
         // llega el carving); ninguna tecla ejecuta nada por sí sola.
         let mut a = AppState::nuevo(vec![], vec![]);
         a.ir(Screen::Launch(Action::Recover));
-        assert_eq!(a.recover_mode, RecoverMode::Metadatos, "default metadatos");
+        assert_eq!(a.recover_mode, RecoverMode::Metadata, "default metadatos");
         assert_eq!(a.next(Key::Char('c')), Transition::Nada);
         assert_eq!(a.recover_mode, RecoverMode::Carving);
         assert_eq!(a.next(Key::Char('a')), Transition::Nada);
-        assert_eq!(a.recover_mode, RecoverMode::Ambos);
+        assert_eq!(a.recover_mode, RecoverMode::Both);
         assert_eq!(a.next(Key::Char('m')), Transition::Nada);
-        assert_eq!(a.recover_mode, RecoverMode::Metadatos);
+        assert_eq!(a.recover_mode, RecoverMode::Metadata);
         // el selector de modo recover NO existe en ningún otro lanzamiento
         let mut b = AppState::nuevo(vec![], vec![]);
         b.ir(Screen::Launch(Action::Scan));
@@ -1279,7 +1279,7 @@ mod tests {
         assert_eq!(b.next(Key::Char('m')), Transition::Nada);
         assert_eq!(
             b.recover_mode,
-            RecoverMode::Metadatos,
+            RecoverMode::Metadata,
             "ninguna tecla ajena toca el modo"
         );
     }
@@ -1291,7 +1291,7 @@ mod tests {
             vec![Pendiente { unit: 9, accion: Action::Repair }],
         );
         a.screen = Screen::HomeSimple;
-        assert_eq!(a.next(Key::Num(5)), Transition::Ir(Screen::Reanudar));
+        assert_eq!(a.next(Key::Num(5)), Transition::Ir(Screen::Resume));
         assert_eq!(a.next(Key::Num(1)), Transition::Ir(Screen::Launch(Action::Reanudar)));
         assert_eq!(a.reanudar_unit, Some(9), "la pasada a reanudar queda fijada");
         assert_eq!(a.next(Key::Enter), Transition::Ejecutar(Action::Reanudar));
@@ -1303,11 +1303,11 @@ mod tests {
         // campo es una pantalla de la máquina: Esc vuelve al panel AJUSTE sin
         // cambiar nada; q y O la alcanzan como a todas.
         let mut a = app();
-        a.screen = Screen::Ajuste;
-        a.ir(Screen::AjusteCampo(3));
+        a.screen = Screen::Tuning;
+        a.ir(Screen::TuningField(3));
         assert_eq!(a.next(Key::Esc), Transition::Volver);
-        assert_eq!(a.screen, Screen::Ajuste);
-        a.screen = Screen::AjusteCampo(1);
+        assert_eq!(a.screen, Screen::Tuning);
+        a.screen = Screen::TuningField(1);
         assert_eq!(a.next(Key::Char('q')), Transition::Salir);
     }
 
@@ -1315,7 +1315,7 @@ mod tests {
     fn ajuste_valida_bulk_sin_dejar_valores_imposibles() {
         let mut a = app();
         a.screen = Screen::HomeExpert;
-        assert_eq!(a.next(Key::Num(6)), Transition::Ir(Screen::Ajuste));
+        assert_eq!(a.next(Key::Num(6)), Transition::Ir(Screen::Tuning));
         assert_eq!(a.next(Key::Num(1)), Transition::Nada, "editar es labor del ajuste puro, no de la navegación");
         assert!(!a.set_bulk(384), "384 no es un bulk del motor");
         assert_eq!(a.ajuste.bulk, 1024, "un rechazo no cambia nada");
@@ -1439,7 +1439,7 @@ mod tests {
         let mut a = app();
         a.screen = Screen::Run;
         a.fin_pasada(true);
-        assert_eq!(a.next(Key::Enter), Transition::Ir(Screen::Islotes));
+        assert_eq!(a.next(Key::Enter), Transition::Ir(Screen::Islands));
         assert_eq!(a.danos_registrados, Some(true), "con pendientes sí quedó daño");
         assert_eq!(
             app().danos_registrados,
@@ -1454,20 +1454,20 @@ mod tests {
         let mut a = app();
         a.screen = Screen::Run;
         a.fin_pasada(false);
-        assert_eq!(a.screen, Screen::Cierre { pendientes: false });
+        assert_eq!(a.screen, Screen::Closure { pending: false });
         assert_eq!(a.next(Key::Enter), Transition::Ir(Screen::HomeSimple));
         // con pendientes: cierre ⇒ ISLOTES; marcar; ventana derivada
         let mut a = app();
         a.screen = Screen::Run;
         a.fin_pasada(true);
-        assert_eq!(a.next(Key::Enter), Transition::Ir(Screen::Islotes));
+        assert_eq!(a.next(Key::Enter), Transition::Ir(Screen::Islands));
         a.islotes = vec![Islote { start: 100, end: 140 }, Islote { start: 900, end: 905 }];
         assert!(a.marcar_islote(1));
         assert!(a.marcar_islote(2));
         assert!(a.marcar_islote(2), "marcar es un toggle idempotente");
         assert!(!a.marcar_islote(7), "fuera de la lista no se marca");
         assert_eq!(a.marcados, vec![0], "el 2 quedó desmarcado al segundo toque");
-        assert_eq!(a.next(Key::Char('l')), Transition::Ir(Screen::IslotesVentana));
+        assert_eq!(a.next(Key::Char('l')), Transition::Ir(Screen::IslandsWindow));
         // El anuncio de la ventana derivada se confirma en el panel de
         // LANZAMIENTO (ningún atajo salta ese panel): ahí se ven el bisturí y
         // las puertas que la pasada heredó.
@@ -1488,7 +1488,7 @@ mod tests {
         // lectura era UNA tecla, así que el número largo no existía y los
         // islotes 23+ quedaban inalcanzables. El número es un entero.
         let mut a = app();
-        a.screen = Screen::Islotes;
+        a.screen = Screen::Islands;
         a.islotes = (0..941u64)
             .map(|i| Islote {
                 start: i * 10,
@@ -1507,7 +1507,7 @@ mod tests {
     #[test]
     fn el_paginador_de_islotes_avanza_honesto_y_se_agota_sin_rodear() {
         let mut a = app();
-        a.screen = Screen::Islotes;
+        a.screen = Screen::Islands;
         a.islotes = (0..941u64)
             .map(|i| Islote {
                 start: i * 10,
@@ -1537,7 +1537,7 @@ mod tests {
         // filas): el operador tiene que ver que su número no estaba en la lista,
         // no recibir silencio — y la lista no puede moverse por un número falso.
         let mut a = app();
-        a.screen = Screen::Islotes;
+        a.screen = Screen::Islands;
         a.islotes = (0..972)
             .map(|i| Islote {
                 start: i * 10,
@@ -1563,7 +1563,7 @@ mod tests {
         a.modo = Modo::Expert;
         a.screen = Screen::Run;
         a.fin_pasada(true);
-        assert_eq!(a.next(Key::Enter), Transition::Ir(Screen::Islotes));
+        assert_eq!(a.next(Key::Enter), Transition::Ir(Screen::Islands));
         assert_eq!(a.next(Key::Esc), Transition::Volver, "Esc desde ISLOTES vuelve a casa");
         assert_eq!(a.screen, Screen::HomeExpert);
         assert_eq!(a.next(Key::Num(0)), Transition::Salir, "desde casa sí se puede salir");
@@ -1628,7 +1628,7 @@ mod tests {
         let mut a = app();
         a.screen = Screen::HomeSimple;
         let k = from_mouse(&tap(6), &l).unwrap(); // "4. Estado"
-        assert_eq!(a.next(k), Transition::Ir(Screen::Estado));
+        assert_eq!(a.next(k), Transition::Ir(Screen::Status));
         assert_eq!(from_mouse(&tap(11), &l), None, "click fuera del cuerpo: nada");
     }
 
@@ -1652,7 +1652,7 @@ mod tests {
         assert_eq!(from_mouse(&tap(7), &l), Some(Key::Num(6)));
         let mut a = app();
         a.screen = Screen::HomeExpert;
-        assert_eq!(a.next(from_mouse(&tap(2), &l).unwrap()), Transition::Ir(Screen::Group(Group::Pasadas)));
+        assert_eq!(a.next(from_mouse(&tap(2), &l).unwrap()), Transition::Ir(Screen::Group(Group::Runs)));
 
         let grupo = [
             "GRUPO · PASADAS",
@@ -1669,7 +1669,7 @@ mod tests {
         assert_eq!(from_mouse(&tap(7), &lg), Some(Key::Num(6)));
         assert_eq!(from_mouse(&tap(8), &lg), None, "la fila 'Esc: volver' no es una opción numerada");
         let mut a = app();
-        a.screen = Screen::Group(Group::Pasadas);
+        a.screen = Screen::Group(Group::Runs);
         assert_eq!(a.next(from_mouse(&tap(3), &lg).unwrap()), Transition::Ir(Screen::Launch(Action::Repair)));
     }
 
@@ -1690,7 +1690,7 @@ mod tests {
         assert_eq!(from_mouse(&tap(4), &l), Some(Key::Num(2)), "marcado sigue siendo clicable");
         assert_eq!(from_mouse(&tap(5), &l), None, "la advertencia final no es una opción");
         let mut a = app();
-        a.screen = Screen::Islotes;
+        a.screen = Screen::Islands;
         a.islotes = vec![Islote { start: 0, end: 100 }, Islote { start: 400, end: 450 }];
         assert_eq!(a.next(from_mouse(&tap(3), &l).unwrap()), Transition::Nada);
         assert_eq!(a.marcados, vec![0], "el click marcó el islote 1");
@@ -1813,15 +1813,15 @@ mod tests {
         // Desde cualquier pantalla, Resize es `Nada` y jamás cambia la pantalla.
         let mut a = app();
         for (screen, nombre) in [
-            (Screen::Objetivo, "OBJETIVO"),
+            (Screen::Target, "OBJETIVO"),
             (Screen::HomeSimple, "HOME simple"),
             (Screen::HomeExpert, "HOME experto"),
-            (Screen::Group(Group::Pasadas), "GROUP"),
+            (Screen::Group(Group::Runs), "GROUP"),
             (Screen::Launch(Action::Scan), "LAUNCH"),
-            (Screen::Ajuste, "AJUSTE"),
-            (Screen::AjusteCampo(7), "AJUSTE campo"),
-            (Screen::Islotes, "ISLOTES"),
-            (Screen::Cierre { pendientes: true }, "CIERRE"),
+            (Screen::Tuning, "AJUSTE"),
+            (Screen::TuningField(7), "AJUSTE campo"),
+            (Screen::Islands, "ISLOTES"),
+            (Screen::Closure { pending: true }, "CIERRE"),
         ] {
             a.screen = screen;
             assert_eq!(

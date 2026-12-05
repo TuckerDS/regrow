@@ -557,9 +557,9 @@ pub fn launch_lines(
             v.push(textos::tf(
                 "rt_rec_keys",
                 &[&{ match state.recover_mode {
-                    RecoverMode::Metadatos => textos::t("rt_rec_metadatos"),
+                    RecoverMode::Metadata => textos::t("rt_rec_metadatos"),
                     RecoverMode::Carving => textos::t("rt_rec_carving"),
-                    RecoverMode::Ambos => textos::t("rt_rec_both"),
+                    RecoverMode::Both => textos::t("rt_rec_both"),
                 } }],
             ));
             v.push(textos::t("rt_rec_manifest"));
@@ -1070,10 +1070,10 @@ pub fn run_smart_view(o: &CommonOpts) -> ExitCode {
 pub fn run_selftest_view(o: &CommonOpts, kind: Option<SelftestKind>) -> ExitCode {
     let head: &[&str] = match kind {
         None => &["status"],
-        Some(SelftestKind::Corto) => &["short"],
-        Some(SelftestKind::Largo) => &["long"],
+        Some(SelftestKind::Short) => &["short"],
+        Some(SelftestKind::Long) => &["long"],
         Some(SelftestKind::Conveyance) => &["conveyance"],
-        Some(SelftestKind::Abortar) => &["abort"],
+        Some(SelftestKind::Abort) => &["abort"],
     };
     crate::cli_selftest(&target_args(o, head))
 }
@@ -1106,9 +1106,9 @@ fn run_recover_view(io: &mut dyn KeyIO, o: &CommonOpts, modo: RecoverMode) {
     // DFXML (MANIFIESTO.jsonl + MANIFIESTO.xml) lo escribe cli_recover por
     // defecto, como siempre.
     let carve = match modo {
-        RecoverMode::Metadatos => "off",
+        RecoverMode::Metadata => "off",
         RecoverMode::Carving => "full",
-        RecoverMode::Ambos => "auto",
+        RecoverMode::Both => "auto",
     };
     let _ = crate::recover::cli_recover(&[
         p.display().to_string(),
@@ -1142,15 +1142,15 @@ pub fn surfmap_cells(line: &str) -> Option<usize> {
 /// Los cinco viewers vivos de MAPAS (más la declinación honesta de annotate)
 /// reutilizan los verbos y la gramática de `regrow maps`: stats, diff, export,
 /// import y surfmap. El menú solo pregunta rutas; jamás reimplementa formatos.
-pub fn run_maps_view(io: &mut dyn KeyIO, o: &CommonOpts, item: super::app::MapasItem) -> ExitCode {
+pub fn run_maps_view(io: &mut dyn KeyIO, o: &CommonOpts, item: super::app::MapsItem) -> ExitCode {
     let Some(map) = &o.map_path else {
         println_safe!("{}", textos::t("rt_maps_need_map"));
         return ExitCode::from(2);
     };
     let map_s = map.to_string_lossy().into_owned();
     match item {
-        super::app::MapasItem::Stats => crate::mapops::cli_maps(&["status".into(), map_s]),
-        super::app::MapasItem::Diff => match ask(io, &textos::t("rt_diff_map_q")) {
+        super::app::MapsItem::Stats => crate::mapops::cli_maps(&["status".into(), map_s]),
+        super::app::MapsItem::Diff => match ask(io, &textos::t("rt_diff_map_q")) {
             Some(p) if !p.trim().is_empty() && !es_retroceso(&p) => {
                 crate::mapops::cli_maps(&["diff".into(), map_s, p.trim().to_string()])
             }
@@ -1159,7 +1159,7 @@ pub fn run_maps_view(io: &mut dyn KeyIO, o: &CommonOpts, item: super::app::Mapas
                 ExitCode::from(2)
             }
         },
-        super::app::MapasItem::Export => match ask(
+        super::app::MapsItem::Export => match ask(
             io,
             &textos::t("rt_export_out_q"),
         ) {
@@ -1171,7 +1171,7 @@ pub fn run_maps_view(io: &mut dyn KeyIO, o: &CommonOpts, item: super::app::Mapas
                 ExitCode::from(2)
             }
         },
-        super::app::MapasItem::Import => match ask(io, &textos::t("rt_import_text_q")) {
+        super::app::MapsItem::Import => match ask(io, &textos::t("rt_import_text_q")) {
             Some(t) if !t.trim().is_empty() && !es_retroceso(&t) => {
                 let texto = t.trim().to_string();
                 let destino = match ask(io, &textos::t("rt_import_bin_q")) {
@@ -1189,11 +1189,11 @@ pub fn run_maps_view(io: &mut dyn KeyIO, o: &CommonOpts, item: super::app::Mapas
                 ExitCode::from(2)
             }
         },
-        super::app::MapasItem::Annotate => {
+        super::app::MapsItem::Annotate => {
             println_safe!("{}", textos::t("rt_annotate_cli"));
             ExitCode::from(2)
         }
-        super::app::MapasItem::Surfmap => {
+        super::app::MapsItem::Surfmap => {
             // Lanzamiento ligero: el dominio lo fija el propio mapa binario;
             // la resolución se valida aquí. Se dibuja con el MISMO productor
             // del CLI (`surfmap::render_mapfile`) y el mismo default de salida
@@ -1499,7 +1499,7 @@ pub fn home_expert_lines() -> Vec<String> {
 
 pub fn group_lines(g: Group) -> Vec<String> {
     match g {
-        Group::Pasadas => vec![
+        Group::Runs => vec![
             textos::t("grp_pasadas"),
             textos::t("grp_p1"),
             textos::t("grp_p2"),
@@ -1509,19 +1509,19 @@ pub fn group_lines(g: Group) -> Vec<String> {
             textos::t("grp_p6"),
             textos::t("esc_back"),
         ],
-        Group::Rescate => vec![
+        Group::Rescue => vec![
             textos::t("grp_rescate"),
             textos::t("grp_r1"),
             textos::t("grp_r2"),
             textos::t("esc_back"),
         ],
-        Group::Forense => vec![
+        Group::Forensics => vec![
             textos::t("grp_forense"),
             textos::t("grp_f1"),
             textos::t("grp_f2"),
             textos::t("esc_back"),
         ],
-        Group::Mapas => vec![
+        Group::Maps => vec![
             textos::t("grp_mapas"),
             textos::t("grp_m1"),
             textos::t("grp_m2"),
@@ -1531,7 +1531,7 @@ pub fn group_lines(g: Group) -> Vec<String> {
             textos::t("grp_m6"),
             textos::t("esc_back"),
         ],
-        Group::Medio => vec![
+        Group::Media => vec![
             textos::t("grp_medio"),
             textos::t("grp_d1"),
             textos::t("grp_d2"),
@@ -2217,14 +2217,14 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
         // La ventana derivada de los islotes marcados vive solo el trayecto
         // ISLOTES → VENTANA → LANZAMIENTO → EJECUCIÓN. Fuera de ese trayecto se
         // descarta: una ventana no puede sobrevolar hasta otra pasada.
-        if !matches!(state.screen, Screen::IslotesVentana | Screen::Launch(_)) {
+        if !matches!(state.screen, Screen::IslandsWindow | Screen::Launch(_)) {
             state.ventana = None;
         }
-        if state.screen != Screen::Islotes {
+        if state.screen != Screen::Islands {
             nota_islotes = None;
         }
         match state.screen {
-            Screen::Objetivo => {
+            Screen::Target => {
                 state.objetivos = objetivos_for(&o, &ctx);
                 let lines = objetivo_lines(&state);
                 view.show_screen(&textos::t("scr_objetivo"), &lines);
@@ -2339,7 +2339,7 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                     _ => {}
                 }
             }
-            Screen::Reanudar => {
+            Screen::Resume => {
                 state.pendientes = pendientes_from(&o);
                 let mut lines = vec![objective_bar(&ctx)];
                 lines.extend(reanudar_lines(&state));
@@ -2367,7 +2367,7 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                     view.nota(&textos::t("rt_bad_option"));
                 }
             }
-            Screen::Ajuste => {
+            Screen::Tuning => {
                 // Panel global del motor: cada edición pasa por las mismas
                 // validaciones y topes que aplicaría la CLI (ajuste_edit).
                 let solido = crate::engine::media_is_solid(ctx.media);
@@ -2394,7 +2394,7 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                 // pantalla intermedia de opciones; ya no es un error.
                 if args.is_empty() {
                     if let Some(nn) = ajuste_campo_numero(campo) {
-                        state.ir(Screen::AjusteCampo(nn));
+                        state.ir(Screen::TuningField(nn));
                         nota_ajuste = None;
                         continue;
                     }
@@ -2404,7 +2404,7 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                     Err(e) => nota_ajuste = Some(e),
                 }
             }
-            Screen::AjusteCampo(n) => {
+            Screen::TuningField(n) => {
                 // Pantalla intermedia por campo (T29, RF-5): los valores
                 // cerrados se eligen en un menú (tecla o clic sobre la fila,
                 // click≡tecla; el actual resaltado ▶). Los valores libres
@@ -2474,7 +2474,7 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                 state.next(Key::Esc);
             }
             Screen::ViewerMaps(item) => {
-                if item == super::app::MapasItem::Surfmap {
+                if item == super::app::MapsItem::Surfmap {
                     // Lanzamiento ligero (como lo fija la máquina): la pantalla
                     // lo anuncia y Enter lo lanza; el HTML se muestra tal cual.
                     let lines = vec![
@@ -2491,7 +2491,7 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                     match state.next(key) {
                         Transition::EjecutarLigero(super::app::Action::Surfmap) => {
                             view.with_plain(&mut |_v| {
-                                let _ = run_maps_view(io, &o, super::app::MapasItem::Surfmap);
+                                let _ = run_maps_view(io, &o, super::app::MapsItem::Surfmap);
                                 pause_view(io);
                             });
                             state.next(Key::Esc);
@@ -2550,7 +2550,7 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                     }
                 }
             },
-            Screen::IslotesVentana => {
+            Screen::IslandsWindow => {
                 // Anuncio de la ventana derivada de los islotes marcados: aquí
                 // NO se escribe nada todavía (el artefacto se materializa al
                 // lanzar). El maestro solo se lee, como en la lista.
@@ -2612,7 +2612,7 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                     }
                 }
             }
-            Screen::Islotes => {
+            Screen::Islands => {
                 // Lista viva sobre el mapfile de la pasada (solo lectura del
                 // maestro): nº marca/desmarca (click equivale), l abre el
                 // anuncio de la ventana derivada, Esc vuelve.
@@ -2745,7 +2745,7 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                     }
                 }
             }
-            Screen::Estado => {
+            Screen::Status => {
                 view.with_plain(&mut |_v| {
                     println_safe!("{}", objective_bar(&ctx));
                     statistics(io, &o);
@@ -2761,7 +2761,7 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                 });
                 state.next(Key::Esc);
             }
-            Screen::Cierre { pendientes } => {
+            Screen::Closure { pending: pendientes } => {
                 // El vivo pinta el cierre con el resumen de la pasada y espera la
                 // tecla; el renderer de texto no pinta nada (su resumen ya se
                 // imprimió) y conserva el flujo de teclas de siempre.
@@ -2957,7 +2957,7 @@ pub fn pendientes_from(o: &CommonOpts) -> Vec<super::app::Pendiente> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::menucore::app::MapasItem;
+    use crate::menucore::app::MapsItem;
 
     fn temp_dir(tag: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("regrow_render_{}_{}", tag, std::process::id()));
@@ -3509,8 +3509,8 @@ mod tests {
         // este test lo detecta (títulos canónicos del flujo)
         assert_eq!(home_simple_lines()[0], "SIMPLE MENU");
         assert_eq!(home_expert_lines()[0], "EXPERT MENU");
-        assert_eq!(group_lines(Group::Pasadas)[0], "GROUP · PASSES");
-        assert_eq!(group_lines(Group::Medio)[3], " 3. Multipattern battery († WRITE: writes 00/AA/55/FF and restores)");
+        assert_eq!(group_lines(Group::Runs)[0], "GROUP · PASSES");
+        assert_eq!(group_lines(Group::Media)[3], " 3. Multipattern battery († WRITE: writes 00/AA/55/FF and restores)");
         let state = AppState::nuevo(vec![], vec![]);
         assert!(objetivo_lines(&state)[0].starts_with("OBJECTIVE SELECTION"));
         assert!(reanudar_lines(&state)[0].starts_with("RESUME"));
@@ -4569,18 +4569,18 @@ mod tests {
 
     #[test]
     fn mapas_y_smart_degradan_a_nota_honest() {        // el bucle los imprime y vuelve; basta con que las filas existan
-        assert!(group_lines(Group::Medio)[1].contains("SMART"));
+        assert!(group_lines(Group::Media)[1].contains("SMART"));
         // T17 reemplaza el cartel transitorio «por ahora desde la CLI» por
         // el submenú funcional que fija el mockup (stats/diff/export/import/
         // annotate/surfmap); la gramática export/import sigue siendo golden.
-        let v = group_lines(Group::Mapas);
+        let v = group_lines(Group::Maps);
         for (i, clave) in [(1, "Stats"), (2, "Diff"), (3, "Export"), (4, "Import")] {
             assert!(v[i].contains(clave), "{v:#?}");
         }
         assert!(v[5].contains("annotate"), "annotate aún honestamente CLI: {v:#?}");
         assert!(v[6].contains("8192"), "surfmap anunciado con validación: {v:#?}");
-        // MapasItem existe para el viewer vivo
-        let _ = MapasItem::Stats;
+        // MapsItem existe para el viewer vivo
+        let _ = MapsItem::Stats;
     }
 
     #[test]
@@ -4612,7 +4612,7 @@ mod tests {
         assert_eq!(run_smart_view(&o), ExitCode::from(2));
         assert_eq!(run_selftest_view(&o, None), ExitCode::from(2));
         assert_eq!(
-            run_selftest_view(&o, Some(SelftestKind::Corto)),
+            run_selftest_view(&o, Some(SelftestKind::Short)),
             ExitCode::from(2)
         );
         let _ = fs::remove_dir_all(&dir);
@@ -4690,7 +4690,7 @@ mod tests {
 
         let mut a = AppState::nuevo(vec![], vec![]);
         a.screen = Screen::Launch(Action::Recover);
-        assert_eq!(a.recover_mode, RecoverMode::Metadatos);
+        assert_eq!(a.recover_mode, RecoverMode::Metadata);
         a.next(Key::Char('c'));
         assert_eq!(a.recover_mode, RecoverMode::Carving);
 
@@ -4775,7 +4775,7 @@ mod tests {
 
     #[test]
     fn forense_anuncia_el_visor_con_teclas_y_recover_con_modos() {
-        let v = group_lines(Group::Forense);
+        let v = group_lines(Group::Forensics);
         assert!(v[1].contains("[D]") && v[1].contains("hex"), "{v:#?}");
         // el anuncio usa el estilo de teclas del mockup ([M]etadatos): se
         // comparan los modos sin los corchetes.
@@ -4810,7 +4810,7 @@ mod tests {
         o.map_path = Some(mp.clone());
         let mut io = ScriptIO::new(Vec::<String>::new());
         assert_eq!(
-            run_maps_view(&mut io, &o, MapasItem::Stats),
+            run_maps_view(&mut io, &o, MapsItem::Stats),
             ExitCode::SUCCESS,
             "stats es el informe de la CLI"
         );
@@ -4820,14 +4820,14 @@ mod tests {
         o2.map_path = None;
         let mut io2 = ScriptIO::new(Vec::<String>::new());
         assert_eq!(
-            run_maps_view(&mut io2, &o2, MapasItem::Stats),
+            run_maps_view(&mut io2, &o2, MapsItem::Stats),
             ExitCode::from(2),
             "sin --map no hay viewer que inventar"
         );
         // annotate aún no es viewer vivo: declinación honesta (M17)
         let mut io3 = ScriptIO::new(Vec::<String>::new());
         assert_ne!(
-            run_maps_view(&mut io3, &o, MapasItem::Annotate),
+            run_maps_view(&mut io3, &o, MapsItem::Annotate),
             ExitCode::SUCCESS
         );
         let _ = fs::remove_dir_all(&dir);
@@ -4841,10 +4841,10 @@ mod tests {
         let mut o = opts(dir.join("x.img"), &dir, 55);
         o.map_path = Some(mp);
         let mut io = ScriptIO::new(vec![mp2.to_string_lossy().into_owned()]);
-        assert_eq!(run_maps_view(&mut io, &o, MapasItem::Diff), ExitCode::SUCCESS);
+        assert_eq!(run_maps_view(&mut io, &o, MapsItem::Diff), ExitCode::SUCCESS);
         let mut io2 = ScriptIO::new(Vec::<String>::new());
         assert_ne!(
-            run_maps_view(&mut io2, &o, MapasItem::Diff),
+            run_maps_view(&mut io2, &o, MapsItem::Diff),
             ExitCode::SUCCESS,
             "sin segundo mapa no hay comparación honesta"
         );
@@ -4862,7 +4862,7 @@ mod tests {
         let txt = dir.join("exp.txt");
         let mut io = ScriptIO::new(vec![txt.to_string_lossy().into_owned()]);
         assert_eq!(
-            run_maps_view(&mut io, &o, MapasItem::Export),
+            run_maps_view(&mut io, &o, MapsItem::Export),
             ExitCode::SUCCESS
         );
         let texto = fs::read_to_string(&txt).unwrap();
@@ -4872,7 +4872,7 @@ mod tests {
         // import: destino vacío = <texto>.map al lado; el estado debe volver idéntico
         let mut io2 = ScriptIO::new(vec![txt.to_string_lossy().into_owned(), String::new()]);
         assert_eq!(
-            run_maps_view(&mut io2, &o, MapasItem::Import),
+            run_maps_view(&mut io2, &o, MapsItem::Import),
             ExitCode::SUCCESS
         );
         let original = crate::mapfile::MapFile::load(&mp).unwrap();
@@ -4907,7 +4907,7 @@ mod tests {
             html.to_string_lossy().into_owned(),
         ]);
         assert_eq!(
-            run_maps_view(&mut io, &o, MapasItem::Surfmap),
+            run_maps_view(&mut io, &o, MapsItem::Surfmap),
             ExitCode::SUCCESS
         );
         let doc = fs::read_to_string(&html).unwrap();
@@ -4919,7 +4919,7 @@ mod tests {
             html2.to_string_lossy().into_owned(),
         ]);
         assert_eq!(
-            run_maps_view(&mut io2, &o, MapasItem::Surfmap),
+            run_maps_view(&mut io2, &o, MapsItem::Surfmap),
             ExitCode::SUCCESS
         );
         assert!(html2.exists());
