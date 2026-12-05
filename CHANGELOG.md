@@ -26,6 +26,9 @@ y el versionado sigue [Semantic Versioning](https://semver.org/lang/es/).
 - El artefacto de la ventana derivada de islotes sigue el idioma de la
   interfaz: con la UI inglesa se llamaba `<mapa>.ventana.map`; ahora es
   `<mapa>.window.map`.
+- Durante una pasada en pausa el reloj del panel se congela: `elapsed` y la
+  ETA dejan de contar mientras el motor está parado. El tiempo en pausa no
+  es tiempo trabajando sobre el disco.
 
 ## [0.8.1] - 2026-12-04
 

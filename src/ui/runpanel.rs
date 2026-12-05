@@ -350,6 +350,14 @@ fn detener(
 
 /// Conduce la pasada con panel. `rango` es el tramo real que el motor va a
 /// recorrer (lo que el CLI usa para su % y su ETA).
+/// T32: reloj de trabajo del panel = tiempo de pared menos todo lo pasado en
+/// PAUSA (lo cerrado en `pausado`, lo en curso en `pausa_activa`). Mientras el
+/// motor está idle, `elapsed` y la ETA se congelan con el progreso.
+pub fn reloj_motor(el: Duration, pausado: Duration, pausa_activa: Option<Instant>) -> Duration {
+    let viva = pausa_activa.map(|p| p.elapsed()).unwrap_or_default();
+    el.saturating_sub(pausado.saturating_add(viva))
+}
+
 pub fn run_pass(
     job: Box<dyn FnOnce() -> ExitCode + Send>,
     objetivo: &str,
@@ -376,6 +384,12 @@ pub fn run_pass(
     let mut fin: Option<PanelFin> = None;
     let mut post = PostPasada::Ninguna;
     let mut vista = Vista::Ejecucion;
+    // T32: bajo PAUSA el reloj de trabajo se congela. `pausado` acumula las
+    // pausas cerradas y `pausa_activa` marca la en curso: el tiempo en pausa
+    // no es tiempo trabajando sobre el disco, y ni `elapsed` ni la ETA deben
+    // seguir contando mientras el motor está idle.
+    let mut pausado: Duration = Duration::ZERO;
+    let mut pausa_activa: Option<Instant> = None;
     let cadencia = Duration::from_millis(PANEL_REFRESCO_MS);
     // T35 (RF-12): en modo plano (bajo el mínimo vivo) el bloque completo se
     // imprime al cambiar de vista o de tamaño; después solo la fila de avance.
@@ -400,7 +414,7 @@ pub fn run_pass(
         let (w, h) = vigia::size().unwrap_or((80, 24));
         let cuerpo = layout::filas_cuerpo(h);
         let usable = (w as usize).clamp(24, layout::ANCHO_MAX).saturating_sub(3);
-        let el = t0.elapsed();
+        let el = reloj_motor(t0.elapsed(), pausado, pausa_activa);
         let (titulo, lines) = match vista {
             Vista::Ejecucion => (
                 textos::t("rp_title_live"),
@@ -466,6 +480,7 @@ pub fn run_pass(
                         ),
                         KeyCode::Char('p') => {
                             pause.store(true, Ordering::SeqCst);
+                            pausa_activa = Some(Instant::now()); // T32: congelar el reloj
                             vista = Vista::Pausa;
                         }
                         _ => {}
@@ -475,6 +490,9 @@ pub fn run_pass(
                     Vista::Pausa => match k.code {
                         KeyCode::Esc | KeyCode::Char('1') => {
                             pause.store(false, Ordering::SeqCst);
+                            if let Some(p) = pausa_activa.take() {
+                                pausado += p.elapsed(); // T32: la pausa cerrada no cuenta
+                            }
                             vista = Vista::Ejecucion;
                         }
                         KeyCode::Char('2') => vista = Vista::Estadisticas,
@@ -640,6 +658,19 @@ fn vista_tag(v: &Vista) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn el_reloj_del_panel_se_congela_durante_la_pausa() {
+        // T32: tiempo en pausa no es tiempo trabajando: elapsed y ETA se
+        // congelan con el progreso.
+        let el = Duration::from_secs(10);
+        assert_eq!(reloj_motor(el, Duration::ZERO, None), el, "sin pausa, el de siempre");
+        assert_eq!(reloj_motor(el, Duration::from_secs(4), None), Duration::from_secs(6));
+        // Pausa en curso: la cuenta está congelada en el instante de entrada.
+        let activa = Instant::now();
+        let r = reloj_motor(el, Duration::from_secs(4), Some(activa));
+        assert!(r <= Duration::from_secs(6) && r >= Duration::from_secs(5), "{r:?}");
+    }
 
     fn tick(sector: u32) -> PanelTick {
         PanelTick {
