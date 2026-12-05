@@ -18,7 +18,7 @@
 
 use std::path::PathBuf;
 
-use super::model::{confirmacion_requerida, Confirmacion, ConfirmCtx, MediaInfo};
+use super::model::{confirmation_required, Confirmation, ConfirmCtx, MediaInfo};
 
 use crate::engine::RunMode;
 
@@ -81,8 +81,8 @@ impl Action {
     /// equivalent; the interface accepts either one in any case. The decision
     /// lives in `confirmacion_requerida`: here the word is only read.
     pub fn gate_word(&self) -> Option<(&'static str, &'static str)> {
-        match confirmacion_requerida(*self, &ConfirmCtx::default()) {
-            Confirmacion::Palabra { es, en } => Some((es, en)),
+        match confirmation_required(*self, &ConfirmCtx::default()) {
+            Confirmation::Word { es, en } => Some((es, en)),
             _ => None,
         }
     }
@@ -850,17 +850,17 @@ impl AppState {
                 _ => self.invalida(key),
             },
             Launch(a) => match key {
-                Key::Enter => match confirmacion_requerida(
+                Key::Enter => match confirmation_required(
                     a,
                     &ConfirmCtx {
-                        destino_existe: self.rescue_dest_exists,
+                        dest_exists: self.rescue_dest_exists,
                     },
                 ) {
-                    Confirmacion::Palabra { es, en } => {
+                    Confirmation::Word { es, en } => {
                         self.confirmation = Some((a, es, en));
                         Transition::AskWord { action: a, es, en }
                     }
-                    Confirmacion::Sobrescribir => Transition::AskOverwrite(a),
+                    Confirmation::Overwrite => Transition::AskOverwrite(a),
                     // advertencias (regen-rango, rescue nuevo) y el resto: se LEEN
                     // en el panel; no hay palabra que teclear
                     _ => self.lanzar(a),
@@ -1882,19 +1882,19 @@ mod tests {
 
     #[test]
     fn confirmacion_requerida_tabla_de_puertas() {
-        use crate::menucore::model::Confirmacion::{Advertencias, Ninguna, Palabra, Sobrescribir};
-        use crate::menucore::model::{confirmacion_requerida as cr, ConfirmCtx};
+        use crate::menucore::model::Confirmation::{Warnings, Nothing, Word, Overwrite};
+        use crate::menucore::model::{confirmation_required as cr, ConfirmCtx};
         let sin = ConfirmCtx::default();
-        let con_destino = ConfirmCtx { destino_existe: true };
+        let con_destino = ConfirmCtx { dest_exists: true };
 
-        assert_eq!(cr(Action::Clone, &sin), Palabra { es: "COPIAR", en: "COPY" });
-        assert_eq!(cr(Action::Testwrite, &sin), Palabra { es: "ESCRIBIR", en: "WRITE" });
-        assert_eq!(cr(Action::Sanitize, &sin), Palabra { es: "BORRAR", en: "ERASE" });
+        assert_eq!(cr(Action::Clone, &sin), Word { es: "COPIAR", en: "COPY" });
+        assert_eq!(cr(Action::Testwrite, &sin), Word { es: "ESCRIBIR", en: "WRITE" });
+        assert_eq!(cr(Action::Sanitize, &sin), Word { es: "BORRAR", en: "ERASE" });
         // rescue: la pregunta SOLO si la imagen destino ya existe
-        assert_eq!(cr(Action::Rescue, &sin), Advertencias, "destino nuevo: advertencias, sin pregunta");
-        assert_eq!(cr(Action::Rescue, &con_destino), Sobrescribir);
+        assert_eq!(cr(Action::Rescue, &sin), Warnings, "destino nuevo: advertencias, sin pregunta");
+        assert_eq!(cr(Action::Rescue, &con_destino), Overwrite);
         // regen-rango: las advertencias del original, sin palabra que teclear
-        assert_eq!(cr(Action::Regenerate, &sin), Advertencias);
+        assert_eq!(cr(Action::Regenerate, &sin), Warnings);
         // lo no destructivo no tiene puerta
         for a in [
             Action::Scan,
@@ -1906,7 +1906,7 @@ mod tests {
             Action::Speedtest,
             Action::Surfmap,
         ] {
-            assert_eq!(cr(a, &sin), Ninguna, "{a:?} no debe pedir nada");
+            assert_eq!(cr(a, &sin), Nothing, "{a:?} no debe pedir nada");
         }
     }
 

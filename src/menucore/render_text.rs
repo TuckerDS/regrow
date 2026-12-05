@@ -481,14 +481,14 @@ fn opts_efectivos(
 /// El motivo NUNCA se recorta aquí: el frame lo envuelve (jamás trunca un
 /// motivo de puerta).
 fn ajuste_row(r: &model::OptRow) -> String {
-    let mut key: String = textos::t(r.clave).chars().collect();
+    let mut key: String = textos::t(r.key).chars().collect();
     while key.chars().count() < 18 {
         key.push(' ');
     }
     if r.disponible {
-        format!("  {} {} · {}", key, r.valor, r.motivo)
+        format!("  {} {} · {}", key, r.valor, r.reason)
     } else {
-        format!("✗ {} {} · {}", key, r.valor, r.motivo)
+        format!("✗ {} {} · {}", key, r.valor, r.reason)
     }
 }
 
@@ -575,16 +575,16 @@ pub fn launch_lines(
     }
     // La puerta se anuncia con su propia decisión: palabra † o pregunta de
     // sobrescritura (regen-rango y rescue nuevo solo tienen advertencias).
-    match model::confirmacion_requerida(
+    match model::confirmation_required(
         a,
         &model::ConfirmCtx {
-            destino_existe: state.rescue_dest_exists,
+            dest_exists: state.rescue_dest_exists,
         },
     ) {
-        model::Confirmacion::Palabra { es, en } => {
+        model::Confirmation::Word { es, en } => {
             v.push(textos::tf("rt_dagger_confirm", &[&(es), &(en)]));
         }
-        model::Confirmacion::Sobrescribir => {
+        model::Confirmation::Overwrite => {
             v.push(textos::t("rt_img_exists"));
         }
         _ => {}
@@ -3416,11 +3416,11 @@ mod tests {
         (img, ctx)
     }
 
-    fn linea_de<'a>(lines: &'a [String], clave: &str) -> &'a str {
+    fn linea_de<'a>(lines: &'a [String], key: &str) -> &'a str {
         lines
             .iter()
-            .find(|l| l.contains(clave))
-            .unwrap_or_else(|| panic!("el panel no tiene la fila {clave}: {lines:#?}"))
+            .find(|l| l.contains(key))
+            .unwrap_or_else(|| panic!("el panel no tiene la fila {key}: {lines:#?}"))
             .as_str()
     }
 

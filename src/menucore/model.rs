@@ -216,10 +216,10 @@ pub fn detect_list(natives: &[NativeDisk], o: &crate::CommonOpts) -> Vec<MediaIn
 /// las presenta, nunca duplica la regla.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OptRow {
-    pub clave: &'static str,
+    pub key: &'static str,
     pub valor: String,
     pub disponible: bool,
-    pub motivo: String,
+    pub reason: String,
 }
 
 /// Ajustes efectivos de una pasada del motor (RF-4, RF-5). `mode` es el modo
@@ -250,20 +250,20 @@ pub fn effective_options(
 
     let mut rows = Vec::new();
     rows.push(OptRow {
-        clave: "opt_bulk",
+        key: "opt_bulk",
         valor: textos::tf("opt_val_bulk", &[&(bulk_chunk)]),
         disponible: prescan,
-        motivo: if prescan {
+        reason: if prescan {
             textos::t("opt_bulk_m_on")
         } else {
             textos::t("opt_bulk_m_off")
         },
     });
     rows.push(OptRow {
-        clave: "opt_prefetch",
+        key: "opt_prefetch",
         valor: if prefetch { "ON" } else { "OFF" }.to_string(),
         disponible: prefetch,
-        motivo: if o.verify {
+        reason: if o.verify {
             textos::t("opt_prefetch_m_verify")
         } else if o.no_prefetch {
             textos::t("opt_prefetch_m_flag")
@@ -274,10 +274,10 @@ pub fn effective_options(
         },
     });
     rows.push(OptRow {
-        clave: "opt_jobs",
+        key: "opt_jobs",
         valor: if jobs > 1 { jobs.to_string() } else { "OFF".to_string() },
         disponible: jobs > 1,
-        motivo: match jobs_motivo {
+        reason: match jobs_motivo {
             Some(m) => m, // el motivo es el del motor, palabra por palabra
             None if surgical => textos::t("opt_jobs_m_surgical"),
             None if jobs > 1 => textos::tf("opt_jobs_m_ssd", &[&(jobs), &(engine::MAX_JOBS)]),
@@ -290,20 +290,20 @@ pub fn effective_options(
         },
     });
     rows.push(OptRow {
-        clave: "opt_durability",
+        key: "opt_durability",
         valor: textos::tf("opt_val_sync", &[&(sync.word())]),
         disponible: true,
-        motivo: if mode == RunMode::Scan {
+        reason: if mode == RunMode::Scan {
             textos::t("opt_dur_m_scan")
         } else {
             textos::t("opt_dur_m_level")
         },
     });
     rows.push(OptRow {
-        clave: "opt_verify",
+        key: "opt_verify",
         valor: if o.verify { "ON" } else { "OFF" }.to_string(),
         disponible: o.verify && matches!(mode, RunMode::Repair | RunMode::Refresh | RunMode::Regenerate),
-        motivo: match mode {
+        reason: match mode {
             RunMode::Scan => textos::t("opt_verify_m_scan"),
             RunMode::TestWrite => textos::t("opt_verify_m_battery"),
             _ if o.verify => textos::t("opt_verify_m_on"),
@@ -311,10 +311,10 @@ pub fn effective_options(
         },
     });
     rows.push(OptRow {
-        clave: "opt_compare",
+        key: "opt_compare",
         valor: if compare { "ON" } else { "OFF" }.to_string(),
         disponible: compare,
-        motivo: if o.compare.is_some() {
+        reason: if o.compare.is_some() {
             textos::t("opt_cmp_m_explicit")
         } else if compare {
             textos::t("opt_cmp_m_auto_on")
@@ -327,10 +327,10 @@ pub fn effective_options(
         },
     });
     rows.push(OptRow {
-        clave: "opt_prescan",
+        key: "opt_prescan",
         valor: if prescan { "ON" } else { "OFF" }.to_string(),
         disponible: prescan,
-        motivo: if surgical {
+        reason: if surgical {
             textos::t("opt_prescan_m_surgical")
         } else if mode == RunMode::Regenerate {
             textos::t("opt_prescan_m_regen")
@@ -349,14 +349,14 @@ pub fn effective_options(
     if mode == RunMode::Regenerate {
         // la única fila extra: cómo escribe el regenerar (bulk_write_enabled)
         rows.push(OptRow {
-            clave: "opt_bulk_write",
+            key: "opt_bulk_write",
             valor: if bulk_write {
                 textos::tf("opt_val_bulk_write_on", &[&(bulk_chunk)])
             } else {
                 "OFF".to_string()
             },
             disponible: bulk_write,
-            motivo: if bulk_write {
+            reason: if bulk_write {
                 textos::t("opt_bulkw_m_regen")
             } else {
                 textos::t("opt_bulkw_m_sync_sector")
@@ -371,42 +371,42 @@ pub fn effective_options(
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct ConfirmCtx {
     /// la imagen destino de rescue ya existe ⇒ hay que preguntar sobrescritura
-    pub destino_existe: bool,
+    pub dest_exists: bool,
 }
 
 /// Lo que hay que conseguir ANTES de ejecutar una acción (flujo §2). Ninguna
 /// acción destructiva se lanza sin su puerta, y ninguna puerta se inventa.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Confirmacion {
+pub enum Confirmation {
     /// se ejecuta directo (no hay nada que confirmar)
-    Ninguna,
+    Nothing,
     /// hay advertencias que LEER en el panel, pero nada que teclear
-    Advertencias,
+    Warnings,
     /// teclear la palabra (española o inglesa) antes de ejecutar
-    Palabra { es: &'static str, en: &'static str },
+    Word { es: &'static str, en: &'static str },
     /// pregunta sí/no de sobrescritura del destino
-    Sobrescribir,
+    Overwrite,
 }
 
-pub fn confirmacion_requerida(a: Action, ctx: &ConfirmCtx) -> Confirmacion {
-    use Confirmacion::*;
+pub fn confirmation_required(a: Action, ctx: &ConfirmCtx) -> Confirmation {
+    use Confirmation::*;
     match a {
         // †: destructive hasta el punto de pedir una palabra escrita
-        Action::Clone => Palabra { es: "COPIAR", en: "COPY" },
-        Action::Testwrite => Palabra { es: "ESCRIBIR", en: "WRITE" },
-        Action::Sanitize => Palabra { es: "BORRAR", en: "ERASE" },
+        Action::Clone => Word { es: "COPIAR", en: "COPY" },
+        Action::Testwrite => Word { es: "ESCRIBIR", en: "WRITE" },
+        Action::Sanitize => Word { es: "BORRAR", en: "ERASE" },
         // rescue: la pregunta de sobrescritura SOLO si el destino ya existe
         // (no se pregunta por algo que todavía no está)
         Action::Rescue => {
-            if ctx.destino_existe {
-                Sobrescribir
+            if ctx.dest_exists {
+                Overwrite
             } else {
-                Advertencias
+                Warnings
             }
         }
         // regen-rango: las advertencias del original se LEEN en el panel; no hay palabra
-        Action::Regenerate => Advertencias,
-        _ => Ninguna,
+        Action::Regenerate => Warnings,
+        _ => Nothing,
     }
 }
 
@@ -630,10 +630,10 @@ mod tests {
         crate::parse_common(&[])
     }
 
-    fn row<'a>(rows: &'a [OptRow], clave: &str) -> &'a OptRow {
+    fn row<'a>(rows: &'a [OptRow], key: &str) -> &'a OptRow {
         rows.iter()
-            .find(|r| r.clave == clave)
-            .unwrap_or_else(|| panic!("falta la fila {clave}: {:?}", rows.iter().map(|r| r.clave).collect::<Vec<_>>()))
+            .find(|r| r.key == key)
+            .unwrap_or_else(|| panic!("falta la fila {key}: {:?}", rows.iter().map(|r| r.key).collect::<Vec<_>>()))
     }
 
     #[test]
@@ -641,12 +641,12 @@ mod tests {
         let rows = effective_options(Action::Scan, &ficha(MediaKind::Hdd, false), &base_opts(), RunMode::Scan, false);
         assert_eq!(rows.len(), 7, "una fila por ajuste");
         for r in &rows {
-            assert!(!r.motivo.trim().is_empty(), "{:?} sin motivo", r.clave);
+            assert!(!r.reason.trim().is_empty(), "{:?} sin motivo", r.key);
         }
         let j = row(&rows, "opt_jobs");
         assert!(!j.disponible, "en mecánico el paralelismo está apagado");
         assert_eq!(j.valor, "OFF");
-        assert!(j.motivo.contains("mechanical"), "el motivo nombra el medio: {}", j.motivo);
+        assert!(j.reason.contains("mechanical"), "el motivo nombra el medio: {}", j.reason);
         // el barrido bulk es la esencia del scan: disponible y con su chunk real
         let b = row(&rows, "opt_bulk");
         assert!(b.disponible);
@@ -660,7 +660,7 @@ mod tests {
         // durabilidad: el fsync del mapa/estado es siempre garantía del motor
         let d = row(&rows, "opt_durability");
         assert!(d.disponible);
-        assert!(d.motivo.contains("always"), "{}", d.motivo);
+        assert!(d.reason.contains("always"), "{}", d.reason);
     }
 
     #[test]
@@ -669,7 +669,7 @@ mod tests {
         let j = row(&rows, "opt_jobs");
         assert!(j.disponible, "sólido detectado ⇒ jobs disponible");
         assert_eq!(j.valor, "2", "sin flag el motor usa 2 hebras");
-        assert!(j.motivo.contains("solid"), "{}", j.motivo);
+        assert!(j.reason.contains("solid"), "{}", j.reason);
 
         // --jobs 9: el techo es del motor (MAX_JOBS) y el panel lo dice
         let mut o = base_opts();
@@ -678,7 +678,7 @@ mod tests {
         let j = row(&rows, "opt_jobs");
         assert!(j.disponible);
         assert!(j.valor.contains(&engine::MAX_JOBS.to_string()), "recortado al techo: {}", j.valor);
-        assert!(j.motivo.contains("ceiling"), "{}", j.motivo);
+        assert!(j.reason.contains("ceiling"), "{}", j.reason);
 
         // --jobs 1 en mecánico es legítimo: forzar mono-hilo, no es un rechazo
         let mut o = base_opts();
@@ -686,7 +686,7 @@ mod tests {
         let rows = effective_options(Action::Scan, &ficha(MediaKind::Hdd, false), &o, RunMode::Scan, false);
         let j = row(&rows, "opt_jobs");
         assert!(!j.disponible, "con una hebra no hay paralelismo que ofrecer");
-        assert!(j.motivo.contains("single"), "{}", j.motivo);
+        assert!(j.reason.contains("single"), "{}", j.reason);
     }
 
     #[test]
@@ -695,7 +695,7 @@ mod tests {
         let rows = effective_options(Action::Scan, &ficha(MediaKind::Unknown, true), &base_opts(), RunMode::Scan, false);
         let j = row(&rows, "opt_jobs");
         assert!(!j.disponible);
-        assert!(j.motivo.contains("NOT DETECTED"), "honestidad de medio: {}", j.motivo);
+        assert!(j.reason.contains("NOT DETECTED"), "honestidad de medio: {}", j.reason);
         // sobre la copia sí hay barrido bulk y prescan (es un scan normal)
         assert!(row(&rows, "opt_prescan").disponible);
         assert!(row(&rows, "opt_bulk").disponible);
@@ -708,11 +708,11 @@ mod tests {
             let rows = effective_options(Action::Repair, &ficha(MediaKind::Ssd, false), &base_opts(), mode, true);
             let p = row(&rows, "opt_prescan");
             assert!(!p.disponible, "los tramos YA son la lista corta ({mode:?})");
-            assert!(p.motivo.contains("map ranges"), "{}", p.motivo);
+            assert!(p.reason.contains("map ranges"), "{}", p.reason);
             let j = row(&rows, "opt_jobs");
             assert!(!j.disponible, "una pasada quirúrgica es medida, no barrido");
             assert_eq!(j.valor, "OFF");
-            assert!(j.motivo.contains("single"), "{}", j.motivo);
+            assert!(j.reason.contains("single"), "{}", j.reason);
         }
     }
 
@@ -724,7 +724,7 @@ mod tests {
         let p = row(&rows, "opt_prefetch");
         assert_eq!(p.valor, "OFF");
         assert!(!p.disponible, "el motor no anticipa lecturas con --verify");
-        assert!(p.motivo.contains("verification"), "{}", p.motivo);
+        assert!(p.reason.contains("verification"), "{}", p.reason);
         // sin verificación, con prescan ON, la hebra anticipada está disponible
         let rows = effective_options(Action::Scan, &ficha(MediaKind::Hdd, false), &base_opts(), RunMode::Scan, false);
         assert!(row(&rows, "opt_prefetch").disponible);
@@ -748,7 +748,7 @@ mod tests {
             let c = row(&rows, "opt_compare");
             assert_eq!(c.valor, "OFF");
             assert!(!c.disponible);
-            assert!(c.motivo.contains("solid"), "{}", c.motivo);
+            assert!(c.reason.contains("solid"), "{}", c.reason);
         }
         // un valor explícito manda siempre (igual que el motor)
         let mut o = base_opts();
@@ -756,7 +756,7 @@ mod tests {
         let rows = effective_options(Action::Repair, &ficha(MediaKind::Hdd, false), &o, RunMode::Repair, false);
         let c = row(&rows, "opt_compare");
         assert_eq!(c.valor, "ON");
-        assert!(c.motivo.contains("explicit"), "{}", c.motivo);
+        assert!(c.reason.contains("explicit"), "{}", c.reason);
     }
 
     #[test]
@@ -779,7 +779,7 @@ mod tests {
         let rows = effective_options(Action::Regenerate, &ficha(MediaKind::Hdd, false), &o, RunMode::Regenerate, false);
         let w = row(&rows, "opt_bulk_write");
         assert!(!w.disponible);
-        assert!(w.motivo.contains("sector"), "{}", w.motivo);
+        assert!(w.reason.contains("sector"), "{}", w.reason);
     }
 
     #[test]
