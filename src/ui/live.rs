@@ -340,11 +340,11 @@ struct ScreenPainter {
 }
 
 impl View for ScreenPainter {
-    fn viva(&self) -> bool {
+    fn is_live(&self) -> bool {
         true
     }
 
-    fn filas_para(&self, otras: &[&str]) -> Option<usize> {
+    fn rows_for(&self, otras: &[&str]) -> Option<usize> {
         if plano() {
             return None; // sin frame: el contenido sale en pantalla normal
         }
@@ -490,7 +490,7 @@ impl View for ScreenPainter {
     /// tecla. La tecla la interpreta la máquina (Enter/Esc cerrar, q salir).
     /// El título lo trae el renderer desde el catálogo (campo A4: el vivo no
     /// cocina idioma).
-    fn show_cierre(&mut self, title: &str, lines: &[String]) -> Option<Key> {
+    fn show_closure(&mut self, title: &str, lines: &[String]) -> Option<Key> {
         if PLANO.load(Ordering::SeqCst) && !degradado() {
             // sección plana: el flujo de siempre, sin panel
             return None;

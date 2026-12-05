@@ -67,7 +67,7 @@ pub trait View {
     fn show_screen(&mut self, title: &str, lines: &[String]);
     /// El renderer vivo (alt-screen) elige el objetivo en su propia pantalla
     /// OBJETIVO (RF-1, T28); el de texto conserva el selector plano cocido.
-    fn viva(&self) -> bool {
+    fn is_live(&self) -> bool {
         false
     }
     /// Filas que quedan para los datos de una lista tras las líneas que la
@@ -75,7 +75,7 @@ pub trait View {
     /// real de cada acompañante (una barra de objetivo con ruta larga son
     /// tres filas, no una); None = sin límite conocido, que es el plano: allí
     /// las listas salen enteras y no se promete paginación.
-    fn filas_para(&self, _otras: &[&str]) -> Option<usize> {
+    fn rows_for(&self, _otras: &[&str]) -> Option<usize> {
         None
     }
     /// Nota breve que el operador debe ver DESPUÉS de la sección en curso
@@ -115,7 +115,7 @@ pub trait View {
     /// El renderer de texto no añade pantalla: su resumen ya se imprimió y su
     /// flujo de teclas es el de siempre. El título viene del catálogo (como
     /// el de cualquier pantalla): el vivo jamás cocina idioma.
-    fn show_cierre(&mut self, title: &str, lines: &[String]) -> Option<Key> {
+    fn show_closure(&mut self, title: &str, lines: &[String]) -> Option<Key> {
         let _ = (title, lines);
         None
     }
@@ -209,7 +209,7 @@ impl View for TextRenderer {
 /// ESC física, que en un prompt de línea llega como byte `\x1b` suelto
 /// (T39: los prompts planos prometen ESC; si el byte se toma por valor se
 /// fabrican rutas y números fantasma).
-pub fn es_retroceso(s: &str) -> bool {
+pub fn is_back_request(s: &str) -> bool {
     let s = s.trim();
     s.eq_ignore_ascii_case("esc") || s == "\u{1b}"
 }
@@ -232,7 +232,7 @@ fn ask_sector(io: &mut dyn KeyIO, prompt: &str, default: u64, total: u64) -> Opt
     match ask(io, prompt) {
         None => None,
         Some(l) if l.trim().is_empty() => Some(default),
-        Some(l) if es_retroceso(&l) => None,
+        Some(l) if is_back_request(&l) => None,
         Some(l) => match parse_sector(&l, total) {
             Some(v) => Some(v),
             None => {
@@ -480,7 +480,7 @@ fn opts_efectivos(
 /// Fila del panel: marca de puerta apagada + clave alineada + valor + motivo.
 /// El motivo NUNCA se recorta aquí: el frame lo envuelve (jamás trunca un
 /// motivo de puerta).
-fn ajuste_row(r: &model::OptRow) -> String {
+fn tuning_row(r: &model::OptRow) -> String {
     let mut key: String = textos::t(r.key).chars().collect();
     while key.chars().count() < 18 {
         key.push(' ');
@@ -507,8 +507,8 @@ pub fn launch_lines(
     let surgical = ventana.is_some() || o.import_map.is_some();
     if let Some(w) = ventana {
         v.push(String::new());
-        v.push(textos::tf("rt_bisturi_derived", &[&(nombre_archivo(&w.artifact))]));
-        v.push(textos::tf("rt_window_line", &[&(w.start), &(w.end), &(w.sectors), &(tramos_pendentes_menu(w.spans))]));
+        v.push(textos::tf("rt_bisturi_derived", &[&(file_name(&w.artifact))]));
+        v.push(textos::tf("rt_window_line", &[&(w.start), &(w.end), &(w.sectors), &(pending_spans_menu(w.spans))]));
     } else if let Some(imp) = &o.import_map {
         v.push(String::new());
         v.push(textos::tf("rt_bisturi_ajeno", &[&(imp.display())]));
@@ -519,7 +519,7 @@ pub fn launch_lines(
     if let Some(mode) = mode_of_action(a, ctx.pending.as_ref()) {
         let opts = opts_efectivos(o, &state.tuning, ventana);
         for r in model::effective_options(a, &ficha(ctx), &opts, mode, surgical) {
-            v.push(ajuste_row(&r));
+            v.push(tuning_row(&r));
         }
     }
     match a {
@@ -607,13 +607,13 @@ pub fn launch_lines(
 /// tal cual… salvo tras el «cambiar rango» de la pausa (T33): entonces se
 /// pregunta DIRECTAMENTE, con el cursor como default de la respuesta vacía —
 /// aceptar es preservar, cambiar es teclear.
-fn rango_de_lanzamiento(
+fn launch_range(
     io: &mut dyn KeyIO,
     ventana: Option<&IslandWindow>,
     resume_from: Option<&super::super::state::ResumePlan>,
     opciones: &CommonOpts,
     total64: u64,
-    reprogramar: bool,
+    replan: bool,
 ) -> Option<(u64, u64)> {
     match (ventana, resume_from) {
         (Some(w), Some(p)) => Some((
@@ -622,7 +622,7 @@ fn rango_de_lanzamiento(
         )),
         (Some(w), None) => Some((w.start as u64, w.end as u64)),
         (None, Some(p)) => {
-            if reprogramar {
+            if replan {
                 let start = ask_sector(
                     io,
                     &textos::tf("rt_replan_first_q", &[&(p.start)]),
@@ -642,7 +642,7 @@ fn rango_de_lanzamiento(
         }
         (None, None) => {
             let fijo = opciones.start != 0 || opciones.end.is_some();
-            if fijo && !reprogramar {
+            if fijo && !replan {
                 let e = opciones
                     .end
                     .map(|e| (e as u64).min(total64))
@@ -651,12 +651,12 @@ fn rango_de_lanzamiento(
             } else {
                 let d_first = opciones.start as u64;
                 let d_last = opciones.end.map(|e| (e as u64).min(total64)).unwrap_or(total64);
-                let start = if reprogramar {
+                let start = if replan {
                     ask_sector(io, &textos::tf("rt_replan_first_q", &[&d_first]), d_first, total64)?
                 } else {
                     ask_sector(io, &textos::t("rt_first_q"), 0, total64)?
                 };
-                let end = if reprogramar {
+                let end = if replan {
                     ask_sector(io, &textos::tf("rt_replan_last_q", &[&d_last]), d_last, total64)?
                 } else {
                     ask_sector(io, &textos::t("rt_last_q"), total64, total64)?
@@ -671,11 +671,11 @@ fn rango_de_lanzamiento(
 /// elegida, el ajuste del panel, la ventana derivada en trámite y la promesa
 /// de reprogramar rango (T33). Viaja junta porque viaja junta: las cuatro
 /// nacen en la pantalla.
-struct IntencionLanzamiento<'a> {
+struct LaunchIntent<'a> {
     action: Action,
     tuning: &'a super::app::Tuning,
     window: Option<&'a IslandWindow>,
-    reprogramar: bool,
+    replan: bool,
 }
 
 fn run_pipeline(
@@ -683,12 +683,12 @@ fn run_pipeline(
     view: &mut dyn View,
     o: &mut CommonOpts,
     ctx: &mut Ctx,
-    intencion: &IntencionLanzamiento,
+    intencion: &LaunchIntent,
 ) -> Option<RunReport> {
     let action = intencion.action;
     let ajuste = intencion.tuning;
     let ventana = intencion.window;
-    let reprogramar = intencion.reprogramar;
+    let replan = intencion.replan;
     // Reanudar: el checkpoint manda (unidad y modo).
     let cp = if action == Action::Resume {
         let unit = o.id;
@@ -725,7 +725,7 @@ fn run_pipeline(
             Some(l) if l.trim().eq_ignore_ascii_case("y") => {}
             // «esc» del prompt vivo (o la palabra escrita a propósito) es
             // declinación INTENCIONADA: no merece aviso.
-            Some(l) if es_retroceso(&l) => return None,
+            Some(l) if is_back_request(&l) => return None,
             // Tropiezos (vacío, «yy» por autorepeat, «n», cualquier texto):
             // la paridad CLI dice NO, y el operador tiene derecho a saber por
             // qué volvió al menú (campo C 2026-12-04: el silencio era el bug).
@@ -810,13 +810,13 @@ fn run_pipeline(
     }
     let opciones = opts_efectivos(o, ajuste, ventana);
     let total64 = ctx.total as u64;
-    let (start, end) = rango_de_lanzamiento(
+    let (start, end) = launch_range(
         io,
         ventana,
         resume_from.as_ref(),
         &opciones,
         total64,
-        reprogramar,
+        replan,
     )?;
     if start >= end {
         println_safe!("{}", textos::tf("rt_range_empty", &[&(start), &(end), &(ctx.total)]));
@@ -854,7 +854,7 @@ fn run_pipeline(
                     return None;
                 }
             };
-            if let Err(e) = escribir_artefacto_ventana(&maestro, w) {
+            if let Err(e) = write_window_artifact(&maestro, w) {
                 eprintln_safe!("{}", textos::tf("rt_derived_write_err", &[&(w.artifact.display()), &(e)]));
                 return None;
             }
@@ -917,27 +917,27 @@ fn run_pipeline(
 
 /// Lo que la última pasada dejó dicho, para que su cierre pueda mostrarse.
 #[derive(Debug)]
-pub struct ResumenCierre {
+pub struct ClosureSummary {
     /// Filas del resumen, tomadas de los contadores con que el motor cerró.
-    pub lineas: Vec<String>,
+    pub lines: Vec<String>,
     /// La pasada no llegó al final (lo abortó el operador o falló sola).
-    pub abortada: bool,
+    pub aborted: bool,
 }
 
 /// Filas del panel de cierre (mockup CIERRE): el veredicto, el resumen desde el
 /// reporte de la pasada y lo que queda pendiente. Sin pasada previa no inventa
 /// números: dice solo lo que sabe.
-pub fn cierre_lines(ultima: Option<&ResumenCierre>, pendientes: bool) -> Vec<String> {
+pub fn closure_lines(ultima: Option<&ClosureSummary>, pendientes: bool) -> Vec<String> {
     let mut v = Vec::new();
     match ultima {
         Some(r) => {
-            v.push(if r.abortada {
+            v.push(if r.aborted {
                 textos::t("rt_title_interrupted")
             } else {
                 textos::t("rt_title_complete")
             });
             v.push(String::new());
-            v.extend(r.lineas.iter().cloned());
+            v.extend(r.lines.iter().cloned());
             v.push(String::new());
         }
         None => v.push(
@@ -1151,7 +1151,7 @@ pub fn run_maps_view(io: &mut dyn KeyIO, o: &CommonOpts, item: super::app::MapsI
     match item {
         super::app::MapsItem::Stats => crate::mapops::cli_maps(&["status".into(), map_s]),
         super::app::MapsItem::Diff => match ask(io, &textos::t("rt_diff_map_q")) {
-            Some(p) if !p.trim().is_empty() && !es_retroceso(&p) => {
+            Some(p) if !p.trim().is_empty() && !is_back_request(&p) => {
                 crate::mapops::cli_maps(&["diff".into(), map_s, p.trim().to_string()])
             }
             _ => {
@@ -1163,7 +1163,7 @@ pub fn run_maps_view(io: &mut dyn KeyIO, o: &CommonOpts, item: super::app::MapsI
             io,
             &textos::t("rt_export_out_q"),
         ) {
-            Some(p) if !p.trim().is_empty() && !es_retroceso(&p) => {
+            Some(p) if !p.trim().is_empty() && !is_back_request(&p) => {
                 crate::mapops::cli_maps(&["export".into(), map_s, p.trim().to_string()])
             }
             _ => {
@@ -1172,10 +1172,10 @@ pub fn run_maps_view(io: &mut dyn KeyIO, o: &CommonOpts, item: super::app::MapsI
             }
         },
         super::app::MapsItem::Import => match ask(io, &textos::t("rt_import_text_q")) {
-            Some(t) if !t.trim().is_empty() && !es_retroceso(&t) => {
+            Some(t) if !t.trim().is_empty() && !is_back_request(&t) => {
                 let texto = t.trim().to_string();
                 let destino = match ask(io, &textos::t("rt_import_bin_q")) {
-                    Some(d) if !d.trim().is_empty() && !es_retroceso(&d) => d.trim().to_string(),
+                    Some(d) if !d.trim().is_empty() && !is_back_request(&d) => d.trim().to_string(),
                     _ => {
                         let mut s = texto.clone();
                         s.push_str(".map");
@@ -1216,7 +1216,7 @@ pub fn run_maps_view(io: &mut dyn KeyIO, o: &CommonOpts, item: super::app::MapsI
                 None => crate::surfmap::SURFMAP_DEFAULT_CELLS,
             };
             let out = match ask(io, &textos::t("rt_surf_out_q")) {
-                Some(p) if !p.trim().is_empty() && !es_retroceso(&p) => PathBuf::from(p.trim()),
+                Some(p) if !p.trim().is_empty() && !is_back_request(&p) => PathBuf::from(p.trim()),
                 _ => {
                     let mut s = map_s;
                     s.push_str(".surfmap.html");
@@ -1542,7 +1542,7 @@ pub fn group_lines(g: Group) -> Vec<String> {
     }
 }
 
-pub fn objetivo_lines(state: &AppState) -> Vec<String> {
+pub fn target_lines(state: &AppState) -> Vec<String> {
     let mut v = vec![textos::t("obj_title")];
     for (i, m) in state.targets.iter().enumerate() {
         let sel = if i == state.target { "▶ " } else { "  " };
@@ -1562,7 +1562,7 @@ pub fn objetivo_lines(state: &AppState) -> Vec<String> {
     v
 }
 
-pub fn reanudar_lines(state: &AppState) -> Vec<String> {
+pub fn resume_lines(state: &AppState) -> Vec<String> {
     let mut v = vec![textos::t("resume_title")];
     if state.pending.is_empty() {
         v.push(textos::t("resume_none"));
@@ -1574,7 +1574,7 @@ pub fn reanudar_lines(state: &AppState) -> Vec<String> {
     v
 }
 
-pub fn ajuste_lines(state: &AppState, solido: bool) -> Vec<String> {
+pub fn tuning_lines(state: &AppState, solido: bool) -> Vec<String> {
     let a = &state.tuning;
     let durabilidad = match a.sync {
         None => textos::t("adj_sync_auto"),
@@ -1619,7 +1619,7 @@ pub fn ajuste_lines(state: &AppState, solido: bool) -> Vec<String> {
 
 /// Campo del panel AJUSTE a partir del número o del nombre tal cual se
 /// muestra (T29): `1`/`bulk`, `7`/`window`/`ventana`… None = no es campo.
-pub fn ajuste_campo_numero(campo: &str) -> Option<u8> {
+pub fn tuning_field_number(campo: &str) -> Option<u8> {
     match campo.trim().to_ascii_lowercase().as_str() {
         "1" | "bulk" => Some(1),
         "2" | "prefetch" => Some(2),
@@ -1635,7 +1635,7 @@ pub fn ajuste_campo_numero(campo: &str) -> Option<u8> {
 /// Valores cerrados que el subpanel puede ofrecer (T29): exactamente los que
 /// la CLI aceptaría (RF-4). Vacío = campo de valor libre (entrada inline) o
 /// puerta cerrada (jobs sin sólido: la puerta es la respuesta).
-pub fn ajuste_opciones(campo: u8, solido: bool) -> Vec<String> {
+pub fn tuning_options(campo: u8, solido: bool) -> Vec<String> {
     match campo {
         1 => ["128", "256", "512", "1024"].iter().map(|s| s.to_string()).collect(),
         2 => vec!["on".to_string(), "off".to_string()],
@@ -1646,7 +1646,7 @@ pub fn ajuste_opciones(campo: u8, solido: bool) -> Vec<String> {
     }
 }
 
-fn ajuste_actual(state: &AppState, campo: u8) -> String {
+fn tuning_current(state: &AppState, campo: u8) -> String {
     let a = &state.tuning;
     match campo {
         1 => a.bulk.to_string(),
@@ -1676,7 +1676,7 @@ fn ajuste_actual(state: &AppState, campo: u8) -> String {
 /// Filas del subpanel AJUSTE·CAMPO (T29): opciones numeradas con el actual
 /// resaltado (click≡tecla sobre la fila), puerta con motivo si está cerrada,
 /// o la gramática inline del CLI para los campos de valor libre.
-pub fn ajuste_campo_lines(state: &AppState, campo: u8, solido: bool, _dominio: u64) -> Vec<String> {
+pub fn tuning_field_lines(state: &AppState, campo: u8, solido: bool, _dominio: u64) -> Vec<String> {
     let nombre = textos::t(match campo {
         1 => "adj_n1",
         2 => "adj_n2",
@@ -1688,9 +1688,9 @@ pub fn ajuste_campo_lines(state: &AppState, campo: u8, solido: bool, _dominio: u
     });
     let mut v = vec![
         textos::tf("scr_ajuste_campo", &[&(nombre)]),
-        textos::tf("adj_campo_cur", &[&(ajuste_actual(state, campo))]),
+        textos::tf("adj_campo_cur", &[&(tuning_current(state, campo))]),
     ];
-    let opts = ajuste_opciones(campo, solido);
+    let opts = tuning_options(campo, solido);
     if opts.is_empty() {
         if campo == 3 {
             // puerta: mismo motivo que la fila del panel; nada que ofrecer
@@ -1704,7 +1704,7 @@ pub fn ajuste_campo_lines(state: &AppState, campo: u8, solido: bool, _dominio: u
         // pregunta; ponerla también en el frame la pintaba dos veces.
         return v;
     }
-    let actual = ajuste_actual(state, campo);
+    let actual = tuning_current(state, campo);
     for (i, op) in opts.iter().enumerate() {
         if op.eq_ignore_ascii_case(&actual) {
             v.push(format!("  {}. ▶{}◀", i + 1, op));
@@ -1719,7 +1719,7 @@ pub fn ajuste_campo_lines(state: &AppState, campo: u8, solido: bool, _dominio: u
 /// Edición del panel de ajuste: una fila «campo valor…» del operador, con las
 /// MISMAS validaciones y topes que aplicaría la CLI (reject igual, clamp
 /// igual). Err = el motivo honesto que ve el operador; el estado no cambia.
-pub fn ajuste_edit(
+pub fn tuning_edit(
     state: &mut AppState,
     campo: &str,
     args: &[&str],
@@ -1730,7 +1730,7 @@ pub fn ajuste_edit(
     // la intuición del operador es escribir `bulk 256`, no `1 256`). Misma
     // validación y mismos rechazos con motivo. Un campo sin valor ya no es un
     // error: el renderer lo deriva al subpanel de opciones (T29).
-    let campo = match ajuste_campo_numero(campo) {
+    let campo = match tuning_field_number(campo) {
         Some(1) => "1",
         Some(2) => "2",
         Some(3) => "3",
@@ -1853,7 +1853,7 @@ pub fn ajuste_edit(
 /// Con la altura conocida (`state.islotes_filas`, T43) la lista sale por
 /// páginas y una línea dice cuáles muestra y de cuántas; sin altura que
 /// respetar sale entera y no se promete ninguna tecla de página.
-pub fn islotes_lines(state: &AppState, islas: &[crate::mapfile::Island]) -> Vec<String> {
+pub fn islands_lines(state: &AppState, islas: &[crate::mapfile::Island]) -> Vec<String> {
     // Ancho útil máximo del frame: ANCHO_MAX (78) − 2 bordes − 1 margen tras ║.
     const ANCHO_FILA: usize = 75;
     let plural = if islas.len() == 1 { textos::t("isl_singular") } else { textos::t("isl_plural") };
@@ -1952,7 +1952,7 @@ pub fn islotes_lines(state: &AppState, islas: &[crate::mapfile::Island]) -> Vec<
 
 // ---------- pasada-ventana derivada de los islotes (RF-9 · M17) ----------
 
-fn nombre_archivo(p: &Path) -> String {
+fn file_name(p: &Path) -> String {
     p.file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| p.display().to_string())
@@ -1960,7 +1960,7 @@ fn nombre_archivo(p: &Path) -> String {
 
 /// Sufijo del artefacto de ventana derivada: sigue el idioma de la interfaz
 /// (T44: con la UI inglesa el artefacto salía con nombre español).
-fn sufijo_ventana(l: textos::Lang) -> &'static str {
+fn window_suffix(l: textos::Lang) -> &'static str {
     match l {
         textos::Lang::Es => ".ventana.map",
         textos::Lang::En => ".window.map",
@@ -1970,7 +1970,7 @@ fn sufijo_ventana(l: textos::Lang) -> &'static str {
 /// Deriva la ventana de los islotes marcados. Rechaza con su palabra lo que no
 /// puede lanzarse: nada marcado, ninguna entrada pendiente dentro de la
 /// ventana, o coordenadas por encima del dominio que esta versión maneja.
-pub fn ventana_derivada(
+pub fn derived_window(
     state: &AppState,
     maestro: &Path,
     mapa: &crate::mapfile::MapFile,
@@ -1994,7 +1994,7 @@ pub fn ventana_derivada(
         return Err(textos::t("wnd_err_no_ranges"));
     }
     let mut artefacto = maestro.to_string_lossy().into_owned();
-    artefacto.push_str(sufijo_ventana(textos::lang()));
+    artefacto.push_str(window_suffix(textos::lang()));
     Ok(IslandWindow {
         start: start as u32,
         end: end as u32,
@@ -2009,7 +2009,7 @@ pub fn ventana_derivada(
 /// Anuncio de la ventana derivada (ISLOTES → LANZAMIENTO-VENTANA). Como toda
 /// fila de pantalla, cada línea cabe en el ancho útil del frame: aquí no hay
 /// filas numeradas que el click traduzca, pero el envoltado desalinea el frame.
-pub fn ventana_lines(v: &IslandWindow, maestro: &Path) -> Vec<String> {
+pub fn window_lines(v: &IslandWindow, maestro: &Path) -> Vec<String> {
     let marcados = if v.marked == 1 {
         textos::t("wnd_marked1")
     } else {
@@ -2017,15 +2017,15 @@ pub fn ventana_lines(v: &IslandWindow, maestro: &Path) -> Vec<String> {
     };
     vec![
         textos::tf("wnd_summary", &[&(marcados), &(v.start), &(v.end), &(v.sectors), &format!("{:.2}", v.sectors as f64 * 512.0 / 1_048_576.0)]),
-        textos::tf("wnd_ranges", &[&(tramos_pendentes_menu(v.spans))]),
+        textos::tf("wnd_ranges", &[&(pending_spans_menu(v.spans))]),
         textos::t("wnd_master_note"),
-        textos::tf("wnd_files", &[&(nombre_archivo(maestro)), &(nombre_archivo(&v.artifact))]),
+        textos::tf("wnd_files", &[&(file_name(maestro)), &(file_name(&v.artifact))]),
         textos::t("wnd_gates"),
         textos::t("wnd_launch"),
     ]
 }
 
-fn tramos_pendentes_menu(n: usize) -> String {
+fn pending_spans_menu(n: usize) -> String {
     if n == 1 {
         textos::t("wnd_tramo1")
     } else {
@@ -2041,7 +2041,7 @@ fn tramos_pendentes_menu(n: usize) -> String {
 /// misma regla con la que ISLOTES los contó (un hueco vale por pendiente);
 /// dejarlos sin declarar dejaría un artefacto que el motor rechazaría con
 /// razón («sin rangos utilizables»).
-pub fn escribir_artefacto_ventana(
+pub fn write_window_artifact(
     mapa: &crate::mapfile::MapFile,
     v: &IslandWindow,
 ) -> std::io::Result<()> {
@@ -2082,7 +2082,7 @@ pub fn run(o: &CommonOpts) -> ExitCode {
 
 pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> ExitCode {
     let mut o = o0.clone();
-    let mut state = AppState::new(vec![], pendientes_from(&o));
+    let mut state = AppState::new(vec![], pending_from(&o));
     // El panel de ajuste arranca mostrando exactamente lo que la CLI fijó
     // para esta sesión («lo que ves es lo que se aplica»).
     state.tuning = super::app::Tuning::from_opts(&o);
@@ -2096,12 +2096,12 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
     let mut desde_selector = false;
     if let Some(t) = model::from_opts(&o) {
         view.with_plain(&mut |_v| ctx_res = Some(open_ctx(&mut o, &t)));
-    } else if view.viva() {
+    } else if view.is_live() {
         // Bootstrap vivo: el frame OBJETIVO es EL selector. El ctx solo se abre
         // tras la elección — antes no hay unidad que abrir.
         state.targets = model::detect_list(&list_native_disks(), &o);
         loop {
-            let mut lines = objetivo_lines(&state);
+            let mut lines = target_lines(&state);
             if state.targets.is_empty() {
                 lines.insert(1, textos::t("rt_no_native"));
             }
@@ -2118,7 +2118,7 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                 Key::Char('r') => {
                     match ask(io, &textos::t("rt_path_q")) {
                         Some(line) => {
-                            if es_retroceso(&line) {
+                            if is_back_request(&line) {
                                 continue; // Esc en el prompt vivo = cancelar
                             }
                             match model::parse_objective(&line) {
@@ -2203,7 +2203,7 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
         state.go_home();
     }
     // Lo que dejó la última pasada, para que el cierre pueda decirlo.
-    let mut ultimo: Option<ResumenCierre> = None;
+    let mut ultimo: Option<ClosureSummary> = None;
     // Motivo visible del último rechazo en el panel de ajuste: se pinta
     // dentro del frame (un redraw jamás debe borrar un rechazo sin decirlo).
     let mut nota_ajuste: Option<String> = None;
@@ -2226,7 +2226,7 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
         match state.screen {
             Screen::Target => {
                 state.targets = objetivos_for(&o, &ctx);
-                let lines = objetivo_lines(&state);
+                let lines = target_lines(&state);
                 view.show_screen(&textos::t("scr_objetivo"), &lines);
                 let key = match io.read_key(&textos::t("rt_choose_r")) {
                     Some(k) => k,
@@ -2235,7 +2235,7 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                 if key == Key::Char('r') {
                     match ask(io, &textos::t("rt_path_q")) {
                         Some(line) => {
-                            if es_retroceso(&line) {
+                            if is_back_request(&line) {
                                 // Esc en el prompt vivo = cancelar (jamás una ruta)
                             } else {
                                 match model::parse_objective(&line) {
@@ -2340,9 +2340,9 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                 }
             }
             Screen::Resume => {
-                state.pending = pendientes_from(&o);
+                state.pending = pending_from(&o);
                 let mut lines = vec![objective_bar(&ctx)];
-                lines.extend(reanudar_lines(&state));
+                lines.extend(resume_lines(&state));
                 view.show_screen(&textos::t("scr_reanudar"), &lines);
                 let key = match io.read_key(&textos::t("rt_choose")) {
                     Some(k) => k,
@@ -2376,13 +2376,13 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                 if let Some(n) = &nota_ajuste {
                     lines.push(format!("⚠ {n}"));
                 }
-                lines.extend(ajuste_lines(&state, solido));
+                lines.extend(tuning_lines(&state, solido));
                 view.show_screen(&textos::t("scr_ajuste"), &lines);
                 let line = match ask(io, &textos::t("rt_ajuste_q")) {
                     Some(l) => l,
                     None => return ExitCode::SUCCESS,
                 };
-                if line.trim().is_empty() || es_retroceso(&line) {
+                if line.trim().is_empty() || is_back_request(&line) {
                     state.next(Key::Esc);
                     nota_ajuste = None;
                     continue;
@@ -2393,13 +2393,13 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                 // T29 (RF-5): pulsar un campo solo (número o nombre) abre su
                 // pantalla intermedia de opciones; ya no es un error.
                 if args.is_empty() {
-                    if let Some(nn) = ajuste_campo_numero(campo) {
+                    if let Some(nn) = tuning_field_number(campo) {
                         state.go(Screen::TuningField(nn));
                         nota_ajuste = None;
                         continue;
                     }
                 }
-                match ajuste_edit(&mut state, campo, &args, solido, dominio) {
+                match tuning_edit(&mut state, campo, &args, solido, dominio) {
                     Ok(()) => nota_ajuste = None,
                     Err(e) => nota_ajuste = Some(e),
                 }
@@ -2417,16 +2417,16 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                 if let Some(nn) = &nota_ajuste {
                     lines.push(format!("⚠ {nn}"));
                 }
-                lines.extend(ajuste_campo_lines(&state, n, solido, dominio));
+                lines.extend(tuning_field_lines(&state, n, solido, dominio));
                 view.show_screen(&textos::t("scr_ajuste"), &lines);
-                let opts = ajuste_opciones(n, solido);
+                let opts = tuning_options(n, solido);
                 if opts.is_empty() {
                     let line = match ask(io, &textos::t("adj_campo_q")) {
                         Some(l) => l,
                         None => return ExitCode::SUCCESS,
                     };
                     let t = line.trim();
-                    if t.is_empty() || es_retroceso(t) {
+                    if t.is_empty() || is_back_request(t) {
                         state.next(Key::Esc);
                         nota_ajuste = None;
                         continue;
@@ -2436,7 +2436,7 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                     // la fila 7 del panel)
                     let args: Vec<&str> =
                         if n == 7 && args.as_slice() == ["0"] { Vec::new() } else { args };
-                    match ajuste_edit(&mut state, &n.to_string(), &args, solido, dominio) {
+                    match tuning_edit(&mut state, &n.to_string(), &args, solido, dominio) {
                         Ok(()) => nota_ajuste = None,
                         Err(e) => nota_ajuste = Some(e),
                     }
@@ -2448,7 +2448,7 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                 };
                 match key {
                     Key::Num(k) if k >= 1 && k <= opts.len() => {
-                        match ajuste_edit(
+                        match tuning_edit(
                             &mut state,
                             &n.to_string(),
                             &[&opts[k - 1]],
@@ -2556,14 +2556,14 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                 // lanzar). El maestro solo se lee, como en la lista.
                 let derivada: Option<Result<IslandWindow, String>> = o.map_path.as_ref().map(|mp| {
                     match crate::mapfile::MapFile::load(mp) {
-                        Ok(mapa) => ventana_derivada(&state, mp, &mapa),
+                        Ok(mapa) => derived_window(&state, mp, &mapa),
                         Err(e) => Err(textos::tf("rt_map_read_err", &[&(e)])),
                     }
                 });
                 match derivada {
                     Some(Ok(v)) => {
                         let mut lines = vec![objective_bar(&ctx)];
-                        lines.extend(ventana_lines(&v, o.map_path.as_ref().unwrap()));
+                        lines.extend(window_lines(&v, o.map_path.as_ref().unwrap()));
                         view.show_screen(&textos::t("scr_islotes_ventana"), &lines);
                         let key = match io.read_key(&textos::t("rt_wnd_launch_q")) {
                             Some(k) => k,
@@ -2620,7 +2620,7 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                 // el que la pasada dejó junto al objetivo y lo dice en pantalla.
                 let mut heredado: Option<PathBuf> = None;
                 if o.map_path.is_none() {
-                    if let Some(m) = mapa_heredado(&ctx.target) {
+                    if let Some(m) = inherited_map(&ctx.target) {
                         o.map_path = Some(m.clone());
                         heredado = Some(m);
                     }
@@ -2667,12 +2667,12 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                         }
                         let acompañan: Vec<&str> =
                             acompañantes.iter().map(|s| s.as_str()).collect();
-                        state.fit_islands(view.filas_para(&acompañan).unwrap_or(0));
+                        state.fit_islands(view.rows_for(&acompañan).unwrap_or(0));
                         let mut lines = vec![acompañantes[0].clone()];
                         if let Some(m) = &heredado {
                             lines.push(textos::tf("rt_map_adopted", &[&(m.display())]));
                         }
-                        lines.extend(islotes_lines(&state, &islas));
+                        lines.extend(islands_lines(&state, &islas));
                         if let Some(nn) = &nota_islotes {
                             lines.push(nn.clone());
                         }
@@ -2731,7 +2731,7 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                     }
                     None => {
                         let mut lines = vec![objective_bar(&ctx)];
-                        lines.extend(islotes_sin_mapfile(&state));
+                        lines.extend(islands_without_map(&state));
                         lines.push(textos::t("esc_back"));
                         view.show_screen(&textos::t("scr_islotes"), &lines);
                         match io.read_key(&textos::t("esc_back_q")) {
@@ -2765,7 +2765,7 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                 // El vivo pinta el cierre con el resumen de la pasada y espera la
                 // tecla; el renderer de texto no pinta nada (su resumen ya se
                 // imprimió) y conserva el flujo de teclas de siempre.
-                match view.show_cierre(&textos::t("scr_cierre"), &cierre_lines(ultimo.as_ref(), pendientes)) {
+                match view.show_closure(&textos::t("scr_cierre"), &closure_lines(ultimo.as_ref(), pendientes)) {
                     Some(k) => {
                         if matches!(state.next(k), Transition::Quit) {
                             return ExitCode::SUCCESS;
@@ -2799,7 +2799,7 @@ fn launch_action(
     ctx: &mut Ctx,
     state: &mut AppState,
     a: Action,
-    ultimo: &mut Option<ResumenCierre>,
+    ultimo: &mut Option<ClosureSummary>,
 ) {
     match a {
         Action::Recover => {
@@ -2836,12 +2836,12 @@ fn launch_action(
         _ => {
             // T33: si la pausa pidió cambiar rango, este lanzamiento pregunta el
             // rango (con el cursor como default); la promesa es de una vuelta.
-            let reprogramar = std::mem::take(&mut state.replan_range);
-            let intencion = IntencionLanzamiento {
+            let replan = std::mem::take(&mut state.replan_range);
+            let intencion = LaunchIntent {
                 action: a,
                 tuning: &state.tuning,
                 window: state.window.as_ref(),
-                reprogramar,
+                replan,
             };
             let vista = match run_pipeline(io, view, o, ctx, &intencion) {
                 Some(v) => v,
@@ -2852,9 +2852,9 @@ fn launch_action(
                     return;
                 }
             };
-            *ultimo = Some(ResumenCierre {
-                lineas: vista.summary,
-                abortada: vista.code != ExitCode::SUCCESS,
+            *ultimo = Some(ClosureSummary {
+                lines: vista.summary,
+                aborted: vista.code != ExitCode::SUCCESS,
             });
             // Si la pausa pidió cambiar rango o modo, el checkpoint YA lo escribió
             // el motor al abortar: lo único que cambia es adónde vuelve el menú.
@@ -2865,7 +2865,7 @@ fn launch_action(
             // tramo en el artefacto derivado y el maestro no cambió — si allí
             // siguen habiendo islotes, el cierre los ofrece (ISLOTES) en lugar de
             // afirmar que no queda nada pendiente.
-            let maestro_con_islas = maestro_pendiente(state.window.as_ref());
+            let maestro_con_islas = master_pending(state.window.as_ref());
             if maestro_con_islas {
                 println_safe!("{}", textos::t("rt_master_still"));
             }
@@ -2873,7 +2873,7 @@ fn launch_action(
             // lo hereda — los visores de MAPAS e ISLOTES trabajan sobre él sin
             // que nadie tenga que recordarlo — y el heredado se nombra.
             if o.map_path.is_none() {
-                if let Some(m) = mapa_heredado(&ctx.target) {
+                if let Some(m) = inherited_map(&ctx.target) {
                     o.map_path = Some(m.clone());
                     view.nota(&textos::tf("rt_map_adopted", &[&(m.display())]));
                 }
@@ -2893,7 +2893,7 @@ fn launch_action(
 /// relleno, `<imagen>.clone.map` de la copia). Solo se hereda el que EXISTE
 /// junto al objetivo: un mapa jamás se inventa. Un disco crudo no tiene
 /// convención de nombre, así que ahí no hay nada que heredar.
-pub fn mapa_heredado(target: &super::model::Objective) -> Option<PathBuf> {
+pub fn inherited_map(target: &super::model::Objective) -> Option<PathBuf> {
     let p = match target {
         Objective::Image(p) => p,
         Objective::Raw(_) => return None,
@@ -2911,14 +2911,14 @@ pub fn mapa_heredado(target: &super::model::Objective) -> Option<PathBuf> {
 /// que la pasada registró. Cerró limpia → la palabra honesta («no damage
 /// recorded»); quedó daño → se dice cómo señalar el mapa; sin pasada reciente
 /// no se afirma nada y queda la pista de siempre.
-pub fn islotes_sin_mapfile(state: &AppState) -> Vec<String> {
+pub fn islands_without_map(state: &AppState) -> Vec<String> {
     match state.damage_logged {
         Some(false) => vec![textos::t("isl_no_damage")],
         _ => vec![textos::t("isl_need_map")],
     }
 }
 
-pub fn maestro_pendiente(ventana: Option<&IslandWindow>) -> bool {
+pub fn master_pending(ventana: Option<&IslandWindow>) -> bool {
     ventana
         .map(|w| match crate::mapfile::MapFile::load(&w.master) {
             Ok(m) => !m.islands().is_empty(),
@@ -2944,7 +2944,7 @@ pub fn objetivos_for(o: &CommonOpts, ctx: &Ctx) -> Vec<super::model::MediaInfo> 
     list
 }
 
-pub fn pendientes_from(o: &CommonOpts) -> Vec<super::app::PendingRun> {
+pub fn pending_from(o: &CommonOpts) -> Vec<super::app::PendingRun> {
     list_pending(&o.log_dir)
         .into_iter()
         .map(|(unit, cp)| super::app::PendingRun {
@@ -3032,14 +3032,14 @@ mod tests {
 
     #[test]
     fn el_cierre_del_panel_dice_veredicto_resumen_y_checkpoint() {
-        let r = ResumenCierre {
-            lineas: vec![
+        let r = ClosureSummary {
+            lines: vec![
                 "inspeccionados 1024 · dañados detectados 2 · recuperados 2".to_string(),
                 "durabilidad: 39 descargas (813 ms de coste medido)".to_string(),
             ],
-            abortada: true,
+            aborted: true,
         };
-        let txt = cierre_lines(Some(&r), true).join("\n");
+        let txt = closure_lines(Some(&r), true).join("\n");
         assert!(txt.contains("INTERRUPTED PASS"), "{txt}");
         assert!(
             !txt.contains("COMPLETE PASS"),
@@ -3051,16 +3051,16 @@ mod tests {
         assert!(txt.contains("resume checkpoint"), "{txt}");
 
         // sin reporte (camino degradado): no se inventan contadores
-        let txt2 = cierre_lines(None, true).join("\n");
+        let txt2 = closure_lines(None, true).join("\n");
         assert!(txt2.contains("resume checkpoint"), "{txt2}");
         assert!(!txt2.contains("inspeccionados"), "sin reporte no hay números: {txt2}");
 
         // pasada completa: no se promete una reanudación que no existe
-        let completo = ResumenCierre {
-            lineas: vec!["inspeccionados 64".to_string()],
-            abortada: false,
+        let completo = ClosureSummary {
+            lines: vec!["inspeccionados 64".to_string()],
+            aborted: false,
         };
-        let txt3 = cierre_lines(Some(&completo), false).join("\n");
+        let txt3 = closure_lines(Some(&completo), false).join("\n");
         assert!(txt3.contains("COMPLETE PASS"), "{txt3}");
         assert!(txt3.contains("nothing remains pending"), "{txt3}");
         assert!(!txt3.contains("resume checkpoint"), "{txt3}");
@@ -3078,7 +3078,7 @@ mod tests {
             }
         }
         let mut v = SoloTexto;
-        assert_eq!(v.show_cierre("PASS CLOSE", &cierre_lines(None, false)), None);
+        assert_eq!(v.show_closure("PASS CLOSE", &closure_lines(None, false)), None);
     }
 
     #[test]
@@ -3512,15 +3512,15 @@ mod tests {
         assert_eq!(group_lines(Group::Runs)[0], "GROUP · PASSES");
         assert_eq!(group_lines(Group::Media)[3], " 3. Multipattern battery († WRITE: writes 00/AA/55/FF and restores)");
         let state = AppState::new(vec![], vec![]);
-        assert!(objetivo_lines(&state)[0].starts_with("OBJECTIVE SELECTION"));
-        assert!(reanudar_lines(&state)[0].starts_with("RESUME"));
-        assert!(ajuste_lines(&state, false)[0].starts_with("PASS SETTING"));
+        assert!(target_lines(&state)[0].starts_with("OBJECTIVE SELECTION"));
+        assert!(resume_lines(&state)[0].starts_with("RESUME"));
+        assert!(tuning_lines(&state, false)[0].starts_with("PASS SETTING"));
     }
 
     #[test]
     fn el_panel_de_ajuste_muestra_cada_campo_con_su_puerta_real() {
         let mut state = AppState::new(vec![], vec![]);
-        let sin_solido = ajuste_lines(&state, false);
+        let sin_solido = tuning_lines(&state, false);
         // jobs: inhabilitado CON MOTIVO cuando no hay sólido detectado (RF-5)
         let jobs = sin_solido.iter().find(|l| l.contains("jobs")).expect("fila jobs");
         assert!(jobs.contains("solid state not detected"), "{jobs}");
@@ -3539,7 +3539,7 @@ mod tests {
             .iter()
             .any(|l| l.contains("CANNOT offer what the CLI would reject")));
         // con sólido detectado, la fila jobs deja de hablar de rechazo
-        let con_solido = ajuste_lines(&state, true);
+        let con_solido = tuning_lines(&state, true);
         let jobs = con_solido.iter().find(|l| l.contains("jobs")).expect("fila jobs");
         assert!(!jobs.contains("not detected"), "{jobs}");
         // lo declarado se ve en su fila
@@ -3547,7 +3547,7 @@ mod tests {
         state.tuning.block_cap = 512;
         state.tuning.retries = 2;
         state.tuning.window = Some((10, 100));
-        let v = ajuste_lines(&state, true);
+        let v = tuning_lines(&state, true);
         assert!(v.iter().any(|l| l.contains("[256]")), "{v:#?}");
         assert!(v.iter().any(|l| l.contains("block [512]") && l.contains("retries [2]")), "{v:#?}");
         assert!(v.iter().any(|l| l.contains("10..100")), "{v:#?}");
@@ -3557,77 +3557,77 @@ mod tests {
     fn la_edicion_del_panel_aplica_lo_que_la_cli_acepta_y_rechaza_lo_demás() {
         let mut st = AppState::new(vec![], vec![]);
         // 1 bulk: solo la lista del motor
-        assert!(ajuste_edit(&mut st, "1", &["384"], false, 100).is_err());
+        assert!(tuning_edit(&mut st, "1", &["384"], false, 100).is_err());
         assert_eq!(st.tuning.bulk, 1024, "un rechazo no cambia nada");
-        assert!(ajuste_edit(&mut st, "1", &["256"], false, 100).is_ok());
+        assert!(tuning_edit(&mut st, "1", &["256"], false, 100).is_ok());
         assert_eq!(st.tuning.bulk, 256);
-        assert!(ajuste_edit(&mut st, "1", &["veintiséis"], false, 100).is_err());
+        assert!(tuning_edit(&mut st, "1", &["veintiséis"], false, 100).is_err());
         // 2 prefetch on/off
-        assert!(ajuste_edit(&mut st, "2", &["off"], false, 100).is_ok());
+        assert!(tuning_edit(&mut st, "2", &["off"], false, 100).is_ok());
         assert!(!st.tuning.prefetch);
         // 3 jobs: sin sólido, err CON motivo visible (como el error CLI)
-        let e = ajuste_edit(&mut st, "3", &["4"], false, 100).unwrap_err();
+        let e = tuning_edit(&mut st, "3", &["4"], false, 100).unwrap_err();
         assert!(e.contains("solid"), "{e}");
         assert_eq!(st.tuning.jobs, None);
-        assert!(ajuste_edit(&mut st, "3", &["9"], true, 100).is_ok());
+        assert!(tuning_edit(&mut st, "3", &["9"], true, 100).is_ok());
         assert_eq!(st.tuning.jobs, Some(crate::engine::MAX_JOBS));
         // 4 sync: los niveles de --sync; auto = None
-        assert!(ajuste_edit(&mut st, "4", &["checkpoint"], false, 100).is_ok());
+        assert!(tuning_edit(&mut st, "4", &["checkpoint"], false, 100).is_ok());
         assert_eq!(st.tuning.sync, Some(crate::engine::SyncLevel::Checkpoint));
-        assert!(ajuste_edit(&mut st, "4", &["auto"], false, 100).is_ok());
+        assert!(tuning_edit(&mut st, "4", &["auto"], false, 100).is_ok());
         assert_eq!(st.tuning.sync, None);
-        assert!(ajuste_edit(&mut st, "4", &["cuando-quieran-los-ángeles"], false, 100).is_err());
+        assert!(tuning_edit(&mut st, "4", &["cuando-quieran-los-ángeles"], false, 100).is_err());
         // 5 compare auto/on/off
-        assert!(ajuste_edit(&mut st, "5", &["on"], false, 100).is_ok());
+        assert!(tuning_edit(&mut st, "5", &["on"], false, 100).is_ok());
         assert_eq!(st.tuning.compare, Some(true));
-        assert!(ajuste_edit(&mut st, "5", &["auto"], false, 100).is_ok());
+        assert!(tuning_edit(&mut st, "5", &["auto"], false, 100).is_ok());
         assert_eq!(st.tuning.compare, None);
         // 6 bloque + reintentos (topes CLI aplicados, no inventados)
-        assert!(ajuste_edit(&mut st, "6", &["256", "2"], false, 100).is_ok());
+        assert!(tuning_edit(&mut st, "6", &["256", "2"], false, 100).is_ok());
         assert_eq!((st.tuning.block_cap, st.tuning.retries), (256, 2));
-        assert!(ajuste_edit(&mut st, "6", &["256"], false, 100).is_err(), "faltan valores");
+        assert!(tuning_edit(&mut st, "6", &["256"], false, 100).is_err(), "faltan valores");
         // 7 ventana validada contra el mapa
-        assert!(ajuste_edit(&mut st, "7", &["10", "150"], false, 100).is_err(), "no puede ser mayor que el mapa");
+        assert!(tuning_edit(&mut st, "7", &["10", "150"], false, 100).is_err(), "no puede ser mayor que el mapa");
         assert_eq!(st.tuning.window, None);
-        assert!(ajuste_edit(&mut st, "7", &["10", "100"], false, 100).is_ok());
+        assert!(tuning_edit(&mut st, "7", &["10", "100"], false, 100).is_ok());
         assert_eq!(st.tuning.window, Some((10, 100)));
-        assert!(ajuste_edit(&mut st, "7", &[], false, 100).is_ok(), "vacío = mapa completo");
+        assert!(tuning_edit(&mut st, "7", &[], false, 100).is_ok(), "vacío = mapa completo");
         assert_eq!(st.tuning.window, None);
         // campo que no existe en el panel
-        assert!(ajuste_edit(&mut st, "9", &["1"], false, 100).is_err());
+        assert!(tuning_edit(&mut st, "9", &["1"], false, 100).is_err());
     }
 
     #[test]
     fn el_subpanel_de_ajuste_lista_las_opciones_cerradas_con_su_puerta() {
         // T29 (RF-5, aclaración 2026-12-03): los valores cerrados se eligen en
         // un menú de opciones; la puerta (jobs sin sólido) no ofrece valores.
-        assert_eq!(ajuste_opciones(1, false), vec!["128", "256", "512", "1024"]);
-        assert_eq!(ajuste_opciones(2, true), vec!["on", "off"]);
-        assert_eq!(ajuste_opciones(3, false), Vec::<String>::new(), "puerta: nada que ofrecer");
-        assert_eq!(ajuste_opciones(3, true), vec!["1", "2", "3", "4"]);
-        assert_eq!(ajuste_opciones(4, false), vec!["auto", "off", "checkpoint", "every", "sector"]);
-        assert_eq!(ajuste_opciones(5, false), vec!["auto", "on", "off"]);
-        assert!(ajuste_opciones(6, false).is_empty(), "valor libre: entrada inline");
-        assert!(ajuste_opciones(7, false).is_empty(), "valor libre: entrada inline");
+        assert_eq!(tuning_options(1, false), vec!["128", "256", "512", "1024"]);
+        assert_eq!(tuning_options(2, true), vec!["on", "off"]);
+        assert_eq!(tuning_options(3, false), Vec::<String>::new(), "puerta: nada que ofrecer");
+        assert_eq!(tuning_options(3, true), vec!["1", "2", "3", "4"]);
+        assert_eq!(tuning_options(4, false), vec!["auto", "off", "checkpoint", "every", "sector"]);
+        assert_eq!(tuning_options(5, false), vec!["auto", "on", "off"]);
+        assert!(tuning_options(6, false).is_empty(), "valor libre: entrada inline");
+        assert!(tuning_options(7, false).is_empty(), "valor libre: entrada inline");
         // número o nombre del panel → mismo campo; lo demás no es campo
-        assert_eq!(ajuste_campo_numero("3"), Some(3));
-        assert_eq!(ajuste_campo_numero("Bulk"), Some(1));
-        assert_eq!(ajuste_campo_numero("ventana"), Some(7));
-        assert_eq!(ajuste_campo_numero("256"), None);
-        assert_eq!(ajuste_campo_numero("9"), None);
+        assert_eq!(tuning_field_number("3"), Some(3));
+        assert_eq!(tuning_field_number("Bulk"), Some(1));
+        assert_eq!(tuning_field_number("ventana"), Some(7));
+        assert_eq!(tuning_field_number("256"), None);
+        assert_eq!(tuning_field_number("9"), None);
     }
 
     #[test]
     fn las_filas_del_subpanel_resaltan_el_actual_y_la_puerta() {
         let mut st = AppState::new(vec![], vec![]);
-        ajuste_edit(&mut st, "1", &["256"], false, 100).unwrap();
-        let v = ajuste_campo_lines(&st, 1, false, 100);
+        tuning_edit(&mut st, "1", &["256"], false, 100).unwrap();
+        let v = tuning_field_lines(&st, 1, false, 100);
         assert!(v.iter().any(|l| l.contains("128")), "{v:#?}");
         assert!(v.iter().any(|l| l.contains("▶256")), "{v:#?}");
-        let door = ajuste_campo_lines(&st, 3, false, 100);
+        let door = tuning_field_lines(&st, 3, false, 100);
         assert!(door.iter().any(|l| l.contains("solid")), "la puerta con su motivo: {door:#?}");
         assert!(!door.iter().any(|l| l.contains(" 1. 1")), "no ofrecer lo que la CLI rechazaría");
-        let libre = ajuste_campo_lines(&st, 7, false, 100);
+        let libre = tuning_field_lines(&st, 7, false, 100);
         assert!(libre.iter().any(|l| l.contains("0")), "ventana: 0 = mapa completo: {libre:#?}");
     }
 
@@ -3637,23 +3637,23 @@ mod tests {
         // nombre, no el número (la pista del panel ya muestra ambos). Los
         // nombres aceptan los MISMOS valores y validaciones que los números.
         let mut st = AppState::new(vec![], vec![]);
-        assert!(ajuste_edit(&mut st, "bulk", &["256"], false, 100).is_ok());
+        assert!(tuning_edit(&mut st, "bulk", &["256"], false, 100).is_ok());
         assert_eq!(st.tuning.bulk, 256);
-        assert!(ajuste_edit(&mut st, "PREFETCH", &["off"], false, 100).is_ok());
+        assert!(tuning_edit(&mut st, "PREFETCH", &["off"], false, 100).is_ok());
         assert!(!st.tuning.prefetch);
         // el nombre conserva el rechazo con motivo visible
-        let e = ajuste_edit(&mut st, "jobs", &["4"], false, 100).unwrap_err();
+        let e = tuning_edit(&mut st, "jobs", &["4"], false, 100).unwrap_err();
         assert!(e.contains("solid"), "{e}");
-        assert!(ajuste_edit(&mut st, "durability", &["checkpoint"], false, 100).is_ok());
+        assert!(tuning_edit(&mut st, "durability", &["checkpoint"], false, 100).is_ok());
         assert_eq!(st.tuning.sync, Some(crate::engine::SyncLevel::Checkpoint));
-        assert!(ajuste_edit(&mut st, "verify", &["on"], false, 100).is_ok());
+        assert!(tuning_edit(&mut st, "verify", &["on"], false, 100).is_ok());
         assert_eq!(st.tuning.compare, Some(true));
-        assert!(ajuste_edit(&mut st, "block", &["512", "2"], false, 100).is_ok());
+        assert!(tuning_edit(&mut st, "block", &["512", "2"], false, 100).is_ok());
         assert_eq!((st.tuning.block_cap, st.tuning.retries), (512, 2));
-        assert!(ajuste_edit(&mut st, "window", &["10", "100"], false, 100).is_ok());
+        assert!(tuning_edit(&mut st, "window", &["10", "100"], false, 100).is_ok());
         assert_eq!(st.tuning.window, Some((10, 100)));
         // un nombre que no existe en el panel avisa igual que un número falso
-        assert!(ajuste_edit(&mut st, "cache", &["1"], false, 100).is_err());
+        assert!(tuning_edit(&mut st, "cache", &["1"], false, 100).is_err());
     }
 
     #[test]
@@ -3750,7 +3750,7 @@ mod tests {
             })
             .collect();
         st.marked = vec![1];
-        let v = islotes_lines(&st, &islas);
+        let v = islands_lines(&st, &islas);
         assert!(v[0].contains("3 islets"), "{v:#?}");
         // T47: con más de un islote, la nota de fusión va bajo el título.
         assert!(v[1].contains("fuse adjacent"), "nota de fusión: {}", v[1]);
@@ -3793,7 +3793,7 @@ mod tests {
                 retries_max: 255,
             },
         ];
-        let v = islotes_lines(&st, &islas);
+        let v = islands_lines(&st, &islas);
         for l in &v[1..=3] {
             // la nota de fusión también tiene que caber entera
             assert!(l.chars().count() <= 75, "fila de {} columnas: {}", l.chars().count(), l);
@@ -3812,14 +3812,14 @@ mod tests {
         let img = dir.join("fase3.img");
         fs::write(&img, vec![0u8; 512]).unwrap();
         assert_eq!(
-            mapa_heredado(&Objective::Image(img.clone())),
+            inherited_map(&Objective::Image(img.clone())),
             None,
             "sin sidecar no hay nada que heredar"
         );
         let mapa = dir.join("fase3.img.map");
         fs::write(&mapa, b"x").unwrap();
         assert_eq!(
-            mapa_heredado(&Objective::Image(img.clone())),
+            inherited_map(&Objective::Image(img.clone())),
             Some(mapa.clone()),
             "la convención del rescate es <imagen-destino>.map"
         );
@@ -3827,12 +3827,12 @@ mod tests {
         let copia = dir.join("fase3.img.clone.map");
         fs::write(&copia, b"x").unwrap();
         assert_eq!(
-            mapa_heredado(&Objective::Image(img.clone())),
+            inherited_map(&Objective::Image(img.clone())),
             Some(copia),
             "la copia deja <imagen>.clone.map"
         );
         assert_eq!(
-            mapa_heredado(&Objective::Raw(PathBuf::from("/dev/rdisk9"))),
+            inherited_map(&Objective::Raw(PathBuf::from("/dev/rdisk9"))),
             None,
             "un disco crudo no tiene convención de nombre: nada que heredar"
         );
@@ -3938,7 +3938,7 @@ mod tests {
         // fija. Sin daño registrado la palabra honesta; con daño, dónde vive.
         let mut st = AppState::new(vec![], vec![]);
         st.damage_logged = Some(false);
-        let v = islotes_sin_mapfile(&st);
+        let v = islands_without_map(&st);
         assert!(
             v.iter().any(|l| l.contains("no damage recorded")),
             "cierre limpio: {:?} {:?}",
@@ -3946,7 +3946,7 @@ mod tests {
             v.get(2)
         );
         st.damage_logged = Some(true);
-        let v = islotes_sin_mapfile(&st);
+        let v = islands_without_map(&st);
         assert!(v.iter().any(|l| l.contains("--map")), "{:#?}", v);
         assert!(
             !v.iter().any(|l| l.contains("no damage recorded")),
@@ -3954,7 +3954,7 @@ mod tests {
             v[1]
         );
         st.damage_logged = None;
-        let v = islotes_sin_mapfile(&st);
+        let v = islands_without_map(&st);
         assert!(v.iter().any(|l| l.contains("--map")), "{:#?}", v);
     }
 
@@ -3992,7 +3992,7 @@ mod tests {
             .collect();
         st.fit_islands(20);
         st.islands_page = 7;
-        let v = islotes_lines(&st, &islas);
+        let v = islands_lines(&st, &islas);
         // título + nota de fusión (T47) + 20 filas + paginador + nota del maestro
         assert_eq!(v.len(), 24, "{:#?}", v);
         assert!(
@@ -4033,7 +4033,7 @@ mod tests {
                 end: i.start + i.len,
             })
             .collect();
-        let v = islotes_lines(&st, &islas);
+        let v = islands_lines(&st, &islas);
         assert_eq!(v.len(), 944, "título + nota de fusión + 941 filas + nota del maestro");
         assert!(!v.iter().any(|l| l.contains("[n]")), "{:#?}", v[1]);
         assert!(v[942].starts_with(" □ 941."), "la última fila sigue ahí: {}", v[942]);
@@ -4061,14 +4061,14 @@ mod tests {
         // pregunta y el ask libre la imprimía otra vez: fila duplicada.
         let st = AppState::new(vec![], vec![]);
         for campo in [6u8, 7u8] {
-            let v = ajuste_campo_lines(&st, campo, false, 1000);
+            let v = tuning_field_lines(&st, campo, false, 1000);
             assert!(
                 !v.iter().any(|l| *l == textos::t("adj_campo_q")),
                 "campo {campo}: la pregunta la estrena el ask: {v:?}"
             );
         }
         // Con opciones numeradas no hay ask libre: ahí la guía del frame se queda.
-        let v = ajuste_campo_lines(&st, 1, false, 1000);
+        let v = tuning_field_lines(&st, 1, false, 1000);
         assert!(
             v.iter().any(|l| *l == textos::t("adj_campo_q")),
             "con opciones la guía sigue en el frame: {v:?}"
@@ -4096,8 +4096,8 @@ mod tests {
     #[test]
     fn el_artefacto_de_ventana_sigue_el_idioma_de_la_interfaz() {
         // T44: con la UI inglesa el artefacto salía con nombre español.
-        assert_eq!(sufijo_ventana(textos::Lang::En), ".window.map");
-        assert_eq!(sufijo_ventana(textos::Lang::Es), ".ventana.map");
+        assert_eq!(window_suffix(textos::Lang::En), ".window.map");
+        assert_eq!(window_suffix(textos::Lang::Es), ".ventana.map");
     }
 
     #[test]
@@ -4112,20 +4112,20 @@ mod tests {
         // Vacío preserva el cursor exacto donde la pasada lo dejó.
         let mut io = ScriptIO::new(vec!["", ""]);
         assert_eq!(
-            rango_de_lanzamiento(&mut io, None, Some(&plan), &o, 1000, true),
+            launch_range(&mut io, None, Some(&plan), &o, 1000, true),
             Some((500, 1000))
         );
         // Teclear cambia el rango con la misma pregunta.
         let mut io = ScriptIO::new(vec!["600", "900"]);
         assert_eq!(
-            rango_de_lanzamiento(&mut io, None, Some(&plan), &o, 1000, true),
+            launch_range(&mut io, None, Some(&plan), &o, 1000, true),
             Some((600, 900))
         );
         // Sin la promesa, reanudar sigue siendo silencioso: no consume teclas.
         let io_vacio: Vec<String> = Vec::new();
         let mut io = ScriptIO::new(io_vacio);
         assert_eq!(
-            rango_de_lanzamiento(&mut io, None, Some(&plan), &o, 1000, false),
+            launch_range(&mut io, None, Some(&plan), &o, 1000, false),
             Some((500, 1000))
         );
         let _ = fs::remove_dir_all(&dir);
@@ -4136,8 +4136,8 @@ mod tests {
         // T39: la tecla física llega a un prompt plano como byte \x1b suelto.
         // Los prompts prometen «esc»: si el byte se toma por valor se fabrican
         // rutas fantasma (el export de MAPAS crearía un fichero llamado $'\x1b').
-        assert!(es_retroceso("esc") && es_retroceso("ESC") && es_retroceso("\u{1b}"));
-        assert!(!es_retroceso("0") && !es_retroceso("escucha") && !es_retroceso("/tmp/x"));
+        assert!(is_back_request("esc") && is_back_request("ESC") && is_back_request("\u{1b}"));
+        assert!(!is_back_request("0") && !is_back_request("escucha") && !is_back_request("/tmp/x"));
 
         // ask_sector: ESC física cancela; vacío acepta el default (no es «mal valor»).
         let dir = temp_dir("escsector");
@@ -4168,12 +4168,12 @@ mod tests {
         let mapa = crate::mapfile::MapFile::load(&mp).unwrap();
         let mut st = state_con_islotes(&mapa);
         // Nada marcado: no hay ventana que lanzar, y eso se dice con su palabra.
-        let e = ventana_derivada(&st, &mp, &mapa).unwrap_err();
+        let e = derived_window(&st, &mp, &mapa).unwrap_err();
         assert!(e.contains("mark"), "{e}");
 
         // Un islote marcado (el 2º de la lista: 400..450) ⇒ ventana exacta.
         st.marked = vec![1];
-        let v = ventana_derivada(&st, &mp, &mapa).unwrap();
+        let v = derived_window(&st, &mp, &mapa).unwrap();
         assert_eq!((v.start, v.end, v.sectors, v.marked), (400, 450, 50, 1), "{v:?}");
         assert_eq!(v.spans, 1, "{v:?}");
         assert_eq!(
@@ -4185,7 +4185,7 @@ mod tests {
         // Dos islotes marcados ⇒ la ventana es su envolvente, con el terreno
         // sano de en medio dentro: lo sano se declara, no se barre.
         st.marked = vec![1, 2];
-        let v = ventana_derivada(&st, &mp, &mapa).unwrap();
+        let v = derived_window(&st, &mp, &mapa).unwrap();
         assert_eq!((v.start, v.end, v.sectors, v.marked), (400, 910, 510, 2), "{v:?}");
         assert_eq!(v.spans, 2, "la pasada visita solo los tramos pendientes: {v:?}");
 
@@ -4197,7 +4197,7 @@ mod tests {
         }];
         st_grande.marked = vec![0];
         let mapa_grande = crate::mapfile::MapFile::new(4_294_967_300);
-        let e = ventana_derivada(&st_grande, &mp, &mapa_grande).unwrap_err();
+        let e = derived_window(&st_grande, &mp, &mapa_grande).unwrap_err();
         assert!(e.contains("2 TiB"), "{e}");
         let _ = fs::remove_dir_all(&dir);
     }
@@ -4210,8 +4210,8 @@ mod tests {
         let mapa = crate::mapfile::MapFile::load(&mp).unwrap();
         let mut st = state_con_islotes(&mapa);
         st.marked = vec![1];
-        let v = ventana_derivada(&st, &mp, &mapa).unwrap();
-        escribir_artefacto_ventana(&mapa, &v).unwrap();
+        let v = derived_window(&st, &mp, &mapa).unwrap();
+        write_window_artifact(&mapa, &v).unwrap();
 
         let texto = fs::read_to_string(&v.artifact).unwrap();
         // La gramática golden de export, sin una coma nueva.
@@ -4249,9 +4249,9 @@ mod tests {
         let mut st = state_con_islotes(&mapa);
         // islands(): 400..900 y 0..100 son huecos ⇒ pendientes, por tamaño primero
         st.marked = vec![0, 1];
-        let v = ventana_derivada(&st, &mp, &mapa).unwrap();
+        let v = derived_window(&st, &mp, &mapa).unwrap();
         assert_eq!((v.start, v.end, v.spans), (0, 900, 2), "{v:?}");
-        escribir_artefacto_ventana(&mapa, &v).unwrap();
+        write_window_artifact(&mapa, &v).unwrap();
 
         let texto = fs::read_to_string(&v.artifact).unwrap();
         let filas: Vec<&str> = texto.lines().filter(|l| !l.starts_with('#')).collect();
@@ -4282,11 +4282,11 @@ mod tests {
         let mapa = crate::mapfile::MapFile::load(&mp).unwrap();
         let mut st = state_con_islotes(&mapa);
         st.marked = vec![1];
-        let v = ventana_derivada(&st, &mp, &mapa).unwrap();
+        let v = derived_window(&st, &mp, &mapa).unwrap();
         // Sin ventana en trámite el cierre decide solo con el checkpoint.
-        assert!(!maestro_pendiente(None));
+        assert!(!master_pending(None));
         // Con ventana y un maestro que aún declara islotes: el cierre los ofrece.
-        assert!(maestro_pendiente(Some(&v)));
+        assert!(master_pending(Some(&v)));
         // Un maestro sin islotes no los ofrece.
         let mut limpio = crate::mapfile::MapFile::new(1000);
         limpio.set(0, 1000, crate::mapfile::MapStatus::Good, 0);
@@ -4297,14 +4297,14 @@ mod tests {
             artifact: dir.join("limpio.map.window.map"),
             ..v.clone()
         };
-        assert!(!maestro_pendiente(Some(&v2)));
+        assert!(!master_pending(Some(&v2)));
         // Un maestro ilegible no se niega: ISLOTES dirá la palabra honesta.
         let v3 = IslandWindow {
             master: dir.join("no-existe.map"),
             artifact: dir.join("no-existe.map.window.map"),
             ..v.clone()
         };
-        assert!(maestro_pendiente(Some(&v3)));
+        assert!(master_pending(Some(&v3)));
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -4315,8 +4315,8 @@ mod tests {
         let mapa = crate::mapfile::MapFile::load(&mp).unwrap();
         let mut st = state_con_islotes(&mapa);
         st.marked = vec![1];
-        let v = ventana_derivada(&st, &mp, &mapa).unwrap();
-        let l = ventana_lines(&v, &mp);
+        let v = derived_window(&st, &mp, &mapa).unwrap();
+        let l = window_lines(&v, &mp);
         assert!(
             l[0].contains("1 marked islet")
                 && l[0].contains("400..450")
@@ -4345,7 +4345,7 @@ mod tests {
         let mapa = crate::mapfile::MapFile::load(&mp).unwrap();
         let mut st = state_con_islotes(&mapa);
         st.marked = vec![1];
-        let v = ventana_derivada(&st, &mp, &mapa).unwrap();
+        let v = derived_window(&st, &mp, &mapa).unwrap();
         let o = opts(img.clone(), &dir, 80);
         // El panel de lanzamiento VE la pasada quirúrgica que va a correr.
         let l = launch_lines(&st, &ctx, &o, Action::Regenerate, Some(&v));
