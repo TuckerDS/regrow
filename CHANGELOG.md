@@ -17,6 +17,15 @@ y el versionado sigue [Semantic Versioning](https://semver.org/lang/es/).
 - La cabecera del surfmap usa GiB, la misma unidad binaria que `maps status`
   y las anotaciones: un mismo disco ya no parece de dos tamaños distintos
   según el visor que se consulte.
+- El menú ya no responde «opción inválida» al pulsar ESC en la pantalla de
+  inicio: en la raíz no hay a dónde volver, así que ESC sale limpio, igual
+  que `q` o `0`.
+- Los prompts del menú que prometen «esc» aceptan ahora la tecla ESC física
+  (que un terminal entrega como byte suelto): antes podía tomarse por un
+  valor y fabricar rutas fantasma, y había que escribir la palabra a mano.
+- El artefacto de la ventana derivada de islotes sigue el idioma de la
+  interfaz: con la UI inglesa se llamaba `<mapa>.ventana.map`; ahora es
+  `<mapa>.window.map`.
 
 ## [0.8.1] - 2026-12-04
 

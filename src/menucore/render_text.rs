@@ -205,6 +205,15 @@ impl View for TextRenderer {
     }
 }
 
+/// ¿El texto tecleado significa «retroceder»?: la palabra `esc` o la tecla
+/// ESC física, que en un prompt de línea llega como byte `\x1b` suelto
+/// (T39: los prompts planos prometen ESC; si el byte se toma por valor se
+/// fabrican rutas y números fantasma).
+pub fn es_retroceso(s: &str) -> bool {
+    let s = s.trim();
+    s.eq_ignore_ascii_case("esc") || s == "\u{1b}"
+}
+
 fn ask(io: &mut dyn KeyIO, prompt: &str) -> Option<String> {
     io.ask_line(prompt)
 }
@@ -223,6 +232,7 @@ fn ask_sector(io: &mut dyn KeyIO, prompt: &str, default: u64, total: u64) -> Opt
     match ask(io, prompt) {
         None => None,
         Some(l) if l.trim().is_empty() => Some(default),
+        Some(l) if es_retroceso(&l) => None,
         Some(l) => match parse_sector(&l, total) {
             Some(v) => Some(v),
             None => {
@@ -636,7 +646,7 @@ fn run_pipeline(
             Some(l) if l.trim().eq_ignore_ascii_case("y") => {}
             // «esc» del prompt vivo (o la palabra escrita a propósito) es
             // declinación INTENCIONADA: no merece aviso.
-            Some(l) if l.trim().eq_ignore_ascii_case("esc") => return None,
+            Some(l) if es_retroceso(&l) => return None,
             // Tropiezos (vacío, «yy» por autorepeat, «n», cualquier texto):
             // la paridad CLI dice NO, y el operador tiene derecho a saber por
             // qué volvió al menú (campo C 2026-12-04: el silencio era el bug).
@@ -1083,7 +1093,7 @@ pub fn run_maps_view(io: &mut dyn KeyIO, o: &CommonOpts, item: super::app::Mapas
     match item {
         super::app::MapasItem::Stats => crate::mapops::cli_maps(&["status".into(), map_s]),
         super::app::MapasItem::Diff => match ask(io, &textos::t("rt_diff_map_q")) {
-            Some(p) if !p.trim().is_empty() && p.trim() != "esc" => {
+            Some(p) if !p.trim().is_empty() && !es_retroceso(&p) => {
                 crate::mapops::cli_maps(&["diff".into(), map_s, p.trim().to_string()])
             }
             _ => {
@@ -1095,7 +1105,7 @@ pub fn run_maps_view(io: &mut dyn KeyIO, o: &CommonOpts, item: super::app::Mapas
             io,
             &textos::t("rt_export_out_q"),
         ) {
-            Some(p) if !p.trim().is_empty() && p.trim() != "esc" => {
+            Some(p) if !p.trim().is_empty() && !es_retroceso(&p) => {
                 crate::mapops::cli_maps(&["export".into(), map_s, p.trim().to_string()])
             }
             _ => {
@@ -1104,10 +1114,10 @@ pub fn run_maps_view(io: &mut dyn KeyIO, o: &CommonOpts, item: super::app::Mapas
             }
         },
         super::app::MapasItem::Import => match ask(io, &textos::t("rt_import_text_q")) {
-            Some(t) if !t.trim().is_empty() && t.trim() != "esc" => {
+            Some(t) if !t.trim().is_empty() && !es_retroceso(&t) => {
                 let texto = t.trim().to_string();
                 let destino = match ask(io, &textos::t("rt_import_bin_q")) {
-                    Some(d) if !d.trim().is_empty() && d.trim() != "esc" => d.trim().to_string(),
+                    Some(d) if !d.trim().is_empty() && !es_retroceso(&d) => d.trim().to_string(),
                     _ => {
                         let mut s = texto.clone();
                         s.push_str(".map");
@@ -1148,7 +1158,7 @@ pub fn run_maps_view(io: &mut dyn KeyIO, o: &CommonOpts, item: super::app::Mapas
                 None => crate::surfmap::SURFMAP_DEFAULT_CELLS,
             };
             let out = match ask(io, &textos::t("rt_surf_out_q")) {
-                Some(p) if !p.trim().is_empty() && p.trim() != "esc" => PathBuf::from(p.trim()),
+                Some(p) if !p.trim().is_empty() && !es_retroceso(&p) => PathBuf::from(p.trim()),
                 _ => {
                     let mut s = map_s;
                     s.push_str(".surfmap.html");
@@ -1882,6 +1892,15 @@ fn nombre_archivo(p: &Path) -> String {
         .unwrap_or_else(|| p.display().to_string())
 }
 
+/// Sufijo del artefacto de ventana derivada: sigue el idioma de la interfaz
+/// (T44: con la UI inglesa el artefacto salía con nombre español).
+fn sufijo_ventana(l: textos::Lang) -> &'static str {
+    match l {
+        textos::Lang::Es => ".ventana.map",
+        textos::Lang::En => ".window.map",
+    }
+}
+
 /// Deriva la ventana de los islotes marcados. Rechaza con su palabra lo que no
 /// puede lanzarse: nada marcado, ninguna entrada pendiente dentro de la
 /// ventana, o coordenadas por encima del dominio que esta versión maneja.
@@ -1909,7 +1928,7 @@ pub fn ventana_derivada(
         return Err(textos::t("wnd_err_no_ranges"));
     }
     let mut artefacto = maestro.to_string_lossy().into_owned();
-    artefacto.push_str(".ventana.map");
+    artefacto.push_str(sufijo_ventana(textos::lang()));
     Ok(VentanaIslotes {
         start: start as u32,
         end: end as u32,
@@ -2033,7 +2052,7 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                 Key::Char('r') => {
                     match ask(io, &textos::t("rt_path_q")) {
                         Some(line) => {
-                            if line.trim().eq_ignore_ascii_case("esc") {
+                            if es_retroceso(&line) {
                                 continue; // Esc en el prompt vivo = cancelar
                             }
                             match model::parse_objective(&line) {
@@ -2150,7 +2169,7 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                 if key == Key::Char('r') {
                     match ask(io, &textos::t("rt_path_q")) {
                         Some(line) => {
-                            if line.trim().eq_ignore_ascii_case("esc") {
+                            if es_retroceso(&line) {
                                 // Esc en el prompt vivo = cancelar (jamás una ruta)
                             } else {
                                 match model::parse_objective(&line) {
@@ -2297,7 +2316,7 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                     Some(l) => l,
                     None => return ExitCode::SUCCESS,
                 };
-                if line.trim().is_empty() || line.trim().eq_ignore_ascii_case("esc") {
+                if line.trim().is_empty() || es_retroceso(&line) {
                     state.next(Key::Esc);
                     nota_ajuste = None;
                     continue;
@@ -2341,7 +2360,7 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                         None => return ExitCode::SUCCESS,
                     };
                     let t = line.trim();
-                    if t.is_empty() || t.eq_ignore_ascii_case("esc") {
+                    if t.is_empty() || es_retroceso(t) {
                         state.next(Key::Esc);
                         nota_ajuste = None;
                         continue;
@@ -3957,6 +3976,43 @@ mod tests {
     }
 
     #[test]
+    fn el_artefacto_de_ventana_sigue_el_idioma_de_la_interfaz() {
+        // T44: con la UI inglesa el artefacto salía con nombre español.
+        assert_eq!(sufijo_ventana(textos::Lang::En), ".window.map");
+        assert_eq!(sufijo_ventana(textos::Lang::Es), ".ventana.map");
+    }
+
+    #[test]
+    fn la_tecla_esc_fisica_es_retroceso_no_valor() {
+        // T39: la tecla física llega a un prompt plano como byte \x1b suelto.
+        // Los prompts prometen «esc»: si el byte se toma por valor se fabrican
+        // rutas fantasma (el export de MAPAS crearía un fichero llamado $'\x1b').
+        assert!(es_retroceso("esc") && es_retroceso("ESC") && es_retroceso("\u{1b}"));
+        assert!(!es_retroceso("0") && !es_retroceso("escucha") && !es_retroceso("/tmp/x"));
+
+        // ask_sector: ESC física cancela; vacío acepta el default (no es «mal valor»).
+        let dir = temp_dir("escsector");
+        let img = dir.join("i.img");
+        fs::write(&img, vec![0u8; 8 * 512]).unwrap();
+        let mut o = opts(img.clone(), &dir, 23);
+        let _ = &mut o;
+        let mut io = ScriptIO::new(vec!["\u{1b}"]);
+        assert_eq!(ask_sector(&mut io, "q", 5, 8), None, "ESC cancela la pregunta");
+        let mut io = ScriptIO::new(vec![""]);
+        assert_eq!(ask_sector(&mut io, "q", 5, 8), Some(5), "vacío es el default");
+
+        // Flujo completo: experto → MAPAS → Export; ESC física en la pregunta
+        // de salida declina honesto y el menú sale limpio sin crear el fantasma.
+        let mp = dir.join("i.map");
+        crate::mapfile::MapFile::new(8).save(&mp).unwrap();
+        o.map_path = Some(mp);
+        let mut io = ScriptIO::new(vec!["9", "4", "3", "\u{1b}", "\u{1b}", "0"]);
+        assert_eq!(run_with(&mut io, &mut TextRenderer, &o), ExitCode::SUCCESS);
+        assert!(!Path::new("\u{1b}").exists(), "nadie debió crear un fichero $'\\x1b'");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn la_ventana_derivada_cubre_los_islotes_marcados_y_nombra_su_artefacto() {
         let dir = temp_dir("ventanaderivada");
         let mp = mapa_de_islotes(&dir, "fase3.map");
@@ -3973,7 +4029,7 @@ mod tests {
         assert_eq!(v.tramos, 1, "{v:?}");
         assert_eq!(
             v.artefacto,
-            dir.join("fase3.map.ventana.map"),
+            dir.join("fase3.map.window.map"),
             "el artefacto se deriva del nombre del maestro"
         );
 
@@ -4089,14 +4145,14 @@ mod tests {
         limpio.save(&mp_limpio).unwrap();
         let v2 = VentanaIslotes {
             maestro: mp_limpio.clone(),
-            artefacto: dir.join("limpio.map.ventana.map"),
+            artefacto: dir.join("limpio.map.window.map"),
             ..v.clone()
         };
         assert!(!maestro_pendiente(Some(&v2)));
         // Un maestro ilegible no se niega: ISLOTES dirá la palabra honesta.
         let v3 = VentanaIslotes {
             maestro: dir.join("no-existe.map"),
-            artefacto: dir.join("no-existe.map.ventana.map"),
+            artefacto: dir.join("no-existe.map.window.map"),
             ..v.clone()
         };
         assert!(maestro_pendiente(Some(&v3)));
@@ -4118,7 +4174,7 @@ mod tests {
                 && l[0].contains("50 sectors"),
             "{l:#?}"
         );
-        assert!(l.iter().any(|x| x.contains("fase3.map") && x.contains("fase3.map.ventana.map")), "{l:#?}");
+        assert!(l.iter().any(|x| x.contains("fase3.map") && x.contains("fase3.map.window.map")), "{l:#?}");
         assert!(l.iter().any(|x| x.contains("master map is NOT edited")), "{l:#?}");
         assert!(
             l.iter().any(|x| x.contains("without prescan") && x.contains("jobs")),
@@ -4145,7 +4201,7 @@ mod tests {
         // El panel de lanzamiento VE la pasada quirúrgica que va a correr.
         let l = launch_lines(&st, &ctx, &o, Action::Regenerate, Some(&v));
         assert!(
-            l.iter().any(|x| x.contains("surgery") && x.contains("fase3.map.ventana.map")),
+            l.iter().any(|x| x.contains("surgery") && x.contains("fase3.map.window.map")),
             "{l:#?}"
         );
         let prescan = linea_de(&l, "prescan");
@@ -4177,8 +4233,8 @@ mod tests {
 
         // El maestro sigue siendo exactamente el archivo que era.
         assert_eq!(fs::read(&mp).unwrap(), antes_maestro, "el mapa maestro NO se edita");
-        let artefacto = dir.join("fase3.map.ventana.map");
-        let resultados = dir.join("fase3.map.ventana.map.regrow.map");
+        let artefacto = dir.join("fase3.map.window.map");
+        let resultados = dir.join("fase3.map.window.map.regrow.map");
         assert!(artefacto.exists(), "el artefacto derivado debía escribirse");
         // El plan de tramos viajó en su sidecar y la pasada lo limpió al cerrar.
         assert!(
@@ -4211,8 +4267,8 @@ mod tests {
         let img = dir.join("v.img");
         fs::write(&img, vec![0xA5u8; 1000 * 512]).unwrap();
         let mp = mapa_de_islotes(&dir, "fase3.map");
-        let artefacto = dir.join("fase3.map.ventana.map");
-        let resultados = dir.join("fase3.map.ventana.map.regrow.map");
+        let artefacto = dir.join("fase3.map.window.map");
+        let resultados = dir.join("fase3.map.window.map.regrow.map");
         let mut o = opts(img.clone(), &dir, 82);
         o.map_path = Some(mp.clone());
         let cp = crate::state::Checkpoint {

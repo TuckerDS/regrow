@@ -224,7 +224,8 @@ pub struct Islote {
 
 /// Ventana derivada de los islotes marcados (RF-9 · M17): coordenadas
 /// absolutas de su envolvente sobre el mapa maestro (`--start/--end`) y el
-/// ARTIFACTO de texto (`<maestro>.ventana.map`) con el que la pasada entra como
+/// ARTIFACTO de texto (`<maestro>.ventana.map` en español, `<maestro>.window.map`
+/// en inglés — sufijo que sigue el idioma de la interfaz) con el que la pasada entra como
 /// bisturí (semántica `--import-map`). La deriva el renderer, que es quien lee
 /// el mapfile; la máquina solo la transporta del anuncio al lanzamiento. El
 /// maestro interviene únicamente como lectura.
@@ -645,6 +646,9 @@ impl AppState {
                 _ => Transition::Nada,
             },
             HomeSimple => match key {
+                // T36: en la raíz no hay a dónde «volver»; ESC sale limpio,
+                // como `q`/`0`. Antes caía en invalida y el plano se quejaba.
+                Key::Esc => Transition::Salir,
                 Key::Num(1) => self.ir(Launch(Action::Repair)),
                 Key::Num(2) => self.ir(Launch(Action::Scan)),
                 Key::Num(3) => self.ir(Launch(Action::Regenerate)),
@@ -658,6 +662,7 @@ impl AppState {
                 _ => self.invalida(key),
             },
             HomeExpert => match key {
+                Key::Esc => Transition::Salir, // T36: raíz ⇒ salida limpia
                 Key::Num(1) => self.ir(Screen::Group(Group::Pasadas)),
                 Key::Num(2) => self.ir(Screen::Group(Group::Rescate)),
                 Key::Num(3) => self.ir(Screen::Group(Group::Forense)),
@@ -983,6 +988,19 @@ mod tests {
         a.next(Key::Num(2));
         assert_eq!(a.next(Key::Esc), Transition::Volver);
         assert_eq!(a.screen, Screen::HomeSimple);
+    }
+
+    #[test]
+    fn esc_en_la_raiz_sale_limpio() {
+        // T36: en casa/experto ESC caía en invalida y el plano se quejaba con
+        // «invalid option». Ahora sale como q/0: la raíz no tiene a dónde volver.
+        let mut a = app();
+        a.screen = Screen::HomeSimple;
+        assert_eq!(a.next(Key::Esc), Transition::Salir);
+        let mut a = app();
+        a.screen = Screen::HomeExpert;
+        assert_eq!(a.next(Key::Esc), Transition::Salir);
+        assert!(!a.take_aviso_bad(), "salir por ESC jamás termina en queja");
     }
 
     #[test]
