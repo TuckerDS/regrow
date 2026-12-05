@@ -1,52 +1,52 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // SPDX-FileCopyrightText: 2026 TuckerDS
-//! regrow — utilidad libre de mantenimiento de sectores crudos (HDD/SSD/NVMe)
-//! que se ejecuta desde el SO anfitrión (macOS/Linux/Windows), sin arranque
-//! dedicado.
+//! regrow — free raw-sector maintenance utility (HDD/SSD/NVMe) that runs from
+//! the host OS (macOS/Linux/Windows), no dedicated boot required.
 //!
-//! Subcomandos:
-//! - `scan` — inspección de solo lectura (no destructiva).
-//! - `repair` — reescritura dirigida a sectores problemáticos.
-//! - `regenerate` — reescribe todo un rango, incluso sectores sanos.
-//! - `prescan` — barrido bulk rápido que reporta zonas problemáticas.
-//! - `speedtest` — lectura bulk cronometrada y zonas más lentas.
-//! - `smart` — estado SMART vía smartctl.
-//! - `menu` — menú interactivo (misma ejecución que el CLI).
+//! Subcommands:
+//! - `scan` — read-only inspection (non-destructive).
+//! - `repair` — targeted rewrite of problem sectors.
+//! - `regenerate` — rewrites an entire range, healthy sectors included.
+//! - `prescan` — fast bulk sweep reporting problem zones.
+//! - `speedtest` — timed bulk reads and slowest zones.
+//! - `smart` — SMART status via smartctl.
+//! - `menu` — interactive menu (same engine as the CLI).
 //!
-//! Default no destructivo: los sectores ilegibles NO se reescriben con ceros
-//! salvo `--allow-data-loss` explícito. `--backup DIR` guarda el contenido de
-//! cada sector problemático antes de reescribirlo (si el respaldo falla, no
-//! se escribe). Toda pasada (también el escaneo) deja un checkpoint
-//! `diskstats/DISKn.state` automático: `--resume` lo retoma y el menú lo ofrece
-//! al elegir una unidad que tenga una pasada interrumpida.
+//! Non-destructive by default: unreadable sectors are NOT rewritten with zeros
+//! unless `--allow-data-loss` is explicit. `--backup DIR` stores the content of
+//! each problem sector before rewriting (if the backup fails, nothing is
+//! written). Every run (scans included) leaves a checkpoint in
+//! `diskstats/DISKn.state`: `--resume` picks it up and the menu offers it for
+//! drives with an interrupted run.
 
 // macros de escritura tolerante (T31, RF-13) PRIMERO: las consumen todos los
 // módulos declarados abajo — orden textual de `macro_use`.
+#![warn(missing_docs)]
 #[macro_use]
-pub mod safeprint;
+pub(crate) mod safeprint;
 
-pub mod ata;
-pub mod backup;
-pub mod carve;
-pub mod config;
-pub mod engine;
-pub mod fill;
-pub mod fsops;
-pub mod log;
+pub(crate) mod ata;
+pub(crate) mod backup;
+pub(crate) mod carve;
+pub(crate) mod config;
+pub(crate) mod engine;
+pub(crate) mod fill;
+pub(crate) mod fsops;
+pub(crate) mod log;
 pub mod mapfile;
-pub mod mapops;
+pub(crate) mod mapops;
 pub mod menucore;
-pub mod recover;
-pub mod rescue;
-pub mod smart;
-pub mod source;
-pub mod speed;
-pub mod state;
-pub mod surfmap;
-pub mod textos;
+pub(crate) mod recover;
+pub(crate) mod rescue;
+pub(crate) mod smart;
+pub(crate) mod source;
+pub(crate) mod speed;
+pub(crate) mod state;
+pub(crate) mod surfmap;
+pub(crate) mod textos;
 #[cfg(feature = "ui")]
-pub mod ui;
-pub mod tui;
+pub(crate) mod ui;
+pub(crate) mod tui;
 
 use std::fs;
 use std::io::Write;
@@ -69,68 +69,121 @@ use source::{disk_key, mounted_overlap, FileImage, MediaKind, RawDisk, SectorSou
 use speed::{run_speedtest, SPEED_CHUNK};
 use state::{load_pending, resume_note, resume_plan, state_path, Checkpoint};
 
-/// Opciones compartidas por el CLI y el menú interactivo.
+/// Options shared by the CLI and the interactive menu.
 #[derive(Clone, Debug)]
 pub struct CommonOpts {
+    /// Disk image path (the optional positional argument).
     pub image: Option<PathBuf>,
+    /// Native raw unit chosen with `--raw` (macOS `/dev/rdiskN`, Linux
+    /// /dev/sdX`, Windows `PhysicalDriveN`).
     pub raw: Option<u32>, // unidad crudo nativa (/dev/rdiskN, /dev/sdX, PhysicalDriveN)
+    /// Explicit raw device path given with `--dev`.
     pub dev: Option<PathBuf>, // ruta explícita de dispositivo crudo
+    /// First sector of the operating range.
     pub start: u32,
+    /// End of the range, exclusive; None means the medium total.
     pub end: Option<u32>, // exclusivo; None = total
+    /// Record id binding `DISKn.LOG` / `DISKn.bak.raw` / `DISKn.state`.
     pub id: u32, // identificador de registros (DISKn.LOG, DISKn.bak.raw, DISKn.state)
+    /// True when `--id` was given explicitly.
     pub id_explicit: bool, // true si --id se dio explícito 
+    /// Directory holding the log chain and the checkpoints.
     pub log_dir: PathBuf,
+    /// Skip the DISKn.LOG record chain entirely (`--no-log`).
     pub no_log: bool,
+    /// Merge an existing log instead of appending a new pass to it.
     pub merge: bool,
+    /// Per-sector delay injected by the repair family, in milliseconds.
     pub delay_ms: u64,
-    /// Umbrales de bandas de latencia en ms . `None` (opción
-    /// `--latency off`) desactiva la clasificación: comportamiento sin clasificación.
+    /// Latency-band thresholds in ms. `None` (`--latency off`) disables
+    /// classification: behavior without classification.
     pub bands: Option<[u64; 4]>,
+    /// Explicit consent to overwrite unreadable sectors (`--allow-data-loss`).
     pub allow_data_loss: bool,
+    /// Directory where each problem sector is backed up before rewriting.
     pub backup_dir: Option<PathBuf>,
+    /// Use the bulk prescan inside scan/repair.
     pub prescan: bool, // usar prescan bulk dentro de scan/repair
+    /// Turn off the default prescan sweep (`--no-prescan`).
     pub no_prescan: bool, // --no-prescan: apaga el barrido default en scan
+    /// Sectors per bulk sweep block (`--bulk N`).
     pub bulk: Option<usize>, // --bulk N: sectores por bloque de barrido bulk
+    /// Bulk sweep without the prefetch thread (`--no-prefetch`).
     pub no_prefetch: bool, // --no-prefetch: barrido sin hebra anticipada
+    /// Scan threads on solid medium; None lets the engine decide (`--jobs N`).
     pub jobs: Option<usize>, // --jobs N: hebras del scan en sólido (None = decide el motor)
+    /// Resume from the DISKn.state checkpoint (`--resume`).
     pub resume: bool,  // retomar desde DISKn.state
+    /// Temperature threshold in °C for the SMART guard (`--max-temp`).
     pub max_temp: Option<u64>, // umbral °C para el monitor SMART
+    /// fsync level for writes; None takes the mode default (`--sync`).
     pub sync: Option<engine::SyncLevel>, // --sync; None = default del modo
+    /// Read-after-write comparison on/off; None decides per medium (`--compare`).
     pub compare: Option<bool>, // --compare on|off|auto; None = auto por medio
+    /// Consent to regenerate on a confirmed SSD, accepting the P/E cost.
     pub ssd_wear_ok: bool,     // desbloquea regenerate en SSD 
     // Rescate (rescue): la ruta posicional pasa a ser la IMAGEN DESTINO.
+    /// (rescue) Sectors per block in the direct phase.
     pub block: usize,                // sectores por bloque de la fase directa
+    /// (rescue) Attempts per sector in the scraping phase.
     pub retries: u8,                 // tentativas por sector en el rascado
+    /// (rescue) Seconds of rest between retries / failed blocks.
     pub retry_wait: u64,             // segundos de descanso entre reintentos/bloque fallido
+    /// (rescue) Run the reverse pass (active by default).
     pub reverse: bool,               // pasada inversa (activa por defecto)
+    /// (rescue) Own mapfile path (default: `<destination image>.map`).
     pub map_path: Option<PathBuf>,   // mapfile propio (def: <imagen-destino>.map)
+    /// (rescue) Sidecar backup path (default: `<destination image>.respaldo`).
     pub backup_file: Option<PathBuf>, // sidecar de respaldo (def: <imagen-destino>.respaldo)
+    /// (rescue) Turn the sidecar backup off (not recommended).
     pub no_backup: bool,             // desactivar el respaldo (no recomendado)
+    /// (rescue) Also export the map in text form.
     pub export_map: Option<PathBuf>, // exportar además el mapa en texto
+    /// (rescue) Continue from a foreign text mapfile.
     pub import_map: Option<PathBuf>, // continuar desde un mapfile de texto ajeno
+    /// (rescue) Fill donor: a second copy of the source.
     pub fill_from: Option<PathBuf>,  // (rescue) relleno: donante = segunda copia del origen
+    /// (rescue) Donor mapfile (own binary or text).
     pub donor_map: Option<PathBuf>,  // (rescue) mapfile del donante (propio o de texto)
+    /// (rescue/fill) Also write the donor’s all-zero sectors.
     pub allow_zeros: bool,           // (rescue/fill) escribir también sectores todo-cero del donante
+    /// (rescue) Cap on bytes/s copied into the image.
     pub rate_limit: Option<u64>,     // (rescue) techo de bytes/s copiados a la imagen
+    /// (rescue) Slow-zone threshold for the direct phase.
     pub min_read_rate: rescue::MinRate, // (rescue) umbral de zona lenta en la fase directa
+    /// (rescue) Abort when failed attempts exceed this rate.
     pub max_error_rate: Option<u64>, // (rescue) aborto si los intentos fallidos superan esta tasa
+    /// (rescue) Scraped spans go back to pending.
     pub requeue: bool,               // (rescue) los tramos agotados vuelven a pendientes
+    /// (rescue) Hex+ASCII advance lines in the state file.
     pub preview: Option<usize>,      // (rescue) avance hex+ASCII en el estado (líneas)
+    /// (rescue) Rate log fit for plotting.
     pub log_rates: Option<PathBuf>,  // (rescue) registro de ritmo apto para gráficas
     // Clonado (clone): el origen explícito; el destino es --raw/--dev.
+    /// (clone) Explicit source; the destination is `--raw`/`--dev`.
     pub from: Option<PathBuf>,
     // Verificación directa del firmware (prescan/speedtest):
+    /// Firmware direct verification: check without transferring data (`--verify`).
     pub verify: bool,                // --verify: comprobar sin transferir datos
+    /// Deadline per direct firmware command, in seconds (`--timeout N`).
     pub timeout_secs: u64,           // --timeout N: plazo por comando directo (s)
+    /// (speedtest) Seek mode: timed random reads.
     pub seek: bool,                  // (speedtest) modo seek: lecturas aleatorias cronometradas
     // Rescate: variantes ddrescue (U8).
+    /// (rescue) `-G`: build an approximate map from the destination image.
     pub generate_map: bool,          // (rescue) -G: mapa aproximado desde la imagen destino
+    /// (rescue/clone) `-K`: geometric skip after failed blocks.
     pub skip_adaptive: bool,         // (rescue/clone) -K: salto geométrico tras bloques fallidos
+    /// Non-interactive second confirmation for destructive actions (`--yes`).
     pub yes: bool,                   // --yes: segunda confirmación no interactiva (destructivos)
     // Mapa de superficie (surfmap):
+    /// (surfmap) Domain in sectors; taken from the checkpoint when absent.
     pub sectors: Option<u64>, // dominio; si falta se toma del checkpoint
+    /// (surfmap) Map resolution in cells (default 1024).
     pub cells: usize,         // resolución del mapa (def 1024)
+    /// (surfmap) Output path.
     pub out_path: Option<PathBuf>,
+    /// Output language override (`--lang es|en`); the default comes from the environment.
     pub lang: Option<textos::Lang>,           // --lang es|en (por defecto: entorno, e inglés)
 }
 
@@ -163,7 +216,7 @@ fn take_path(args: &[String], i: &mut usize, name: &str) -> PathBuf {
     PathBuf::from(&args[*i])
 }
 
-/// Valor de una palabra para flags de texto simple (idiomas, modos verbales).
+/// Word value for plain-text flags (languages, verbal modes).
 fn take_word(args: &[String], i: &mut usize, name: &str) -> String {
     *i += 1;
     if *i >= args.len() {
@@ -173,7 +226,7 @@ fn take_word(args: &[String], i: &mut usize, name: &str) -> String {
     args[*i].clone()
 }
 
-/// Tasa en bytes/s con sufijos: `500K`, `2M`, `1048576`; `off`/`0` desactiva.
+/// Bytes/s rate with suffixes: `500K`, `2M`, `1048576`; `off`/`0` disables.
 fn parse_rate_str(name: &str, v: &str) -> Option<u64> {
     let v = v.trim().to_lowercase();
     if v == "off" || v == "0" {
@@ -202,7 +255,7 @@ fn take_rate(args: &[String], i: &mut usize, name: &str) -> Option<u64> {
     parse_rate_str(name, &args[*i])
 }
 
-/// `--min-read-rate auto|N[|K|M]|off`: política de zona lenta de la fase directa.
+/// `--min-read-rate auto|N[|K|M]|off`: slow-zone policy for the direct phase.
 fn take_min_rate(args: &[String], i: &mut usize) -> rescue::MinRate {
     *i += 1;
     if *i >= args.len() {
@@ -219,8 +272,8 @@ fn take_min_rate(args: &[String], i: &mut usize) -> rescue::MinRate {
     }
 }
 
-/// Avance hex+ASCII del primer sector del último bloque leído bien
-/// (`--preview`), con el estilo del `-P` de ddrescue.
+/// Hex+ASCII advance of the first sector of the last block read well
+/// (`--preview`), in the style of ddrescue’s `-P`.
 fn hex_preview(lba: u64, data: &[u8], lines: usize) -> String {
     let lines = lines.clamp(1, 32);
     let mut s = textos::tf("hex_seen_at", &[&(lba)]);
@@ -235,17 +288,15 @@ fn hex_preview(lba: u64, data: &[u8], lines: usize) -> String {
     s
 }
 
-/// `--latency a,b,c,d`: umbrales de las bandas T1..T4 en ms, estrictamente
-/// crecientes; `off` desactiva la clasificación (los retardos solo cuentan).
+/// Error path for `--latency a,b,c,d` (band thresholds T1..T4 in ms,
+/// strictly increasing; `off` disables classification — delays still count).
 fn latency_error(v: &str) -> ! {
     eprintln_safe!("{}", textos::tf("latency_needs_four", &[&(v)]));
     std::process::exit(2)
 }
 
-/// Valor de `--sync`: `--sync VAL` en forma espaciada; la unida
-/// `--sync=VAL` se resuelve directo en el match.
-/// Tamaños de barrido bulk admitidos por `--bulk` (valores cerrados:
-/// 64 KiB..512 KiB de lectura por syscall). None ⇒ default del motor.
+/// Bulk sweep sizes accepted by `--bulk` (closed set: 64 KiB..512 KiB
+/// read per syscall). None ⇒ engine default.
 fn bulk_value(n: u64) -> Option<usize> {
     match n {
         128 | 256 | 512 | 1024 => Some(n as usize),
@@ -262,6 +313,8 @@ fn take_sync(args: &[String], i: &mut usize) -> SyncLevel {
     sync_value(&args[*i])
 }
 
+/// Value of `--sync`: the spaced form `--sync VAL`; the glued
+/// `--sync=VAL` is resolved directly in the match.
 fn sync_value(raw: &str) -> SyncLevel {
     match SyncLevel::parse(raw) {
         Some(v) => v,
@@ -272,8 +325,8 @@ fn sync_value(raw: &str) -> SyncLevel {
     }
 }
 
-/// Valor de `--compare`: on|off|auto. `auto` devuelve None para
-/// que el default lo resuelva `resolve_compare` según medio y modo.
+/// Value of `--compare`: on|off|auto. `auto` returns None so the default
+/// is resolved by `resolve_compare` per medium and mode.
 fn take_compare(args: &[String], i: &mut usize) -> Option<bool> {
     *i += 1;
     if *i >= args.len() {
@@ -320,7 +373,7 @@ fn take_latency(args: &[String], i: &mut usize) -> Option<[u64; 4]> {
     }
 }
 
-/// Parsea la imagen posicional opcional + flags comunes (CLI y menú).
+/// Parses the optional positional image plus the common flags (CLI and menu).
 pub(crate) fn parse_common(args: &[String]) -> CommonOpts {
     let mut o = CommonOpts {
         image: None,
@@ -515,8 +568,8 @@ pub(crate) fn parse_common(args: &[String]) -> CommonOpts {
     o
 }
 
-/// Nota de permisos solo cuando el error es de permiso (no para fallos de
-/// ioctl/medio, que ya traen su propia causa).
+/// Permission note only when the error is a permission error (not for
+/// ioctl/medium failures, which already carry their own cause).
 fn perm_note(e: &std::io::Error) -> String {
     if e.kind() == std::io::ErrorKind::PermissionDenied {
         textos::t("perm_root")
@@ -525,9 +578,9 @@ fn perm_note(e: &std::io::Error) -> String {
     }
 }
 
-/// Abre el destino según las opciones. Devuelve (etiqueta, ruta_raw opcional,
-/// fuente). `ruta_raw` solo existe para destinos de dispositivo (necesaria
-/// para smartctl).
+/// Opens the destination per the options. Returns (label, optional raw
+/// path, source). The raw path only exists for device destinations (needed
+/// by smartctl).
 pub(crate) fn open_target(
     o: &CommonOpts,
     write: bool,
@@ -565,10 +618,10 @@ pub(crate) fn open_target(
     Err((textos::t("needs_image_or_raw"), ExitCode::from(2)))
 }
 
-/// Fábrica de lectores independientes para el escaneo paralelo: reabre el
-/// mismo objetivo en solo lectura (imagen: `open_ro`; crudo: apertura de
-/// lectura — la del escaneo jamás escribe, así que no pide el acceso exclusivo
-/// que reserva `--raw` para las pasadas con escritura).
+/// Factory of independent readers for the parallel scan: reopens the same
+/// target read-only (image: `open_ro`; raw: a plain read open — the scan
+/// never writes, so it does not request the exclusive access `--raw` reserves
+/// for passes with writing).
 fn parallel_opener(
     o: &CommonOpts,
 ) -> impl Fn() -> std::io::Result<Box<dyn SectorSource>> + Send + Sync + 'static {
@@ -591,7 +644,7 @@ fn parallel_opener(
     }
 }
 
-/// Rango efectivo [start, end) validado contra el tamaño real.
+/// Effective [start, end) range validated against the real size.
 fn resolve_range(src: &dyn SectorSource, o: &CommonOpts) -> Result<(u32, u32), ExitCode> {    let total = src.sector_count();
     let total32 = total.min(u32::MAX as u64) as u32;
     let end = o.end.unwrap_or(total32).min(total32);
@@ -602,6 +655,11 @@ fn resolve_range(src: &dyn SectorSource, o: &CommonOpts) -> Result<(u32, u32), E
     Ok((o.start, end))
 }
 
+/// Command-line entry point: the bin target only calls this. Installs the
+/// clean-abort signals (Ctrl+C/kill finish the pass with its partial record
+/// and checkpoint instead of killing the process), then dispatches the
+/// subcommands; a bare startup opens the interactive menu. Exit codes: 0
+/// success, 1 runtime failure, 2 bad usage.
 pub fn run_cli() -> ExitCode {
     // Ctrl+C / kill abortan la pasada de forma limpia (registro parcial +
     // checkpoint), no matan el proceso dejando el progreso obsoleto.
@@ -644,9 +702,9 @@ pub fn run_cli() -> ExitCode {
     }
 }
 
-/// Forense ATA de solo lectura (IDENTIFY + READ NATIVE MAX(48)) para las
-/// cabeceras. `compacto`: una línea (scan/repair); detallado: bloque completo
-/// (verbo smart). Un None significa «este nodo no cuenta», no «el disco está mal».
+/// Read-only ATA forensics (IDENTIFY + READ NATIVE MAX(48)) for the
+/// headers. `compacto`: one line (scan/repair); detailed: full block (smart
+/// verb). A None means “this node does not count”, not “the disk is bad”.
 pub(crate) fn ata_forensics_lines(src: &dyn SectorSource, compacto: bool) -> Vec<String> {
     let Some(f) = src.ata_forensics() else {
         return Vec::new();
@@ -804,12 +862,12 @@ pub(crate) fn cli_selftest(args: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// Saneado completo del medio físico, **delegado** a las herramientas del
-/// sistema: no reinventamos el mecanismo del firmware — smartctl (primera
-/// opción) o hdparm lo invocan con sus garantías. Doble confirmación
-/// obligatoria (`--allow-data-loss` + teclear SANEAR, o `--yes` en uso no
-/// interactivo) y jamás sobre un disco que participa en un montaje. En macOS
-/// y Windows la delegación queda documentada, no ejecutada.
+/// Full sanitization of the physical medium, **delegated** to the system’s
+/// tools: we do not reinvent the firmware mechanism — smartctl (first choice)
+/// or hdparm invoke it with their guarantees. Mandatory double confirmation
+/// (`--allow-data-loss` + typing SANEAR, or `--yes` in non-interactive use)
+/// and never on a disk part of a mount. On macOS and Windows the delegation
+/// is documented, not executed.
 fn cli_sanitize(args: &[String]) -> ExitCode {
     let (mode, rest): (String, Vec<String>) = match args.first().map(|s| s.as_str()) {
         Some(m @ ("block-erase" | "block-erase-enhanced" | "crypto-erase" | "overwrite")) => {
@@ -1139,9 +1197,9 @@ fn cli_rescue(o: &CommonOpts) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// Abre el origen de `clone`: un nodo de bloque se abre como disco crudo de
-/// lectura; un archivo normal, como imagen. En Windows solo el prefijo
-/// `\\.\` designa un dispositivo.
+/// Opens the `clone` source: a block node opens as a raw read-only disk;
+/// a plain file, as an image. On Windows only the `\\.\` prefix designates a
+/// device.
 fn open_clone_source(path: &Path) -> Result<(Box<dyn SectorSource>, Option<PathBuf>), String> {
     #[cfg(windows)]
     let is_device = path.display().to_string().starts_with("\\\\.\\");
@@ -1162,10 +1220,10 @@ fn open_clone_source(path: &Path) -> Result<(Box<dyn SectorSource>, Option<PathB
     }
 }
 
-/// ¿Origen y destino puntean al mismo disco físico? Mismo nodo tras enlaces,
-/// o una partición del disco origen: en ambos casos «clonar» sería una
-/// autocopia destructiva. Solo se compara entre dispositivos (una imagen
-/// jamás es «el mismo disco» que un nodo).
+/// Do source and destination point at the same physical disk? Same node
+/// after links, or a partition of the source disk: in both cases “clone”
+/// would be a destructive self-copy. Only compared between devices (an image
+/// is never “the same disk” as a node).
 fn same_device(a: &Path, b: &Path) -> bool {
     let key = |p: &Path| disk_key(&p.to_string_lossy());
     if a == b {
@@ -1177,12 +1235,12 @@ fn same_device(a: &Path, b: &Path) -> bool {
     }
 }
 
-/// `clone`: copia sector a sector un ORIGEN (imagen o disco crudo) a un
-/// DESTINO crudo con las mismas fases y el mapfile reanudable del rescate —
-/// la forma ddrescue de «devolver los datos a un disco» (p. ej. volcar la
-/// imagen rescatada sobre un disco de reemplazo, o disco a disco).
-/// El destino NO recibe sidecar: respaldar lo que había en el destino es
-/// trabajo de `rescue`. Doble confirmación destructiva obligatoria.
+/// `clone`: copies sector by sector a SOURCE (image or raw disk) onto a
+/// raw DESTINATION, with the rescue phases and the resumable mapfile — the
+/// ddrescue way of “putting the data back on a disk” (e.g. dumping the
+/// rescued image onto a replacement disk, or disk to disk). The destination
+/// gets NO sidecar: backing up what was there is `rescue`’s job. Mandatory
+/// destructive double confirmation.
 fn cli_clone(o: &CommonOpts) -> ExitCode {
     let Some(from) = o.from.clone() else {
         eprintln_safe!("{}", textos::t("clone_needs_from"));
@@ -1418,11 +1476,11 @@ fn cli_clone(o: &CommonOpts) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// `rescue --fill-from`: relleno aditivo de los huecos pendientes de una
-/// imagen desde una segunda copia del origen (el «donante»). No destructivo
-/// sobre el disco: son dos archivos. El dominio lo fija la imagen existente
-/// (o `--sectors` para crearla sparse). La imagen jamás recibe un byte que
-/// no venga del donante, y solo en posiciones pendientes del mapa destino.
+/// `rescue --fill-from`: additive fill of an image’s pending gaps from a
+/// second copy of the source (the “donor”). Non-destructive on disks: these
+/// are two files. The domain is set by the existing image (or `--sectors` to
+/// create it sparse). The image never receives a byte that did not come from
+/// the donor, and only at positions pending in the destination map.
 fn cli_fill(o: &CommonOpts) -> ExitCode {
     let Some(donor_path) = o.fill_from.clone() else {
         return ExitCode::from(2);
@@ -1667,10 +1725,9 @@ fn cli_surfmap(o: &CommonOpts) -> ExitCode {
     }
 }
 
-/// Cómo `--verify` se traduce en la práctica para este backend:
-/// verificación directa del firmware (ATA READ VERIFY, Linux sobre nodo de
-/// disco entero) o degradación a lecturas normales. Un «no soportado» jamás
-/// se registra como sector dañado.
+/// How `--verify` translates in practice for this backend: direct firmware
+/// verification (ATA READ VERIFY, Linux on a whole-disk node) or degradation
+/// to normal reads. A “not supported” is never logged as a damaged sector.
 fn verify_note(o: &CommonOpts, src: &dyn SectorSource) -> String {
     if !o.verify {
         return String::new();
@@ -1682,10 +1739,10 @@ fn verify_note(o: &CommonOpts, src: &dyn SectorSource) -> String {
     }
 }
 
-/// RPM del medio desde SMART, para dar contexto a las cifras de `--seek`
-/// (8 ms es un seek excelente a 5400 rpm y discreto a 7200). Donde no hay
-/// smartctl o el nodo no responde SMART, simplemente no se muestra: ausencia
-/// de información, jamás error.
+/// Medium RPM from SMART, to give context to the `--seek` figures (8 ms is
+/// an excellent seek at 5400 rpm and a decent one at 7200). Where there is no
+/// smartctl or the node does not answer SMART, it simply is not shown:
+/// absence of information, never an error.
 fn rotation_note(dev: Option<&Path>) -> String {
     let Some(d) = dev else {
         return String::new();
@@ -1870,31 +1927,31 @@ pub(crate) fn cli_speedtest(o: &CommonOpts) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// Plan de una **pasada quirúrgica** sobre disco (`scan|repair|refresh|
-/// regenerate` con `--import-map`): la pasada recorre SOLO los tramos que un
-/// mapfile ajeno declaró pendientes, y anota el resultado en un mapfile propio.
+/// Plan of a **surgical pass** on disk (`scan|repair|refresh|regenerate`
+/// with `--import-map`): the run walks ONLY the spans a foreign mapfile
+/// declared pending, and records the result in its own mapfile.
 pub(crate) struct SurgicalPlan {
-    /// Tramos a tocar `[inicio, fin)`, ascendentes y disjuntos.
+    /// Spans to touch `[start, end)`, ascending and disjoint.
     pub ranges: Vec<(u32, u32)>,
-    /// Sectores pendientes totales: base del porcentaje y del ETA.
+    /// Total pending sectors: base for the percentage and the ETA.
     pub total: u64,
-    /// Mapa de resultados (None en `scan`: leer no arregla nada).
+    /// Result map (None in `scan`: reading fixes nothing).
     pub map: Option<mapfile::MapFile>,
     pub map_path: PathBuf,
     pub export_path: Option<PathBuf>,
-    /// Ventana efectiva de la pasada: del primer al último tramo (la barra y
-    /// los contadores zooman sobre la zona dañada, no sobre el disco entero).
+    /// Effective window of the pass: from the first to the last span (the bar
+    /// and the counters zoom on the damaged zone, not on the whole disk).
     pub window: (u32, u32),
 }
 
-/// Mapa donde una pasada quirúrgica anota lo reparado, cuando no se dio `--map`.
+/// Map where a surgical pass records what it repaired, when no `--map` was given.
 fn default_result_map(import: &Path) -> PathBuf {
     let mut s = import.to_string_lossy().into_owned();
     s.push_str(".regrow.map");
     PathBuf::from(s)
 }
 
-/// «1 tramo pendiente» / «7 tramos pendientes»: concuerda el número.
+/// Wording for «1 pending span» / «7 pending spans»: the noun agrees with the count.
 fn pending_spans(n: usize) -> String {
     if n == 1 {
         textos::t("tramos_1")
@@ -1903,15 +1960,15 @@ fn pending_spans(n: usize) -> String {
     }
 }
 
-/// Construye el plan quirúrgico de la pasada.
+/// Builds the surgical plan for the pass.
 ///
-/// - Reanudando: manda el plan guardado (`diskstats/DISKn.ranges`), recortado
-///   al punto del checkpoint. Así `--resume` no depende de volver a dar el
-///   mapfile original.
-/// - Arranque nuevo: importa el mapfile ajeno y toma sus tramos pendientes
-///   dentro de la ventana pedida.
+/// - Resuming: the saved plan rules (`diskstats/DISKn.ranges`), trimmed to the
+///   checkpoint point. Thus `--resume` does not depend on passing the original
+///   mapfile again.
+/// - Fresh start: imports the foreign mapfile and takes its pending spans
+///   inside the requested window.
 ///
-/// `Ok(None)` = pasada normal (rango continuo).
+/// `Ok(None)` = normal pass (continuous range).
 fn build_surgical_plan(
     o: &CommonOpts,
     mode: RunMode,
@@ -2125,8 +2182,8 @@ fn cli_pass(o0: &CommonOpts, mode: RunMode) -> ExitCode {
     )
 }
 
-/// Identidad + versión + licencia en pantalla .
-/// Solo aparecen ReGrow, el autor y la licencia.
+/// Identity + version + license on screen. Only ReGrow, the author and the
+/// license appear.
 pub(crate) fn version_line() -> String {
     textos::tf("version_note", &[&(env!("CARGO_PKG_VERSION"))])
 }
@@ -2141,13 +2198,13 @@ fn mode_word(mode: RunMode) -> String {
     }
 }
 
-/// Veredicto de la puerta de `regenerate` :
-/// - HDD: permitido.
-/// - SSD confirmado: BLOQUEADO salvo `--ssd-wear-ok` explícito (reescribir
-///   páginas sanas consume 1 ciclo P/E de toda la NAND sin beneficio).
-/// - SSD con flag: permitido con aviso (coste SMART).
-/// - Desconocido: permitido con aviso (no se bloquea por detectores dudosos;
-///   en el menú se pide confirmación explícita).
+/// Verdict of the `regenerate` gate:
+/// - HDD: allowed.
+/// - confirmed SSD: BLOCKED unless explicit `--ssd-wear-ok` (rewriting healthy
+///   pages costs 1 P/E cycle of the whole NAND with no benefit).
+/// - SSD with flag: allowed with a warning (SMART cost).
+/// - unknown: allowed with a warning (never blocked by doubtful detectors;
+///   the menu asks for explicit confirmation).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Regate {
     Allow,
@@ -2164,15 +2221,15 @@ pub(crate) fn gate_regenerate(media: MediaKind, ssd_wear_ok: bool) -> Regate {
     }
 }
 
-/// Coste de desgaste actual de un medio sólido (para los avisos de las puertas).
+/// Current wear cost of a solid medium (for the gate warnings).
 fn wear_note(si: &smart::SmartInfo) -> String {
     let f = |v: Option<u64>| v.map(|x| x.to_string()).unwrap_or_else(|| "?".into());
     textos::tf("wear_attr", &[&(f(si.percentage_used)), &(f(si.media_errors)), &(f(si.wear_leveling))])
 }
 
-/// Severidad para agregar celdas al comprimir la barra (WriteFail y Bad mandan
-/// sobre Delay/Rec/Scan/Empty; marginal manda sobre las bandas lentas de su
-/// entorno: T1 < marginal < T3 < T4; las bandas se ordenan T1 < T2 < T3 < T4).
+/// Severity used to aggregate cells when compressing the bar (WriteFail
+/// and Bad outrank Delay/Rec/Scan/Empty; marginal outranks the slow bands
+/// around it: T1 < marginal < T3 < T4; the bands order T1 < T2 < T3 < T4).
 fn cell_rank(c: Cell) -> u8 {
     match c {
         Cell::WriteFail => 9,
@@ -2188,8 +2245,8 @@ fn cell_rank(c: Cell) -> u8 {
     }
 }
 
-/// Barra comprimida a `bar_w` celdas: cada celda de salida agrega el grupo
-/// de celdas de origen que representa y muestra la más severa.
+/// Bar compressed to `bar_w` cells: each output cell aggregates the group
+/// of source cells it represents and shows the most severe one.
 fn fit_bar(cells: &[Cell; GRID_CELLS], bar_w: usize) -> String {
     let n = cells.len();
     if bar_w >= n {
@@ -2209,12 +2266,12 @@ fn fit_bar(cells: &[Cell; GRID_CELLS], bar_w: usize) -> String {
         .collect()
 }
 
-/// Filas vivas del panel: barra (50 celdas o menos si la terminal
-/// es estrecha) + % + ETA y contadores coloreados (dañados rojo, recuperados
-/// cian, retardos ámbar). Compartidas por el pintado inicial y cada tick del
-/// hook `ui`. **Toda fila cabe en el ancho de la terminal**: si una línea
-/// envuelve, el borrado `ESC[nA` desalinea y el panel cascadearía (bug de
-/// campo 2026-11-19); `clip` en `Paint::rows` es la red de seguridad.
+/// Live rows of the panel: bar (50 cells or fewer on a narrow terminal) +
+/// % + ETA and colored counters (damaged red, recovered cyan, delays amber).
+/// Shared by the initial paint and every `ui` hook tick. **Every row fits the
+/// terminal width**: if a line wraps, the `ESC[nA` erase misaligns and the
+/// panel would cascade (field bug 2026-11-19); `clip` in `Paint::rows` is the
+/// safety net.
 fn live_rows(
     mode: RunMode,
     cells: &[Cell; GRID_CELLS],
@@ -2297,21 +2354,21 @@ fn live_rows(
     ]
 }
 
-/// Qué dejó una pasada anterior en la cola de resistencia `DISKn.journal`.
-/// La cola se lee al ABRIR la pasada, nunca al escribir su `.LOG`: leída al
-/// final, la pasada se absorbería a sí misma y le contaría al operador sus
-/// propios records como si vinieran de un corte duro.
+/// What a previous pass left in the resilience queue `DISKn.journal`. The
+/// queue is read when the pass OPENS, never when its `.LOG` is written: read
+/// at the end, a pass would absorb itself and tell the operator its own
+/// records as if they came from a hard cut.
 enum Queue {
-    /// No había archivo: lo que la pasada journalice es suyo y vive en su `.LOG`.
+    /// No file existed: whatever the pass journals is its own and lives in its `.LOG`.
     None,
-    /// Veredictos de un corte duro previo; se retira la cola al escribir el `.LOG`.
+    /// Verdicts from a previous hard cut; the queue is removed when the `.LOG` is written.
     Loaded(Vec<Record>),
-    /// Hay archivo pero no se pudo leer: se CONSERVA, la resistencia no puede
-    /// depender de que la lectura haya salido bien.
+    /// There is a file but it could not be read: it is KEPT — resilience
+    /// cannot depend on the read having succeeded.
     Unreadable,
 }
 
-/// Lee la cola que una pasada anterior pudo dejar sin volcar.
+/// Reads the queue a previous pass may have left undumped.
 fn prior_queue(o: &CommonOpts, unit: u32) -> Queue {
     let journal = log::LogJournal::new(log::LogJournal::journal_path(&o.log_dir, unit));
     if !journal.exists() {
@@ -2326,8 +2383,8 @@ fn prior_queue(o: &CommonOpts, unit: u32) -> Queue {
     }
 }
 
-/// Escribe la cadena de registros completa (rotación + merge + disklist).
-/// Retorna cuántos records absorbió de una cola de corte duro previo.
+/// Writes the complete record chain (rotation + merge + disklist). Returns
+/// how many records it absorbed from a previous hard-cut queue.
 fn write_chain(
     o: &CommonOpts,
     unit: u32,
@@ -2415,11 +2472,11 @@ fn write_chain(
     recovered.len()
 }
 
-/// Ejecuta el motor y produce resumen + cadena de registros + checkpoint.
-/// Compartida por el CLI y el menú: una sola lógica motor+registros.
-/// Construye las opciones del motor a partir de las comunes, aplicando las
-/// reglas de decisión (prescan, sync, compare). El CLI y el menú usan el
-/// mismo constructor: una sola autoridad para estas reglas.
+/// Runs the engine and produces summary + record chain + checkpoint.
+/// Shared by the CLI and the menu: one single engine+records logic. Builds
+/// the engine options from the common ones, applying the decision rules
+/// (prescan, sync, compare). The CLI and the menu use the same constructor:
+/// a single authority for these rules.
 pub(crate) fn build_opts(
     o: &CommonOpts,
     mode: RunMode,
@@ -2445,12 +2502,12 @@ pub(crate) fn build_opts(
     opts
 }
 
-/// Hebras efectivas de la pasada (RF-5; decisión D3). Solo el `scan` continuo
-/// barre en paralelo y solo sobre medio SÓLIDO detectado: en mecánico o medio
-/// sin confirmar, `--jobs N>1` se rechaza (NF-3: varias hebras solo disputan
-/// el cabezal de un disco). El bisturí y los demás modos siguen mono-hilo a
-/// propósito (una pasada quirúrgica es medida, no barrido). `Err` = rechazo;
-/// `Ok((hebras, aviso opcional))`.
+/// Effective threads of the pass (RF-5; decision D3). Only the continuous
+/// `scan` sweeps in parallel and only on detected SOLID medium: on mechanical
+/// or unconfirmed medium `--jobs N>1` is refused (NF-3: several threads would
+/// only fight over one disk head). The scalpel and the other modes stay
+/// single-threaded on purpose (a surgical pass is measured, not swept).
+/// `Err` = refusal; `Ok((threads, optional note))`.
 pub(crate) fn jobs_decision(
     requested: Option<usize>,
     mode: RunMode,
@@ -2478,12 +2535,12 @@ pub(crate) fn jobs_decision(
     }
 }
 
-/// Aviso sobre mapfiles importados (lección del caso de campo, diciembre
-/// 2026): ddrescue 1.29 usa `/` para «aún sin rascar 1:1» — zonas que su
-/// estrategia de saltos (`-a` de lentitud y `-K` de salto) dejó sin intentar
-/// sector a sector. Importarlas como `Scraped` es conservador (nunca se
-/// escribe sobre ellas a ciegas), pero puede esconder una masa jamás raspada
-/// 1:1. Se avisa salvo que la pasada ya las reencole con `--requeue`.
+/// Note about imported mapfiles (field-case lesson, December 2026):
+/// ddrescue 1.29 uses `/` for “not yet scraped 1:1” — zones its skipping
+/// strategy (`-a` slowness and `-K` skip) left untried sector by sector.
+/// Importing them as `Scraped` is conservative (never blindly written over)
+/// but may hide a mass never scraped 1:1. The warning fires unless the pass
+/// already requeues them with `--requeue`.
 fn import_scraped_hint(map: &mapfile::MapFile, imported: bool, requeued: bool) -> Option<String> {
     if !imported || requeued {
         return None;
@@ -2499,58 +2556,68 @@ fn import_scraped_hint(map: &mapfile::MapFile, imported: bool, requeued: bool) -
 // no hay panel que lo lea: las piezas se conservan igual (son la única puerta
 // de progreso y cancelación), así que aquí el código muerto es esperado.
 #[allow(dead_code)]
-/// Cadencia máxima de refresco del panel vivo: el motor emite un tick cada
-/// `UI_TICK` (100 ms), así que el panel nunca va más lento de 250 ms.
+/// Maximum refresh cadence of the live panel: the engine emits a tick every
+/// `UI_TICK` (100 ms), so the panel never runs slower than 250 ms.
 pub(crate) const PANEL_REFRESCO_MS: u64 = 250;
 
-/// Un tick del panel: exactamente lo que el hook `ui` del motor ya emite.
+/// A panel tick: exactly what the engine’s `ui` hook already emits.
 #[allow(dead_code)]
 #[derive(Clone, Copy, Debug)]
 pub struct PanelTick {
+    /// Sector reached at the tick.
     pub sector: u32,
+    /// Engine counters at the tick.
     pub stats: engine::EngineStats,
+    /// Snapshot of the grid cells.
     pub cells: [engine::Cell; engine::GRID_CELLS],
 }
 
-/// Lo que la pasada le cuenta a la interfaz viva: su progreso y sus líneas de
-/// texto (la cabecera, los avisos y el resumen salen del MISMO `say` de
-/// siempre, en el mismo orden).
+/// What the pass tells the live interface: its progress and its text lines
+/// (the header, the warnings and the summary come from the SAME `say` as
+/// always, in the same order).
 #[derive(Clone)]
 pub enum PanelMsg {
+    /// Progress tick from the engine’s `ui` hook.
     #[allow(dead_code)]
     Tick(PanelTick),
+    /// A text line printed by the run (the same `say` stream as the CLI).
     #[allow(dead_code)]
     Line(String),
-    /// Cierre de la pasada: los MISMOS contadores con los que se imprimió el
-    /// resumen (el panel de cierre no los reinventa).
+    /// End of the pass: the SAME counters used to print the summary (the
+    /// closing panel does not reinvent them).
     #[allow(dead_code)]
     End(PanelEnd),
 }
 
-/// Reporte de cierre de la pasada: contadores finales y si terminó o se abortó.
+/// Closing report of the pass: final counters and whether it finished or was aborted.
 #[allow(dead_code)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PanelEnd {
+    /// Final counters, identical to the ones used to print the summary.
     pub totals: engine::EngineStats,
+    /// True when the pass was aborted before finishing.
     pub aborted: bool,
 }
 
-/// Manija que la interfaz viva instala ANTES de lanzar una pasada. El motor no
-/// cambia nada: `cancel` usa la misma puerta que el ESC del panel de CLI (el
-/// hook devuelve `false` ⇒ el motor aborta y su llamada final de `progress`
-/// deja el checkpoint en el sector exacto). `pause` congela la pasada en la
-/// frontera del tick: no se avanza, así que el último checkpoint escrito sigue
-/// siendo exacto mientras dura la pausa.
+/// Handle the live interface installs BEFORE launching a pass. The engine
+/// changes nothing: `cancel` uses the same door as the CLI panel’s ESC (the
+/// hook returns `false` ⇒ the engine aborts and its final `progress` call
+/// leaves the checkpoint on the exact sector). `pause` freezes the pass at the
+/// tick boundary: nothing advances, so the last checkpoint written stays
+/// exact for the whole pause.
 #[derive(Clone)]
 pub struct PanelBridge {
+    /// Channel to the live panel.
     pub tx: std::sync::mpsc::Sender<PanelMsg>,
+    /// Shared abort flag: the same door as the CLI panel’s ESC.
     pub cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Shared pause flag, applied at the tick boundary.
     pub pause: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 thread_local! {
-    /// El puente vive en el HILO de la pasada: solo `process_run` corrido en
-    /// ese hilo lo ve, así ni otras pasadas concurrentes ni la CLI se enteran.
+    /// The bridge lives in the pass THREAD: only `process_run` running on that
+    /// thread sees it, so neither other concurrent passes nor the CLI are aware.
     static PANEL: std::cell::RefCell<Option<PanelBridge>> =
         const { std::cell::RefCell::new(None) };
 }
@@ -2560,7 +2627,7 @@ pub(crate) fn panel_install(b: PanelBridge) {
     PANEL.with(|p| *p.borrow_mut() = Some(b));
 }
 
-/// Copia del puente del hilo actual (None = sin panel: CLI o menú degradado).
+/// Copy of the current thread’s bridge (None = no panel: CLI or degraded menu).
 pub(crate) fn panel_take() -> Option<PanelBridge> {
     PANEL.with(|p| p.borrow().clone())
 }
@@ -3177,7 +3244,7 @@ pub(crate) fn process_run(
 }
 
 #[cfg(test)]
-pub mod tests {
+pub(crate) mod tests {
     use super::*;
     use log::{Flag, Record};
 

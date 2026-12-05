@@ -87,10 +87,11 @@ pub const fn _iow(group: u8, nr: u8, size: u64) -> u64 {
 }
 
 /// Petición TIOCSWINSZ (espejo del tamaño al slave del relevo, T31). Linux
-/// `_IO('T', 0x14)`; BSD/Darwin `_IOW('t', 105, struct winsize)`.
-#[cfg(target_os = "linux")]
+/// `_IO('T', 0x14)`; BSD/Darwin `_IOW('t', 105, struct winsize)`. Solo lo
+/// consume el relevo PTY de `ui`: fuera de esa feature no debe existir.
+#[cfg(all(target_os = "linux", feature = "ui"))]
 pub const TIOCSWINSZ: u64 = _io(b'T', 0x14);
-#[cfg(all(unix, not(target_os = "linux")))]
+#[cfg(all(unix, not(target_os = "linux"), feature = "ui"))]
 pub const TIOCSWINSZ: u64 = _iow(b't', 105, 8);
 
 /// Ancho real de la terminal en columnas; 0 si no se puede averiguar.

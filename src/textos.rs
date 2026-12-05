@@ -3184,7 +3184,11 @@ pub fn detect_lang(env: &dyn Fn(&str) -> Option<String>) -> Lang {
     Lang::En
 }
 
-pub fn resolve_lang(ov: Option<Lang>, env: &dyn Fn(&str) -> Option<String>) -> Lang {
+// Helper de resolución de idioma consumido solo por los tests del módulo (la
+// CLI usa init_env/detect_lang): sin feature ui ni tests queda sin uso en el
+// target librería; el aviso de docs no le alcanza al ser pub(crate).
+#[allow(dead_code)]
+pub(crate) fn resolve_lang(ov: Option<Lang>, env: &dyn Fn(&str) -> Option<String>) -> Lang {
     ov.unwrap_or_else(|| detect_lang(env))
 }
 

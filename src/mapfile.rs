@@ -1,50 +1,51 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // SPDX-FileCopyrightText: 2026 TuckerDS
-//! Mapfile binario propio de regrow para el rescate disco→imagen.
+//! regrow’s own binary mapfile for the disk→image rescue.
 //!
-//! Guarda el estado por rangos de sectores (`+` bueno, `-` fallido sin
-//! reintentar, `?` fallido ya reintentado) más el número de reintentos de
-//! cada rango. A diferencia del checkpoint lineal de las pasadas de
-//! escaneo, este mapa permite reanudar de forma NO lineal: la siguiente
-//! pasada salta todo lo bueno y vuelve solo sobre lo pendiente.
+//! Stores the status by sector ranges (`+` good, `-` failed without retries,
+//! `?` failed after retries) plus the retry count of each range. Unlike the
+//! linear checkpoint of the scanning passes, this map resumes NON-linearly:
+//! the next pass skips everything good and walks only over what is pending.
 //!
-//! Propiedades deliberadas:
-//! - Escritura atómica (temporal + `fsync` + rename): un corte a mitad de
-//!   guardado jamás corrompe el mapa, y jamás deja un `.tmp` engañoso.
-//! - CRC32 al final del archivo: un mapa truncado o alterado se rechaza en
-//!   la carga, no se "arregla" a medias.
-//! - Compatibilidad de ida con el mapfile de texto de ddrescue
-//!   (`import_text`/`export_text`): los formatos son datos, y permitir
-//!   continuar un rescate ajeno es la razón de existir del mapa. Unidades y
-//!   leyenda verificadas contra el manual y código de ddrescue 1.29:
-//!   posiciones en **bytes** (`0x…`, alineadas a 512) y estados `+` terminado,
-//!   `-` sector malo, `?` sin intentar, `*` recortado fallido, `/` rascado
-//!   fallido (leyenda vigente desde ddrescue 1.23; el export de regrow la
-//!   respeta: Good→`+`, Failed→`?`, Scraped→`/`). El binario propio usa su
-//!   propia leyenda (`+ - ?`) y unidades de sectores.
+//! Deliberate properties:
+//! - Atomic write (same-directory temp + `fsync` + rename): a cut midway
+//!   saving never corrupts the map, and never leaves a misleading `.tmp`.
+//! - CRC32 at the end of the file: a truncated or altered map is refused on
+//!   load, not half “fixed”.
+//! - Two-way compatibility with ddrescue’s text mapfile
+//!   (`import_text`/`export_text`): formats are data, and being able to
+//!   continue a foreign rescue is the map’s reason to exist. Units and
+//!   legend verified against ddrescue 1.29’s manual and code: positions in
+//!   **bytes** (`0x…`, aligned to 512) and states `+` finished, `-` bad
+//!   sector, `?` not attempted, `*` trimmed failed, `/` scraped failed
+//!   (legend current since ddrescue 1.23; regrow’s export respects it:
+//!   Good→`+`, Failed→`?`, Scraped→`/`). The own binary uses its own
+//!   legend (`+ - ?`) and sector units.
 
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::Path;
 use crate::textos;
 
+/// Magic bytes that identify regrow’s binary mapfile.
 pub const MAP_MAGIC: &[u8; 8] = b"RGROWMP1";
+/// Format version of the binary mapfile.
 pub const MAP_VERSION: u32 = 1;
 const SECTOR_BYTES: u64 = crate::source::SECTOR_SIZE as u64;
 
-/// Estado de un rango del dominio.
+/// Status of a range of the domain.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum MapStatus {
-    /// `+` leído y copiado con verificación.
+    /// `+` read and copied with verification.
     Good,
-    /// `-` fallido, aún sin reintentar (incluye "sin intentar").
+    /// `-` failed, not yet retried (includes “not attempted”).
     Failed,
-    /// `?` fallido después de agotar los reintentos (en ddrescue: `/`).
+    /// `?` failed after exhausting its retries (in ddrescue: `/`).
     Scraped,
 }
 
 impl MapStatus {
-    /// Leyenda del binario propio (RGROWMP1).
+    /// Legend of the own binary format (RGROWMP1).
     pub fn char(self) -> char {
         match self {
             MapStatus::Good => '+',
@@ -53,6 +54,7 @@ impl MapStatus {
         }
     }
 
+    /// Parses a legend char of the own binary into a status (None if unknown).
     pub fn from_char(c: char) -> Option<MapStatus> {
         match c {
             '+' => Some(MapStatus::Good),
@@ -62,10 +64,10 @@ impl MapStatus {
         }
     }
 
-    /// Leyenda real de ddrescue 1.23+ (verificada en su manual 1.29):
-    /// `+` terminado, `-` sector malo, `?` sin intentar, `*` recortado
-    /// fallido, `/` rascado fallido. Lo pendiente para nosotros (`? * -`)
-    /// entra como Failed; `/` ya fue rascado: Scraped.
+    /// ddrescue 1.23+ real legend (verified in its 1.29 manual): `+`
+    /// finished, `-` bad sector, `?` not attempted, `*` trimmed failed, `/`
+    /// scraped failed. What is pending for us (`? * -`) enters as Failed;
+    /// `/` was already scraped: Scraped.
     pub fn from_ddrescue_char(c: char) -> Option<MapStatus> {
         match c {
             '+' => Some(MapStatus::Good),
@@ -75,7 +77,7 @@ impl MapStatus {
         }
     }
 
-    /// Cómo exportamos cada estado para que ddrescue lo entienda sin sorpresas.
+    /// How each status is exported so ddrescue reads it without surprises.
     fn ddrescue_char(self) -> char {
         match self {
             MapStatus::Good => '+',
@@ -90,31 +92,39 @@ impl MapStatus {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+/// One run-length entry of the map: a span sharing one status and count.
 pub struct MapEntry {
+    /// First sector of the span.
     pub start: u64,
+    /// Length of the span, in sectors.
     pub len: u64,
+    /// Status applied to the whole span.
     pub status: MapStatus,
-    /// Reintentos fallidos acumulados en este rango (0..255).
+    /// Failed retries accumulated in this range (0..255).
     pub retries: u8,
 }
 
-/// Islote: corrida contigua de sectores no terminados (pendientes y
-/// agotados, incluidos los huecos sin mapear, que valen por pendientes).
-/// `failed`/`scraped` cuentan sectores de cada clase dentro del islote;
-/// `retries_max` es el reintento más alto de sus entradas (qué tan
-/// machacado está el tramo).
+/// Island: contiguous run of unfinished sectors (pending and scraped,
+/// including unmapped gaps, which count as pending). `failed`/`scraped` count
+/// sectors of each class inside the island; `retries_max` is the highest
+/// retry among its entries (how hard the span has been hammered).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Island {
+    /// First sector of the island.
     pub start: u64,
+    /// Length of the island, in sectors.
     pub len: u64,
+    /// Pending (Failed) sectors inside the island.
     pub failed: u64,
+    /// Scraped sectors inside the island.
     pub scraped: u64,
+    /// Highest retry count among the island’s entries.
     pub retries_max: u8,
 }
 
-/// Extiende el islote en construcción si el segmento es limítrofe; si no,
-/// cierra el actual y abre uno nuevo. Es la unión `damage_areas`−D-A1: aquí
-/// un `?` pegado a un `-` es parte del mismo islote.
+/// Extends the island under construction if the segment is adjacent;
+/// otherwise closes the current one and opens a new one. This is the
+/// `damage_areas`−D-A1 union: here a `?` touching a `-` is part of the same island.
 fn island_push(out: &mut Vec<Island>, cur: &mut Option<Island>, s: u64, l: u64, st: MapStatus, retries: u8) {
     if l == 0 {
         return;
@@ -144,10 +154,11 @@ fn island_push(out: &mut Vec<Island>, cur: &mut Option<Island>, s: u64, l: u64, 
     }
 }
 
-/// Mapa de dominio [0, sector_count). Solo se almacenan rangos con estado
-/// conocido; un hueco entre rangos equivale a `Failed` sin reintentar.
+/// Domain map [0, sector_count). Only ranges with a known status are
+/// stored; a gap between ranges equals `Failed` without retries.
 #[derive(Debug, Clone)]
 pub struct MapFile {
+    /// Total sectors the map covers.
     pub sector_count: u64,
     entries: Vec<MapEntry>,
 }
@@ -155,17 +166,19 @@ pub struct MapFile {
 const ENTRY_BYTES: usize = 20; // start u64 + len u64 + status u8 + retries u8 + 2 reservado
 
 impl MapFile {
+    /// Fresh map over `sector_count` sectors: no entries, so the whole range is pending.
     pub fn new(sector_count: u64) -> Self {
         Self { sector_count, entries: Vec::new() }
     }
 
+    /// The run-length entries, as stored.
     pub fn entries(&self) -> &[MapEntry] {
         &self.entries
     }
 
-    /// Reintentos acumulados en el rango que contiene `sector` (0 si el
-    /// sector está sin mapear). Lo usan las pasadas quirúrgicas para anotar
-    /// cuántas veces un tramo pendiente ha fracasado ya.
+    /// Retries accumulated in the range containing `sector` (0 if the sector
+    /// is unmapped). The surgical passes use it to note how many times a pending
+    /// span has already failed.
     pub fn retries_at(&self, sector: u64) -> u8 {
         self.entries
             .iter()
@@ -174,9 +187,9 @@ impl MapFile {
             .unwrap_or(0)
     }
 
-    /// Marca [start, start+len) con `status`, partiendo los rangos existentes
-    /// que la nueva operación cubre solo a medias, y fusionando vecinos
-    /// idénticos. `retries` se fija para el rango resultante.
+    /// Marks [start, start+len) with `status`, splitting existing ranges the
+    /// new operation covers only halfway, and merging identical neighbors.
+    /// `retries` is fixed for the resulting range.
     pub fn set(&mut self, start: u64, len: u64, status: MapStatus, retries: u8) {
         if len == 0 {
             return;
@@ -221,10 +234,9 @@ impl MapFile {
         self.entries = merged;
     }
 
-    /// Rango pendiente (hueco o con alguno de `wanted`) que empieza en o
-    /// después de `from`, limitado a `to`. Devuelve el primer hallazgo.
-    /// Un hueco cuenta como pendiente solo si se pide `Failed`; `Good` nunca
-    /// es pendiente.
+    /// Pending range (a gap or holding any of `wanted`) that starts at or
+    /// after `from`, bounded by `to`. Returns the first find. A gap counts as
+    /// pending only when `Failed` is requested; `Good` is never pending.
     pub fn next_pending(&self, from: u64, to: u64, wanted: &[MapStatus]) -> Option<(u64, u64)> {
         let mut pos = from.min(to);
         for e in &self.entries {
@@ -255,8 +267,8 @@ impl MapFile {
         None
     }
 
-    /// Todos los rangos pendientes en [from, to) con los estados dados
-    /// (los huecos cuentan como `Failed`).
+    /// All pending ranges in [from, to) with the given statuses (the gaps
+    /// count as `Failed`).
     pub fn pending_ranges(&self, from: u64, to: u64, wanted: &[MapStatus]) -> Vec<(u64, u64)> {
         let mut out = Vec::new();
         let mut pos = from;
@@ -270,11 +282,10 @@ impl MapFile {
         out
     }
 
-    /// `--requeue`: los tramos agotados (`Scraped`, el `/` de ddrescue)
-    /// vuelven a pendientes (`Failed`, reintentos a cero) para que el
-    /// algoritmo completo les dé otra pasada entera — útil cuando el medio
-    /// cambió desde la última corrida (p. ej. tras un remap). Devuelve
-    /// cuántos sectores volvieron a pendientes.
+    /// `--requeue`: the scraped spans (`Scraped`, ddrescue’s `/`) go back to
+    /// pending (`Failed`, retries to zero) so the full algorithm gives them
+    /// another whole pass — useful when the medium changed since the last run
+    /// (e.g. after a remap). Returns how many sectors went back to pending.
     pub fn requeue_scraped(&mut self) -> u64 {
         let mut n = 0u64;
         for e in &mut self.entries {
@@ -287,7 +298,7 @@ impl MapFile {
         n
     }
 
-    /// Conteos por estado y total de sectores aún sin mapear.
+    /// Counts per status and total sectors still unmapped.
     pub fn stats(&self) -> (u64, u64, u64, u64) {
         let (mut good, mut failed, mut scraped) = (0u64, 0u64, 0u64);
         for e in &self.entries {
@@ -301,11 +312,11 @@ impl MapFile {
         (good, failed, scraped, untried)
     }
 
-    /// Islotes del mapa, ordenados por tamaño decreciente (el grande es el
-    /// primero: es el que más merece una pasada-ventana). Agrupa entradas
-    /// no-buenas contiguas aunque su estado difiera (limítrofes se fusionan,
-    /// a diferencia de `damage_areas`, que separa `-` de `?` por decisión
-    /// D-A1) y traga los huecos sin mapear.
+    /// Map islands sorted by descending size (the big one first: it is the
+    /// one that most deserves a window-pass). Groups contiguous non-good entries
+    /// even when their status differs (neighbors merge, unlike `damage_areas`,
+    /// which separates `-` from `?` by decision D-A1) and swallows the unmapped
+    /// gaps.
     pub fn islands(&self) -> Vec<Island> {
         let mut out: Vec<Island> = Vec::new();
         let mut cur: Option<Island> = None;
@@ -336,6 +347,7 @@ impl MapFile {
 
     // ------------------------------------------------ persistente binario ----
 
+    /// Full binary encoding of the map: magic + version + header + entries + trailing CRC32.
     pub fn serialize(&self) -> Vec<u8> {
         let mut b: Vec<u8> = Vec::with_capacity(24 + self.entries.len() * ENTRY_BYTES + 4);
         b.extend_from_slice(MAP_MAGIC);
@@ -354,7 +366,7 @@ impl MapFile {
         b
     }
 
-    /// Guardado atómico: temporal en el mismo directorio + fsync + rename.
+    /// Atomic save: same-directory temp + `fsync` + rename.
     pub fn save(&self, path: &Path) -> io::Result<()> {
         if let Some(dir) = path.parent() {
             if !dir.as_os_str().is_empty() {
@@ -371,6 +383,9 @@ impl MapFile {
         Ok(())
     }
 
+    /// Loads a binary mapfile from disk. `Err` carries a localized message when
+    /// the file cannot be read, is truncated, carries a foreign magic, a wrong
+    /// version, or a bad CRC.
     pub fn load(path: &Path) -> Result<MapFile, String> {
         let bytes = fs::read(path).map_err(|e| textos::tf("maps_cant_read", &[&(path.display()), &(e)]))?;
         if bytes.len() < 28 {
@@ -416,10 +431,10 @@ impl MapFile {
 
     // ---------------------------------------------------- texto ddrescue ----
 
-    /// Exporta al formato de texto de ddrescue: posiciones en BYTES (`0x…`)
-    /// y leyenda 1.23+ (`+`/`?`//`/`), de modo que ddrescue y ddrescuelog
-    /// pueden leer el mapa sin reinterpretar nada. Los reintentos quedan solo
-    /// en el binario propio.
+    /// Export to ddrescue’s text format: positions in BYTES (`0x…`) and the
+    /// 1.23+ legend (`+`, `?`, `/`), so ddrescue and ddrescuelog read the map
+    /// without reinterpreting anything. The retries stay only in the own
+    /// binary.
     pub fn export_text(&self, path: &Path) -> io::Result<()> {
         let mut s = String::new();
         s.push_str("# Mapfile. Created by regrow\n");
@@ -435,13 +450,13 @@ impl MapFile {
         fs::write(path, s.as_bytes())
     }
 
-    /// Importa un mapfile de texto. El dominio real lo fija el origen
-    /// (`sector_count`), no el texto importado. Acepta:
-    /// - ddrescue 1.20+: posiciones en bytes (hex `0x…`, alineadas a 512) y
-    ///   leyenda `+ - ? * /`; ignora comentarios (incluso tras espacio), la
-    ///   línea de estado y cualquier fila malformada.
-    /// - Exportaciones propias antiguas (v0.1.0): sectores con cabecera
-    ///   `# domain: … sectores de 512 B`, detectadas por esa marca.
+    /// Imports a text mapfile. The real domain is set by the origin
+    /// (`sector_count`), not by the imported text. Accepts:
+    /// - ddrescue 1.20+: byte positions (hex `0x…`, aligned to 512) and legend
+    ///   `+ - ? * /`; ignores comments (even after a space), the status line and
+    ///   any malformed row.
+    /// - Own old exports (v0.1.0): sectors with a `# domain: … 512 B sectors`
+    ///   header, detected by that mark.
     pub fn import_text(path: &Path, sector_count: u64) -> Result<MapFile, String> {
         let text = fs::read_to_string(path)
             .map_err(|e| textos::tf("maps_cant_read", &[&(path.display()), &(e)]))?;
@@ -516,8 +531,8 @@ fn tmp_sibling(path: &Path) -> std::path::PathBuf {
         .join(name)
 }
 
-/// CRC32 (polinomio 0xEDB88320) sin tablas: suficiente para archivos de
-/// unas pocas MB y sin dependencias.
+/// Table-free CRC32 (polynomial 0xEDB88320): enough for files of a few MB
+/// and no dependencies.
 pub fn crc32(data: &[u8]) -> u32 {
     let mut crc: u32 = 0xFFFF_FFFF;
     for &byte in data {
