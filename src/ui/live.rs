@@ -25,12 +25,12 @@ use crossterm::terminal::{
 };
 use crossterm::{execute, queue};
 
-use crate::ui::vigia::{self, Bomba};
+use crate::ui::watch::{self, Pump};
 
 /// Cadencia de la espera viva con la vigía (T31, RF-13): el paso de bombeo
 /// del lazo de lectura. Una tecla despierta el poll del fd al instante; la
 /// cadencia solo acota cuánto espera antes de decir «quieto, sigo esperando».
-const LECTURA_CADENCIA: Duration = Duration::from_millis(100);
+const READ_CADENCE: Duration = Duration::from_millis(100);
 
 use crate::menucore::app::{from_mouse, RunReport, FrameLayout, Key, MouseTap};
 use crate::menucore::render_text::{key_from_line, prompt_gap, KeyIO, View};
@@ -42,18 +42,18 @@ use super::runpanel;
 
 /// Hay una sección «plana» en curso (fuera de la pantalla alternativa):
 /// los prompts se leen entonces por stdin cocido, como en 0.7.0.
-static PLANO: AtomicBool = AtomicBool::new(false);
+static PLAIN: AtomicBool = AtomicBool::new(false);
 
 /// La vista está DEGRADADA por tamaño (bajo el mínimo vivo, RF-12). Distingue
 /// un plano caliente de una sección `with_plain`: la sección plana sube al
 /// terminar; la degradada solo sube cuando vuelve el tamaño mínimo.
-static DEGRADADO: AtomicBool = AtomicBool::new(false);
+static DEGRADED: AtomicBool = AtomicBool::new(false);
 
 /// El aviso de degradación (RF-2) se dice UNA vez por sesión, no por resize.
-static AVISO_DEGRADADO: AtomicBool = AtomicBool::new(false);
+static DEGRADE_SHOWN: AtomicBool = AtomicBool::new(false);
 
-pub fn degradado() -> bool {
-    DEGRADADO.load(Ordering::SeqCst)
+pub fn degraded() -> bool {
+    DEGRADED.load(Ordering::SeqCst)
 }
 
 /// T35 (RF-12): bajada caliente por debajo del mínimo vivo. Mismo ritual que
@@ -63,24 +63,24 @@ pub fn degradado() -> bool {
 pub(crate) fn bajar_a_plano_hot() {
     let _ = mouse_press_off(&mut io::stdout());
     let _ = execute!(io::stdout(), LeaveAlternateScreen);
-    let _ = vigia::raw_off();
+    let _ = watch::raw_off();
     let _ = io::stdout().flush();
-    PLANO.store(true, Ordering::SeqCst);
-    DEGRADADO.store(true, Ordering::SeqCst);
-    if !AVISO_DEGRADADO.swap(true, Ordering::SeqCst) {
+    PLAIN.store(true, Ordering::SeqCst);
+    DEGRADED.store(true, Ordering::SeqCst);
+    if !DEGRADE_SHOWN.swap(true, Ordering::SeqCst) {
         let _ = writeln!(io::stdout(), "{}", crate::textos::t("degrade_notice"));
     }
 }
 
 /// T35 (RF-12): recuperación al volver el tamaño mínimo — subir a la pantalla
 /// viva (espejo del guard::enter). Quien llama repinta acto seguido.
-pub(crate) fn subir_a_vivo() {
-    let _ = vigia::raw_on();
+pub(crate) fn go_live() {
+    let _ = watch::raw_on();
     let _ = execute!(io::stdout(), EnterAlternateScreen);
     // espejo del guard::enter: la sesión viva captura el ratón de nuevo
     let _ = mouse_press_on(&mut io::stdout());
-    PLANO.store(false, Ordering::SeqCst);
-    DEGRADADO.store(false, Ordering::SeqCst);
+    PLAIN.store(false, Ordering::SeqCst);
+    DEGRADED.store(false, Ordering::SeqCst);
 }
 
 /// Latch del smoke PTY (T27): cuenta trazos emitidos. Solo existe en builds
@@ -88,14 +88,14 @@ pub(crate) fn subir_a_vivo() {
 #[cfg(debug_assertions)]
 static TRAZOS: AtomicUsize = AtomicUsize::new(0);
 
-pub fn plano() -> bool {
-    PLANO.load(Ordering::SeqCst)
+pub fn plain() -> bool {
+    PLAIN.load(Ordering::SeqCst)
 }
 
 pub fn run(o: &CommonOpts) -> ExitCode {
     // T31 (RF-13): el relevo antes que nada — crossterm jamás debe ver el fd
     // real; así una terminal caída no puede dejarlo girando sobre él.
-    vigia::instalar();
+    watch::install();
     let mut s = Live::new();
     crate::menucore::render_text::run_with(&mut s.keys, &mut s.screen, o)
 }
@@ -114,7 +114,7 @@ impl Live {
             keys: KeyReader::new(layout.clone()),
             screen: ScreenPainter {
                 layout,
-                aviso: RefCell::new(None),
+                notice: RefCell::new(None),
             },
         }
     }
@@ -123,18 +123,18 @@ impl Live {
 struct KeyReader {
     layout: Rc<RefCell<FrameLayout>>,
     /// Teclas separadas de un combo ALT cocido (Esc+tecla) aún no consumidas.
-    pendientes: VecDeque<Key>,
+    pending_keys: VecDeque<Key>,
     /// La última tecla devuelta vino de un click (T43): un click ya trae el
     /// número completo de su fila y no abre la fila numérica.
-    ultimo_clic: bool,
+    last_click: bool,
 }
 
 impl KeyReader {
     fn new(layout: Rc<RefCell<FrameLayout>>) -> Self {
         KeyReader {
             layout,
-            pendientes: VecDeque::new(),
-            ultimo_clic: false,
+            pending_keys: VecDeque::new(),
+            last_click: false,
         }
     }
 
@@ -142,23 +142,23 @@ impl KeyReader {
     /// llega una tecla con papel (un timeout de poll jamás cierra la
     /// sesión: eso solo lo hace el cierre real del terminal).
     fn read_key_live(&mut self, prompt: &str) -> Option<Key> {
-        if let Some(k) = self.pendientes.pop_front() {
-            self.ultimo_clic = false;
+        if let Some(k) = self.pending_keys.pop_front() {
+            self.last_click = false;
             return Some(k);
         }
         self.draw_prompt(prompt, "")?;
         loop {
-            let ev = match vigia::siguiente(LECTURA_CADENCIA) {
-                Bomba::Evento(ev) => ev,
-                Bomba::Vivo => continue,
+            let ev = match watch::next_step(READ_CADENCE) {
+                Pump::Event(ev) => ev,
+                Pump::Live => continue,
                 // T31 (RF-13): terminal caída — igual que EOF en texto; la
                 // detección es propia, jamás un read ciego sobre el fd muerto.
-                Bomba::Muerta => return None,
+                Pump::Dead => return None,
             };
             if matches!(ev, crossterm::event::Event::Resize { .. }) {
                 // T35 (RF-12): el resize no es una tecla del operador: viaja
                 // al renderer como Key::Resize y él repinta al nuevo tamaño.
-                self.ultimo_clic = false;
+                self.last_click = false;
                 return Some(Key::Resize);
             }
             if let crossterm::event::Event::Mouse(m) = ev {
@@ -166,14 +166,14 @@ impl KeyReader {
                 // una fila de opción; lo demás se ignora sin romper la sesión
                 if m.kind == crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left) {
                     if let Some(k) = from_mouse(&MouseTap { col: m.column, row: m.row }, &self.layout.borrow()) {
-                        self.ultimo_clic = true;
+                        self.last_click = true;
                         return Some(k);
                     }
                 }
                 continue;
             }
             if let Some(k) = key_from_event(&ev) {
-                self.ultimo_clic = false;
+                self.last_click = false;
                 return Some(k);
             }
             if let crossterm::event::Event::Key(k) = &ev {
@@ -182,8 +182,8 @@ impl KeyReader {
                         // «Esc + tecla» cocidos en un evento: la Esc manda
                         // primero (es lo que el operador pulsó), la tecla
                         // queda en cola para la siguiente lectura.
-                        self.pendientes.push_back(tecla);
-                        self.ultimo_clic = false;
+                        self.pending_keys.push_back(tecla);
+                        self.last_click = false;
                         return Some(esc);
                     }
                 }
@@ -200,10 +200,10 @@ impl KeyReader {
         let mut buf = inicial.to_string();
         loop {
             self.draw_prompt(prompt, &buf)?;
-            let ev = match vigia::siguiente(LECTURA_CADENCIA) {
-                Bomba::Evento(ev) => ev,
-                Bomba::Vivo => continue,
-                Bomba::Muerta => return None, // terminal caída: como EOF (RF-13)
+            let ev = match watch::next_step(READ_CADENCE) {
+                Pump::Event(ev) => ev,
+                Pump::Live => continue,
+                Pump::Dead => return None, // terminal caída: como EOF (RF-13)
             };
             if matches!(ev, crossterm::event::Event::Resize { .. }) {
                 // T35 (RF-12): la fila del prompt se redibuja al nuevo tamaño;
@@ -238,7 +238,7 @@ impl KeyReader {
 
     /// Dibuja el prompt en la fila reservada bajo el frame.
     fn draw_prompt(&mut self, prompt: &str, buf: &str) -> Option<()> {
-        let (_, h) = vigia::size().ok()?;
+        let (_, h) = watch::size().ok()?;
         let mut out = io::stdout();
         queue!(out, MoveTo(0, h.saturating_sub(1)), Clear(ClearType::UntilNewLine)).ok()?;
         queue!(out, crossterm::style::Print(format!("{}{}", prompt_gap(prompt), buf))).ok()?;
@@ -259,10 +259,10 @@ impl KeyReader {
         let mut buf = String::new();
         loop {
             use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
-            let ev = match vigia::siguiente(Duration::from_millis(250)) {
-                Bomba::Evento(ev) => ev,
-                Bomba::Vivo => continue,
-                Bomba::Muerta => return None, // terminal caída: como EOF (RF-13)
+            let ev = match watch::next_step(Duration::from_millis(250)) {
+                Pump::Event(ev) => ev,
+                Pump::Live => continue,
+                Pump::Dead => return None, // terminal caída: como EOF (RF-13)
             };
             if let Event::Key(k) = ev {
                 if k.kind != KeyEventKind::Press {
@@ -293,21 +293,21 @@ impl KeyReader {
 
 impl KeyIO for KeyReader {
     fn read_key(&mut self, prompt: &str) -> Option<Key> {
-        if plano() {
+        if plain() {
             return self.read_line_plain(prompt).map(|l| key_from_line(&l));
         }
         self.read_key_live(prompt)
     }
 
     fn ask_line(&mut self, prompt: &str) -> Option<String> {
-        if plano() {
+        if plain() {
             return self.read_line_plain(prompt);
         }
         self.ask_line_live(prompt, "")
     }
 
     fn read_number_from(&mut self, prompt: &str, primero: usize) -> Option<usize> {
-        if plano() {
+        if plain() {
             // La lectura plana ya devolvía la línea entera: el número viene
             // completo y no hay fila que continuar.
             return Some(primero);
@@ -326,8 +326,8 @@ impl KeyIO for KeyReader {
         }
     }
 
-    fn tras_clic(&self) -> bool {
-        self.ultimo_clic
+    fn after_click(&self) -> bool {
+        self.last_click
     }
 }
 
@@ -336,7 +336,7 @@ struct ScreenPainter {
     /// nota pendiente (T41): el tropiezo se dice DENTRO del siguiente frame —
     /// esta misma función repinta con `Clear(All)` y borraría cualquier
     /// impresión suelta (el silencio que el campo C volvió defecto)
-    aviso: RefCell<Option<String>>,
+    notice: RefCell<Option<String>>,
 }
 
 impl View for ScreenPainter {
@@ -345,26 +345,26 @@ impl View for ScreenPainter {
     }
 
     fn rows_for(&self, otras: &[&str]) -> Option<usize> {
-        if plano() {
+        if plain() {
             return None; // sin frame: el contenido sale en pantalla normal
         }
-        let (w, h) = vigia::size().ok()?;
-        if !super::vivo_posible(w, h) {
+        let (w, h) = watch::size().ok()?;
+        if !super::live_possible(w, h) {
             return None;
         }
         let ancho = (w as usize)
-            .min(super::layout::ANCHO_MAX)
+            .min(super::layout::MAX_WIDTH)
             .saturating_sub(3);
-        let mut filas = super::layout::filas_cuerpo(h);
+        let mut filas = super::layout::body_rows(h);
         for l in otras {
-            filas = filas.saturating_sub(super::layout::filas_de(l, ancho));
+            filas = filas.saturating_sub(super::layout::wrapped_rows(l, ancho));
         }
         Some(filas)
     }
     /// T41: en la interfaz viva la nota se retiene y viaja en el cuerpo del
     /// siguiente frame; el renderer de texto la imprime tal cual (default).
     fn nota(&mut self, text: &str) {
-        *self.aviso.borrow_mut() = Some(text.to_string());
+        *self.notice.borrow_mut() = Some(text.to_string());
     }
     fn show_screen(&mut self, title: &str, lines: &[String]) {
         // Smoke PTY de terminal viva (T27): SOLO en builds de debug, con el
@@ -377,19 +377,19 @@ impl View for ScreenPainter {
         {
             panic!("REGROW-PANIC-SMOKE");
         }
-        let (w, h) = vigia::size().unwrap_or((80, 24));
+        let (w, h) = watch::size().unwrap_or((80, 24));
         // T41: la nota pendiente se cuece dentro del cuerpo (del frame vivo o
         // de las líneas planas degradadas), jamás suelta: bajo esta misma
         // función Clear(All) borraría una impresión directa.
         let mut lines_v: Vec<String> = lines.to_vec();
-        if let Some(a) = self.aviso.borrow_mut().take() {
+        if let Some(a) = self.notice.borrow_mut().take() {
             lines_v.push(a);
         }
         // T35 (RF-12): la puerta viva medida EN CALIENTE en cada trazo. Bajo
         // el mínimo: bajada limpia y líneas planas sin frame (semántica 0.7.0,
         // avisada por RF-2); si el tamaño vuelve, se recupera el panel vivo.
-        if !super::vivo_posible(w, h) {
-            if !plano() {
+        if !super::live_possible(w, h) {
+            if !plain() {
                 bajar_a_plano_hot();
             }
             *self.layout.borrow_mut() = FrameLayout { body: lines_v.clone(), body_top: 0 };
@@ -398,7 +398,7 @@ impl View for ScreenPainter {
             }
             return;
         }
-        if degradado() {
+        if degraded() {
             // el tamaño volvió: la próxima fila pinta ya el frame vivo
             self.subir();
         }
@@ -436,16 +436,16 @@ impl View for ScreenPainter {
         // orden del guard (RF-7): soltar ratón → salir de alt-screen → salir de raw
         let _ = mouse_press_off(&mut io::stdout());
         let _ = execute!(io::stdout(), LeaveAlternateScreen);
-        let _ = vigia::raw_off();
-        PLANO.store(true, Ordering::SeqCst);
+        let _ = watch::raw_off();
+        PLAIN.store(true, Ordering::SeqCst);
         f(self);
         let _ = io::stdout().flush();
-        if degradado() {
+        if degraded() {
             // hay una degradación caliente en curso (RF-12): la sección plana
             // NO sube la sesión — eso solo lo hace el tamaño al volver.
-            PLANO.store(true, Ordering::SeqCst);
+            PLAIN.store(true, Ordering::SeqCst);
         } else {
-            PLANO.store(false, Ordering::SeqCst);
+            PLAIN.store(false, Ordering::SeqCst);
             self.subir();
         }
     }
@@ -459,7 +459,7 @@ impl View for ScreenPainter {
         // El panel vive EN la pantalla alternativa; al terminar se baja y el
         // texto de la pasada (cabecera, avisos y resumen) se imprime tal cual,
         // con el terminal ya restaurado.
-        if !degradado() {
+        if !degraded() {
             // T35 (RF-12): con degradación caliente la pasada corre en plano
             // (el panel lo decide en su lazo); subir aquí sería pisarla.
             self.subir();
@@ -468,7 +468,7 @@ impl View for ScreenPainter {
         // bajar para las notas: mismo ritual que with_plain (ratón primero)
         let _ = mouse_press_off(&mut io::stdout());
         let _ = execute!(io::stdout(), LeaveAlternateScreen);
-        let _ = vigia::raw_off();
+        let _ = watch::raw_off();
         // T31 (RF-13): escritura TOLERANTE a la escritura fallida — con la
         // terminal caída el fd 1 murió con ella y un `println!` normal
         // entraría en pánico (exit 101); aquí la nota simplemente no llega,
@@ -480,7 +480,7 @@ impl View for ScreenPainter {
         // Si quien llama está dentro de una sección plana, ESA sección es la que
         // sube la sesión al cerrar: subir aquí dejaría a ciegas las notas que el
         // llamador imprime después de la pasada.
-        if !PLANO.load(Ordering::SeqCst) {
+        if !PLAIN.load(Ordering::SeqCst) {
             self.subir();
         }
         vista
@@ -491,14 +491,14 @@ impl View for ScreenPainter {
     /// El título lo trae el renderer desde el catálogo (campo A4: el vivo no
     /// cocina idioma).
     fn show_closure(&mut self, title: &str, lines: &[String]) -> Option<Key> {
-        if PLANO.load(Ordering::SeqCst) && !degradado() {
+        if PLAIN.load(Ordering::SeqCst) && !degraded() {
             // sección plana: el flujo de siempre, sin panel
             return None;
         }
         self.show_screen(title, lines);
         loop {
-            match vigia::siguiente(LECTURA_CADENCIA) {
-                Bomba::Evento(ev) => {
+            match watch::next_step(READ_CADENCE) {
+                Pump::Event(ev) => {
                     if matches!(ev, crossterm::event::Event::Resize { .. }) {
                         // T35 (RF-12): el cierre queda bloqueado esperando la
                         // tecla; un resize lo repinta (bajada o recuperación
@@ -510,9 +510,9 @@ impl View for ScreenPainter {
                         return Some(k);
                     }
                 }
-                Bomba::Vivo => continue,
+                Pump::Live => continue,
                 // T31 (RF-13): terminal caída — como EOF en texto
-                Bomba::Muerta => return None,
+                Pump::Dead => return None,
             }
         }
     }
@@ -521,6 +521,6 @@ impl View for ScreenPainter {
 impl ScreenPainter {
     /// Subir a la pantalla alternativa con raw mode activo (la sesión viva).
     fn subir(&mut self) {
-        super::live::subir_a_vivo();
+        super::live::go_live();
     }
 }

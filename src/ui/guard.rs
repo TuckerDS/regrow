@@ -14,16 +14,16 @@ use std::panic;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 /// Bandera global: hay una terminal en modo vivo que debe restaurarse.
-pub static GUARD_ACTIVO: AtomicBool = AtomicBool::new(false);
+pub static GUARD_ACTIVE: AtomicBool = AtomicBool::new(false);
 /// Contador de restauraciones ejecutadas (observable en tests).
-pub static RESTAURACIONES: AtomicUsize = AtomicUsize::new(0);
+pub static RESTORATIONS: AtomicUsize = AtomicUsize::new(0);
 
 pub type Hook = Box<dyn Fn(&panic::PanicHookInfo<'_>) + Send + Sync + 'static>;
 
 /// Restaura la terminal best-effort y apaga la bandera. Solo si estaba activa.
 /// El orden importa: soltar ratón → salir de pantalla alternativa → salir de raw.
-pub fn restaurar_si_activo() -> bool {
-    if GUARD_ACTIVO.swap(false, Ordering::SeqCst) {
+pub fn restore_if_active() -> bool {
+    if GUARD_ACTIVE.swap(false, Ordering::SeqCst) {
         use crate::ui::guard::crossterm_io::{disable_raw_mode, EnterOrLeave};
         let _ = mouse_press_off(&mut std::io::stdout());
         let _ = EnterOrLeave::leave();
@@ -31,7 +31,7 @@ pub fn restaurar_si_activo() -> bool {
         // solos al salir de la pantalla alternativa
         let _ = crossterm_io::ShowCursor::on();
         let _ = disable_raw_mode();
-        RESTAURACIONES.fetch_add(1, Ordering::SeqCst);
+        RESTORATIONS.fetch_add(1, Ordering::SeqCst);
         true
     } else {
         false
@@ -60,10 +60,10 @@ impl TermGuard {
             return TermGuard { activo: false };
         }
         let _ = mouse_press_on(&mut std::io::stdout()); // conveniencia, puede fallar
-        GUARD_ACTIVO.store(true, Ordering::SeqCst);
+        GUARD_ACTIVE.store(true, Ordering::SeqCst);
         TermGuard { activo: true }
     }
-    pub fn esta_activo(&self) -> bool {
+    pub fn is_active(&self) -> bool {
         self.activo
     }
 }
@@ -71,7 +71,7 @@ impl TermGuard {
 impl Drop for TermGuard {
     fn drop(&mut self) {
         if self.activo {
-            restaurar_si_activo();
+            restore_if_active();
         }
     }
 }
@@ -95,7 +95,7 @@ pub fn mouse_press_off<W: std::io::Write>(w: &mut W) -> std::io::Result<()> {
 /// Construye el hook encadenado: restaurar primero, imprimir después (RF-7).
 pub fn build_hook(prev: Hook) -> Hook {
     Box::new(move |info| {
-        restaurar_si_activo();
+        restore_if_active();
         prev(info);
     })
 }
@@ -110,10 +110,10 @@ mod crossterm_io {
     pub fn enable_raw_mode() -> std::io::Result<()> {
         // T31 (RF-13): con el relevo montado, el raw mode tiene que actuar
         // sobre el terminal real, no sobre el conducto de fd 0.
-        super::super::vigia::raw_on()
+        super::super::watch::raw_on()
     }
     pub fn disable_raw_mode() -> std::io::Result<()> {
-        super::super::vigia::raw_off()
+        super::super::watch::raw_off()
     }
     pub struct EnterOrLeave;
     impl EnterOrLeave {
@@ -149,23 +149,23 @@ mod tests {
     fn guard_maquina_de_banderas_y_hook() {
         // 1) sin TTY (como en CI): enter degrada a inactivo, drop es seguro.
         let g = TermGuard::enter();
-        assert!(!g.esta_activo(), "sin TTY el guard no debe declararse activo");
+        assert!(!g.is_active(), "sin TTY el guard no debe declararse activo");
         drop(g);
-        assert!(!GUARD_ACTIVO.load(Ordering::SeqCst));
+        assert!(!GUARD_ACTIVE.load(Ordering::SeqCst));
 
         // 2) restaurar en inactivo: no actúa ni cuenta.
-        GUARD_ACTIVO.store(false, Ordering::SeqCst);
-        let before = RESTAURACIONES.load(Ordering::SeqCst);
-        assert!(!restaurar_si_activo(), "inactivo: no restaura ni cuenta");
-        assert_eq!(RESTAURACIONES.load(Ordering::SeqCst), before);
+        GUARD_ACTIVE.store(false, Ordering::SeqCst);
+        let before = RESTORATIONS.load(Ordering::SeqCst);
+        assert!(!restore_if_active(), "inactivo: no restaura ni cuenta");
+        assert_eq!(RESTORATIONS.load(Ordering::SeqCst), before);
 
         // 3) restaurar activo: actúa, cuenta y apaga la bandera (idempotente).
-        GUARD_ACTIVO.store(true, Ordering::SeqCst);
-        assert!(restaurar_si_activo(), "activa: restaura");
-        assert_eq!(RESTAURACIONES.load(Ordering::SeqCst), before + 1);
-        assert!(!GUARD_ACTIVO.load(Ordering::SeqCst), "la bandera queda apagada");
-        assert!(!restaurar_si_activo());
-        assert_eq!(RESTAURACIONES.load(Ordering::SeqCst), before + 1);
+        GUARD_ACTIVE.store(true, Ordering::SeqCst);
+        assert!(restore_if_active(), "activa: restaura");
+        assert_eq!(RESTORATIONS.load(Ordering::SeqCst), before + 1);
+        assert!(!GUARD_ACTIVE.load(Ordering::SeqCst), "la bandera queda apagada");
+        assert!(!restore_if_active());
+        assert_eq!(RESTORATIONS.load(Ordering::SeqCst), before + 1);
 
         // 4) hook encadenado: restaura ANTES de imprimir, y solo si había guard.
         let old = panic::take_hook();
@@ -174,26 +174,26 @@ mod tests {
         });
         panic::set_hook(build_hook(prev));
 
-        GUARD_ACTIVO.store(true, Ordering::SeqCst);
-        let before2 = RESTAURACIONES.load(Ordering::SeqCst);
+        GUARD_ACTIVE.store(true, Ordering::SeqCst);
+        let before2 = RESTORATIONS.load(Ordering::SeqCst);
         let r = panic::catch_unwind(AssertUnwindSafe(|| panic!("panic de prueba")));
         assert!(r.is_err());
         assert_eq!(
-            RESTAURACIONES.load(Ordering::SeqCst),
+            RESTORATIONS.load(Ordering::SeqCst),
             before2 + 1,
             "el hook debió restaurar la terminal antes de imprimir"
         );
-        assert!(!GUARD_ACTIVO.load(Ordering::SeqCst));
+        assert!(!GUARD_ACTIVE.load(Ordering::SeqCst));
         assert!(
             IMPRESIONES.lock().unwrap().iter().any(|s| *s == "impresión del error"),
             "el error debió imprimirse (después de restaurar)"
         );
 
         // 5) hook con guard inactivo: imprime sin contar restauraciones.
-        GUARD_ACTIVO.store(false, Ordering::SeqCst);
-        let before3 = RESTAURACIONES.load(Ordering::SeqCst);
+        GUARD_ACTIVE.store(false, Ordering::SeqCst);
+        let before3 = RESTORATIONS.load(Ordering::SeqCst);
         let _ = panic::catch_unwind(AssertUnwindSafe(|| panic!("panic de prueba 2")));
-        assert_eq!(RESTAURACIONES.load(Ordering::SeqCst), before3);
+        assert_eq!(RESTORATIONS.load(Ordering::SeqCst), before3);
         panic::set_hook(old);
     }
 

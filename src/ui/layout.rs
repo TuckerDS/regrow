@@ -7,11 +7,11 @@
 /// Columnas máximas del frame (los mockups normativos usan 78).
 use crate::textos;
 
-pub const ANCHO_MAX: usize = 78;
+pub const MAX_WIDTH: usize = 78;
 
 /// Filas del cuerpo que caben en una terminal de `h` filas (borde superior,
 /// borde inferior y fila de prompt aparte).
-pub fn filas_cuerpo(h: u16) -> usize {
+pub fn body_rows(h: u16) -> usize {
     (h as usize).saturating_sub(3)
 }
 
@@ -19,9 +19,9 @@ pub fn filas_cuerpo(h: u16) -> usize {
 /// borde inferior. Si el contenido no cabe, la última fila avisa cuántas
 /// quedan fuera (nunca se pinta a medias sin decirlo).
 pub fn frame(title: &str, lines: &[String], w: u16, h: u16) -> Vec<String> {
-    let width = (w as usize).clamp(24, ANCHO_MAX);
+    let width = (w as usize).clamp(24, MAX_WIDTH);
     let inner = width - 2; // el hueco entre bordes ║ … ║
-    let avail = filas_cuerpo(h).max(1);
+    let avail = body_rows(h).max(1);
 
     let mut body: Vec<String> = Vec::with_capacity(lines.len());
     let mut hidden = 0usize;
@@ -60,7 +60,7 @@ pub fn frame(title: &str, lines: &[String], w: u16, h: u16) -> Vec<String> {
 /// Filas del cuerpo que ocupa una línea al envolverse a `usable` columnas
 /// (la misma regla que aplica `frame`). Sin esto, reservar espacio "por línea"
 /// miente: una fila de 83 columnas son 2 filas reales del frame.
-pub fn filas_de(line: &str, usable: usize) -> usize {
+pub fn wrapped_rows(line: &str, usable: usize) -> usize {
     wrap(line, usable).len()
 }
 
@@ -196,15 +196,15 @@ mod tests {
     #[test]
     fn cuerpo_calcula_la_fila_del_prompt() {
         // 24 filas de terminal: 1 arriba + 1 abajo + 1 prompt = 21 de cuerpo
-        assert_eq!(filas_cuerpo(24), 21);
-        assert_eq!(filas_cuerpo(26), 23);
+        assert_eq!(body_rows(24), 21);
+        assert_eq!(body_rows(26), 23);
     }
 
     #[test]
     fn filas_de_cuenta_lo_que_realmente_envuelve() {
-        assert_eq!(filas_de("fila corta", 75), 1);
+        assert_eq!(wrapped_rows("fila corta", 75), 1);
         // una línea de 80 columnas en un cuerpo de 75 ocupa DOS filas reales
-        assert_eq!(filas_de(&"x".repeat(80), 75), 2);
-        assert_eq!(filas_de(&"x".repeat(75), 75), 1);
+        assert_eq!(wrapped_rows(&"x".repeat(80), 75), 2);
+        assert_eq!(wrapped_rows(&"x".repeat(75), 75), 1);
     }
 }

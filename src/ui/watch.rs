@@ -93,7 +93,7 @@ static ORIG_TERMINIOS: std::sync::Mutex<Option<ffi::RawTermios>> = std::sync::Mu
 /// de que crossterm cree su lector de eventos. Si alguna syscall base
 /// fallara, la sesión sigue sin relevo (degradación honesta: los lazos
 /// conservan su poll acotado de siempre, sin detección de muerte).
-pub fn instalar() {
+pub fn install() {
     #[cfg(unix)]
     {
         use std::os::unix::io::IntoRawFd;
@@ -181,7 +181,7 @@ pub fn instalar() {
 /// `Some(true)` = hay datos. `Some(false)` = quieto (la cadencia venció; una
 /// señal EINTR cuenta como quieto, jamás como muerte ni como cierre).
 #[cfg(unix)]
-pub fn fd_viva(fd: c_int, ms: i32) -> Option<bool> {
+pub fn fd_alive(fd: c_int, ms: i32) -> Option<bool> {
     let mut pfd = ffi::PollFd {
         fd,
         events: POLLIN,
@@ -208,17 +208,17 @@ pub fn fd_viva(fd: c_int, ms: i32) -> Option<bool> {
 }
 
 #[cfg(unix)]
-enum Reenvio {
+enum Retry {
     Bytes,
-    Nada,
-    Muerta,
+    Nothing,
+    Dead,
 }
 
 /// Mueve los bytes disponibles del terminal real al master del relevo. Se
 /// llama solo cuando `fd_viva` dijo que hay datos, así que la lectura no
 /// puede bloquear; por el slave del relevo lee crossterm, en raw, intactos.
 #[cfg(unix)]
-fn reenviar() -> Reenvio {
+fn reenviar() -> Retry {
     use std::sync::atomic::Ordering::SeqCst;
     let mut buf = [0u8; 64];
     let n = unsafe { ffi::read(TTY_FD.load(SeqCst), buf.as_mut_ptr() as *mut c_void, buf.len()) };
@@ -233,18 +233,18 @@ fn reenviar() -> Reenvio {
                 )
             };
             if w <= 0 {
-                return Reenvio::Muerta; // relevo roto: como terminal caído
+                return Retry::Dead; // relevo roto: como terminal caído
             }
             off += w as usize;
         }
-        return Reenvio::Bytes;
+        return Retry::Bytes;
     }
     if n == 0 {
-        return Reenvio::Muerta; // lectura vacía en un fd que se decía vivo
+        return Retry::Dead; // lectura vacía en un fd que se decía vivo
     }
     match io::Error::last_os_error().raw_os_error() {
-        Some(EINTR) => Reenvio::Nada, // una señal cayó en medio: tick
-        _ => Reenvio::Muerta,         // EIO/EBADF/…: el fd está roto
+        Some(EINTR) => Retry::Nothing, // una señal cayó en medio: tick
+        _ => Retry::Dead,         // EIO/EBADF/…: el fd está roto
     }
 }
 
@@ -375,14 +375,14 @@ pub fn size() -> io::Result<(u16, u16)> {
 
 /// Resultado de un paso acotado de espera viva.
 #[derive(Debug)]
-pub enum Bomba {
-    Evento(crossterm::event::Event),
-    Vivo,
-    Muerta,
+pub enum Pump {
+    Event(crossterm::event::Event),
+    Live,
+    Dead,
 }
 
 #[cfg(unix)]
-fn cadencia_ms(cadencia: Duration) -> i32 {
+fn cadence_ms(cadencia: Duration) -> i32 {
     cadencia.as_millis().min((i32::MAX - 1) as u128) as i32
 }
 
@@ -390,14 +390,14 @@ fn cadencia_ms(cadencia: Duration) -> i32 {
 /// evento (cola interna, señal, bytes reenviados) lo entrega; si no, vigila
 /// el fd real con poll propio y reenvía lo que llegue; si el fd murió,
 /// `Muerta` — jamás un `read()` ciego sobre un fd muerto.
-pub fn siguiente(cadencia: Duration) -> Bomba {
+pub fn next_step(cadencia: Duration) -> Pump {
     use crossterm::event;
     loop {
         // 1) drenar lo que ya existe: la cola del parser, señales del hook o
         //    bytes recién reenviados. poll(0) no puede bloquear nunca.
         if event::poll(Duration::ZERO).unwrap_or(false) {
             if let Ok(ev) = event::read() {
-                return Bomba::Evento(ev);
+                return Pump::Event(ev);
             }
         }
         // 2) con relevo: la decisión sobre el fd real es nuestra y acotada.
@@ -405,15 +405,15 @@ pub fn siguiente(cadencia: Duration) -> Bomba {
         {
             use std::sync::atomic::Ordering::SeqCst;
             if INSTALADO.load(SeqCst) {
-                return match fd_viva(TTY_FD.load(SeqCst), cadencia_ms(cadencia)) {
-                    None => Bomba::Muerta,
+                return match fd_alive(TTY_FD.load(SeqCst), cadence_ms(cadencia)) {
+                    None => Pump::Dead,
                     Some(true) => match reenviar() {
                         // los bytes viajan al relevo y se drenan ya
-                        Reenvio::Bytes => continue,
-                        Reenvio::Nada => Bomba::Vivo,
-                        Reenvio::Muerta => Bomba::Muerta,
+                        Retry::Bytes => continue,
+                        Retry::Nothing => Pump::Live,
+                        Retry::Dead => Pump::Dead,
                     },
-                    Some(false) => Bomba::Vivo,
+                    Some(false) => Pump::Live,
                 };
             }
         }
@@ -421,10 +421,10 @@ pub fn siguiente(cadencia: Duration) -> Bomba {
         //    timeout — sigue siendo acotado, aunque no detecte la muerte.
         if event::poll(cadencia).unwrap_or(false) {
             if let Ok(ev) = event::read() {
-                return Bomba::Evento(ev);
+                return Pump::Event(ev);
             }
         }
-        return Bomba::Vivo;
+        return Pump::Live;
     }
 }
 
@@ -448,22 +448,22 @@ mod tests {
         // conducto vivo y quieto: cadencia vencida ⇒ Some(false), jamás muerte
         let (r, w) = conducto();
         assert_eq!(
-            fd_viva(r, 20),
+            fd_alive(r, 20),
             Some(false),
             "un conducto quieto no es un terminal muerto"
         );
         // conducto con datos: un byte escrito ⇒ Some(true)
         assert_eq!(unsafe { write(w, b"x".as_ptr() as *const c_void, 1) }, 1);
-        assert_eq!(fd_viva(r, 500), Some(true), "un byte escrito debe contar como dato");
+        assert_eq!(fd_alive(r, 500), Some(true), "un byte escrito debe contar como dato");
         // huérfano exacto: escritor cerrado con datos pendientes ⇒ POLLIN|POLLHUP
         // ⇒ la MUERTE manda aunque el byte esté (es el modo del PID 65857)
         unsafe { close(w) };
-        assert_eq!(fd_viva(r, 300), None, "el POLLHUP gana sobre el POLLIN pendiente");
+        assert_eq!(fd_alive(r, 300), None, "el POLLHUP gana sobre el POLLIN pendiente");
         unsafe { close(r) };
         // huérfano sin datos: POLLHUP seco ⇒ None en cuanto se entera
         let (r2, w2) = conducto();
         unsafe { close(w2) };
-        assert_eq!(fd_viva(r2, 300), None, "un conducto sin escritor está muerto");
+        assert_eq!(fd_alive(r2, 300), None, "un conducto sin escritor está muerto");
         unsafe { close(r2) };
     }
 
@@ -474,7 +474,7 @@ mod tests {
         // queda en el dup que vigila la bomba.
         let (tt, tw) = conducto();
         assert_ne!(unsafe { dup2(tt, 0) }, -1, "fd 0 debe ser la terminal sintética");
-        instalar();
+        install();
         assert!(INSTALADO.load(std::sync::atomic::Ordering::SeqCst), "relevo montado");
 
         // una tecla entra por la terminal sintética y sale como evento
@@ -485,15 +485,15 @@ mod tests {
         assert_eq!(unsafe { write(tw, b"q".as_ptr() as *const c_void, 1) }, 1);
         let t0 = Instant::now();
         loop {
-            match siguiente(Duration::from_millis(100)) {
-                Bomba::Evento(crossterm::event::Event::Key(k)) => {
+            match next_step(Duration::from_millis(100)) {
+                Pump::Event(crossterm::event::Event::Key(k)) => {
                     assert!(
                         matches!(k.code, crossterm::event::KeyCode::Char('q')),
                         "la tecla debe viajar por el relevo"
                     );
                     break;
                 }
-                Bomba::Vivo => {
+                Pump::Live => {
                     assert!(
                         t0.elapsed() < Duration::from_secs(4),
                         "el relevo quedó ciego ante la primera tecla"
@@ -517,15 +517,15 @@ mod tests {
         assert_eq!(unsafe { write(tw, b"z".as_ptr() as *const c_void, 1) }, 1);
         let t0 = Instant::now();
         loop {
-            match siguiente(Duration::from_millis(100)) {
-                Bomba::Evento(crossterm::event::Event::Key(k)) => {
+            match next_step(Duration::from_millis(100)) {
+                Pump::Event(crossterm::event::Event::Key(k)) => {
                     assert!(
                         matches!(k.code, crossterm::event::KeyCode::Char('z')),
                         "el relevo debe seguir entregando tras los wrappers de modo"
                     );
                     break;
                 }
-                Bomba::Vivo => {
+                Pump::Live => {
                     assert!(t0.elapsed() < Duration::from_secs(4), "el relevo quedó ciego: la registro murió");
                 }
                 other => panic!("el relevo debía seguir vivo, no {other:?}"),
@@ -538,7 +538,7 @@ mod tests {
         unsafe { close(tw) };
         let t0 = Instant::now();
         assert!(
-            matches!(siguiente(Duration::from_millis(100)), Bomba::Muerta),
+            matches!(next_step(Duration::from_millis(100)), Pump::Dead),
             "la muerte del fd debe devolverse, no girar sobre él"
         );
         assert!(t0.elapsed() < Duration::from_secs(4), "la decisión debe estar acotada");

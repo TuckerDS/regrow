@@ -57,7 +57,7 @@ pub trait KeyIO {
     }
     /// The last key came from a click (click≡key parity, RF-3): a click is
     /// already a complete number and does not open the number row (T43).
-    fn tras_clic(&self) -> bool {
+    fn after_click(&self) -> bool {
         false
     }
 }
@@ -2739,7 +2739,7 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                         // cierra y la Esc lo abandona volviendo, sin Enter.
                         // El click ya trae el número completo (paridad RF-3).
                         let tecleo = match key {
-                            Key::Num(n) if n >= 1 && !io.tras_clic() && n <= 9 => {
+                            Key::Num(n) if n >= 1 && !io.after_click() && n <= 9 => {
                                 match io.read_number_from(&textos::t("rt_isl_num_q"), n) {
                                     Some(m) => Key::Num(m),
                                     None => Key::Esc,

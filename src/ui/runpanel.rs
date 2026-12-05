@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 
 use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
 
-use super::vigia::{self, Bomba};
+use super::watch::{self, Pump};
 
 use crate::engine::{Cell, EngineStats, GRID_CELLS};
 use crate::textos;
@@ -168,7 +168,7 @@ fn progress_lines(
 /// FINAL (los contadores, nunca el progreso ni el menú) y se dice cuántas se
 /// perdieron: el recorte nunca es silencioso.
 fn clamp_rows(v: &mut Vec<String>, cuerpo: usize, usable: usize, reservado: usize) {
-    let filas = |v: &[String]| v.iter().map(|l| layout::filas_de(l, usable)).sum::<usize>();
+    let filas = |v: &[String]| v.iter().map(|l| layout::wrapped_rows(l, usable)).sum::<usize>();
     let mut perdidas = 0usize;
     loop {
         let nota = usize::from(perdidas > 0);
@@ -210,18 +210,18 @@ pub fn panel_lines(
         &mut v,
         cuerpo,
         usable,
-        layout::filas_de(&panel_footer(), usable) + usize::from(hay_notas) * 2,
+        layout::wrapped_rows(&panel_footer(), usable) + usize::from(hay_notas) * 2,
     );
     v.push(String::new());
     // cola del texto de la pasada: lo último que cabe, en orden, sin reescribir
-    let usadas = v.iter().map(|l| layout::filas_de(l, usable)).sum::<usize>();
+    let usadas = v.iter().map(|l| layout::wrapped_rows(l, usable)).sum::<usize>();
     let mut disponibles = cuerpo
         .saturating_sub(usadas)
-        .saturating_sub(layout::filas_de(&panel_footer(), usable))
+        .saturating_sub(layout::wrapped_rows(&panel_footer(), usable))
         .saturating_sub(usize::from(hay_notas) * 2);
     let mut desde = est.notes.len();
     while desde > 0 {
-        let filas = layout::filas_de(&est.notes[desde - 1], usable);
+        let filas = layout::wrapped_rows(&est.notes[desde - 1], usable);
         if filas > disponibles {
             break;
         }
@@ -254,7 +254,7 @@ pub fn pause_lines(
     let mut v = progress_lines(est, &cabecera, started, rango, usable);
     // el menú y su pie tienen prioridad: si la terminal es corta se sueltan
     // contadores, nunca opciones
-    let reservado = layout::filas_de(&pause_footer(), usable) + pause_options().len() + 1;
+    let reservado = layout::wrapped_rows(&pause_footer(), usable) + pause_options().len() + 1;
     clamp_rows(&mut v, cuerpo, usable, reservado);
     v.push(String::new());
     v.extend(pause_options());
@@ -293,7 +293,7 @@ pub fn stats_lines(est: &PanelState, cuerpo: usize, usable: usize, rango: (u32, 
         }
         None => v.push(textos::t("rp_no_measure")),
     }
-    clamp_rows(&mut v, cuerpo, usable, layout::filas_de(&stats_footer(), usable));
+    clamp_rows(&mut v, cuerpo, usable, layout::wrapped_rows(&stats_footer(), usable));
     v.push(stats_footer());
     v
 }
@@ -411,9 +411,9 @@ pub fn run_pass(
         }
         // 2) pintar la pantalla que corresponda, con las medidas REALES del
         //    cuerpo del frame (el frame se limita a ANCHO_MAX columnas)
-        let (w, h) = vigia::size().unwrap_or((80, 24));
-        let cuerpo = layout::filas_cuerpo(h);
-        let usable = (w as usize).clamp(24, layout::ANCHO_MAX).saturating_sub(3);
+        let (w, h) = watch::size().unwrap_or((80, 24));
+        let cuerpo = layout::body_rows(h);
+        let usable = (w as usize).clamp(24, layout::MAX_WIDTH).saturating_sub(3);
         let el = engine_clock(t0.elapsed(), pausado, pausa_activa);
         let (titulo, lines) = match vista {
             PanelView::Running => (
@@ -441,13 +441,13 @@ pub fn run_pass(
             // motor con la cadencia de costumbre, sin pintar al vacío
             std::thread::sleep(cadencia);
         } else {
-            let k = match vigia::siguiente(cadencia) {
-                Bomba::Evento(Event::Key(k)) => Some(k),
+            let k = match watch::next_step(cadencia) {
+                Pump::Event(Event::Key(k)) => Some(k),
                 // mouse/resize: el panel los ignora — el tamaño se remide
                 // en cada vuelta y el avance se repinta solo
-                Bomba::Evento(_) => None,
-                Bomba::Vivo => None, // tick de cadencia: refresco a su tiempo
-                Bomba::Muerta => {
+                Pump::Event(_) => None,
+                Pump::Live => None, // tick de cadencia: refresco a su tiempo
+                Pump::Dead => {
                     terminal_muerta = true;
                     stop(
                         &mut est,
@@ -608,14 +608,14 @@ fn paint_or_degrade(
     prev_plano: &mut Option<(u8, u16, u16)>,
 ) {
     let (titulo, lines) = pantalla;
-    if crate::ui::vivo_posible(w, h) {
-        if super::live::degradado() {
-            super::live::subir_a_vivo();
+    if crate::ui::live_possible(w, h) {
+        if super::live::degraded() {
+            super::live::go_live();
         }
         pinta(&layout::frame(titulo, lines, w, h), h);
         return;
     }
-    if !super::live::plano() {
+    if !super::live::plain() {
         super::live::bajar_a_plano_hot();
     }
     let llave = (view_tag(vista), w, h);
@@ -798,7 +798,7 @@ mod tests {
             cancelled: false,
         };
         let (w, h) = (78u16, 24u16);
-        let cuerpo = layout::filas_cuerpo(h);
+        let cuerpo = layout::body_rows(h);
         let lines = panel_lines(&est, "rdisk2", Duration::from_secs(3), cuerpo, 75, (0, 630_000));
         let f = layout::frame("PANEL VIVO DE EJECUCIÓN", &lines, w, h);
         assert_eq!(f.len(), h as usize - 1, "altura fija h−1 (la última fila es del prompt)");
@@ -855,7 +855,7 @@ mod tests {
             cancelled: false,
         };
         let (w, h) = (78u16, 24u16);
-        let cuerpo = layout::filas_cuerpo(h);
+        let cuerpo = layout::body_rows(h);
         let lines = pause_lines(&est, "rdisk2", Duration::from_secs(3), cuerpo, 75, (0, 630_000));
         let f = layout::frame("PAUSA DURANTE PASADA", &lines, w, h);
         assert_eq!(f.len(), h as usize - 1, "altura fija h−1");
