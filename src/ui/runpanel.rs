@@ -32,15 +32,15 @@ use super::layout;
 
 /// Estado visible del panel: lo último que dijo la pasada.
 #[derive(Clone, Debug, Default)]
-pub struct EstadoPanel {
+pub struct PanelState {
     pub tick: Option<PanelTick>,
     pub notes: Vec<String>,
-    pub cancelado: bool,
+    pub cancelled: bool,
 }
 
 /// Barra de avance a `ancho` columnas, medida sobre el mapa del motor
 /// (las celdas pintadas sobre el total). Sin tick todavía: barra vacía.
-pub fn barra(cells: Option<&[Cell; GRID_CELLS]>, ancho: usize) -> String {
+pub fn cell_bar(cells: Option<&[Cell; GRID_CELLS]>, ancho: usize) -> String {
     let (pintadas, total) = match cells {
         Some(c) => (
             c.iter().filter(|x| **x != Cell::Empty).count(),
@@ -60,7 +60,7 @@ pub fn barra(cells: Option<&[Cell; GRID_CELLS]>, ancho: usize) -> String {
 /// la CLI: sectores recorridos sobre el rango real de la pasada. El mapa del
 /// motor solo pinta hallazgos (en reparar/regenerar un medio sano no pinta
 /// nada), así que la barra de avance no puede salir de él.
-pub fn barra_progreso(done: u64, total: u64, ancho: usize) -> String {
+pub fn progress_bar(done: u64, total: u64, ancho: usize) -> String {
     // u128 en la multiplicación: el avance nunca se pasa del ancho por mucho
     // que el rango sea enorme (y sin desbordar).
     let llenas = if total == 0 {
@@ -77,33 +77,33 @@ pub fn barra_progreso(done: u64, total: u64, ancho: usize) -> String {
 
 /// Pie del panel: lo que las teclas hacen aquí, dicho con la garantía real
 /// (el checkpoint lo escribe el motor al abortar, no el panel).
-pub fn pie_panel() -> String {
+pub fn panel_footer() -> String {
     textos::t("rp_pie_panel")
 }
 
 /// Pie del overlay de pausa (mockup PAUSA DURANTE PASADA).
-pub fn pie_pausa() -> String {
+pub fn pause_footer() -> String {
     textos::t("rp_pie_pausa")
 }
 
 /// Pie de las estadísticas vistas desde la pausa: decir lo que NO hacen
 /// (abortar la pasada) es tan importante como decir lo que hacen.
-pub fn pie_estadisticas() -> String {
+pub fn stats_footer() -> String {
     textos::t("rp_pie_estadisticas")
 }
 
 /// Las cinco opciones de la pausa, en el orden del mockup normativo. El motor
 /// siempre escribe su checkpoint al abortar; lo que la opción elige es adónde
 /// vuelve el menú.
-pub fn opciones_pausa() -> Vec<String> {
+pub fn pause_options() -> Vec<String> {
     ["rp_opt1", "rp_opt2", "rp_opt3", "rp_opt4", "rp_opt5"].iter().map(|k| textos::t(k)).collect()
 }
 
 /// Cabecera + avance + contadores: la medida del motor hasta ahora. La usan el
 /// panel, la pausa y las estadísticas, así que pausar no puede decir un número
 /// distinto del que decía mientras la pasada corría.
-fn progreso_lines(
-    est: &EstadoPanel,
+fn progress_lines(
+    est: &PanelState,
     cabecera: &str,
     started: Duration,
     rango: (u32, u32),
@@ -125,10 +125,10 @@ fn progreso_lines(
                 .and_then(|m| m.checked_div(total))
                 .unwrap_or(0);
             v.push(textos::tf("rp_sector", &[&(t.sector), &(done), &(total), &(pct)]));
-            v.push(format!("  [{}]", barra_progreso(done, total, ancho_avance)));
+            v.push(format!("  [{}]", progress_bar(done, total, ancho_avance)));
             // el mapa del motor solo aparece si tiene algo que decir
             if t.cells.iter().any(|c| *c != Cell::Empty) {
-                v.push(textos::tf("rp_map_live", &[&(barra(Some(&t.cells), ancho_mapa))]));
+                v.push(textos::tf("rp_map_live", &[&(cell_bar(Some(&t.cells), ancho_mapa))]));
             }
             v.push(textos::tf("rp_counts", &[&(s.scanned.saturating_sub(s.bad)), &(s.slow1), &(s.slow2), &(s.slow3), &(s.delays), &(s.bad)]));
             if s.recovered > 0 || s.regenerated_ok > 0 {
@@ -140,7 +140,7 @@ fn progreso_lines(
         }
         None => {
             v.push(textos::t("rp_wait_tick"));
-            v.push(format!("  [{}]", barra_progreso(0, total, ancho_avance)));
+            v.push(format!("  [{}]", progress_bar(0, total, ancho_avance)));
         }
     }
     let secs = started.as_secs();
@@ -167,7 +167,7 @@ fn progreso_lines(
 /// Si lo ya compuesto no cabe junto con lo reservado, se sueltan filas DESDE EL
 /// FINAL (los contadores, nunca el progreso ni el menú) y se dice cuántas se
 /// perdieron: el recorte nunca es silencioso.
-fn recortar(v: &mut Vec<String>, cuerpo: usize, usable: usize, reservado: usize) {
+fn clamp_rows(v: &mut Vec<String>, cuerpo: usize, usable: usize, reservado: usize) {
     let filas = |v: &[String]| v.iter().map(|l| layout::filas_de(l, usable)).sum::<usize>();
     let mut perdidas = 0usize;
     loop {
@@ -192,32 +192,32 @@ fn recortar(v: &mut Vec<String>, cuerpo: usize, usable: usize, reservado: usize)
 /// frame nunca se ve obligado a sacrificarlas. Las líneas del motor NO se
 /// resumen ni se reescriben: se muestran tal cual.
 pub fn panel_lines(
-    est: &EstadoPanel,
+    est: &PanelState,
     objetivo: &str,
     started: Duration,
     cuerpo: usize,
     usable: usize,
     rango: (u32, u32),
 ) -> Vec<String> {
-    let cabecera = textos::tf("rp_head_exec", &[&(objetivo), &(if est.cancelado {
+    let cabecera = textos::tf("rp_head_exec", &[&(objetivo), &(if est.cancelled {
             textos::t("rp_cancelling")
         } else {
             textos::t("rp_in_progress")
         })]);
-    let mut v = progreso_lines(est, &cabecera, started, rango, usable);
+    let mut v = progress_lines(est, &cabecera, started, rango, usable);
     let hay_notas = !est.notes.is_empty();
-    recortar(
+    clamp_rows(
         &mut v,
         cuerpo,
         usable,
-        layout::filas_de(&pie_panel(), usable) + usize::from(hay_notas) * 2,
+        layout::filas_de(&panel_footer(), usable) + usize::from(hay_notas) * 2,
     );
     v.push(String::new());
     // cola del texto de la pasada: lo último que cabe, en orden, sin reescribir
     let usadas = v.iter().map(|l| layout::filas_de(l, usable)).sum::<usize>();
     let mut disponibles = cuerpo
         .saturating_sub(usadas)
-        .saturating_sub(layout::filas_de(&pie_panel(), usable))
+        .saturating_sub(layout::filas_de(&panel_footer(), usable))
         .saturating_sub(usize::from(hay_notas) * 2);
     let mut desde = est.notes.len();
     while desde > 0 {
@@ -235,7 +235,7 @@ pub fn panel_lines(
         v.push(textos::tf("rp_lines_above", &[&(desde)]));
     }
     v.extend(est.notes[desde..].iter().cloned());
-    v.push(pie_panel());
+    v.push(panel_footer());
     v
 }
 
@@ -243,7 +243,7 @@ pub fn panel_lines(
 /// panel, congelado, y las cinco opciones. El progreso NO desaparece al pausar:
 /// decirlo es lo que permite decidir con datos.
 pub fn pause_lines(
-    est: &EstadoPanel,
+    est: &PanelState,
     objetivo: &str,
     started: Duration,
     cuerpo: usize,
@@ -251,20 +251,20 @@ pub fn pause_lines(
     rango: (u32, u32),
 ) -> Vec<String> {
     let cabecera = textos::tf("rp_paused_header", &[&(objetivo)]);
-    let mut v = progreso_lines(est, &cabecera, started, rango, usable);
+    let mut v = progress_lines(est, &cabecera, started, rango, usable);
     // el menú y su pie tienen prioridad: si la terminal es corta se sueltan
     // contadores, nunca opciones
-    let reservado = layout::filas_de(&pie_pausa(), usable) + opciones_pausa().len() + 1;
-    recortar(&mut v, cuerpo, usable, reservado);
+    let reservado = layout::filas_de(&pause_footer(), usable) + pause_options().len() + 1;
+    clamp_rows(&mut v, cuerpo, usable, reservado);
     v.push(String::new());
-    v.extend(opciones_pausa());
-    v.push(pie_pausa());
+    v.extend(pause_options());
+    v.push(pause_footer());
     v
 }
 
 /// Estadísticas de la pasada (opción 2 de la pausa): solo lo que el motor midió.
 /// Se ven con la pasada en pausa, sin abortarla ni reescribir nada.
-pub fn stats_lines(est: &EstadoPanel, cuerpo: usize, usable: usize, rango: (u32, u32)) -> Vec<String> {
+pub fn stats_lines(est: &PanelState, cuerpo: usize, usable: usize, rango: (u32, u32)) -> Vec<String> {
     let mut v = vec![textos::t("rp_stats_title")];
     match &est.tick {
         Some(t) => {
@@ -288,19 +288,19 @@ pub fn stats_lines(est: &EstadoPanel, cuerpo: usize, usable: usize, rango: (u32,
             v.push(textos::tf("rp_s_dur", &[&(s.sync_writes), &(s.sync_ms)]));
             if t.cells.iter().any(|c| *c != Cell::Empty) {
                 let ancho = usable.saturating_sub(20).clamp(10, 72);
-                v.push(textos::tf("rp_map_stats", &[&(barra(Some(&t.cells), ancho))]));
+                v.push(textos::tf("rp_map_stats", &[&(cell_bar(Some(&t.cells), ancho))]));
             }
         }
         None => v.push(textos::t("rp_no_measure")),
     }
-    recortar(&mut v, cuerpo, usable, layout::filas_de(&pie_estadisticas(), usable));
-    v.push(pie_estadisticas());
+    clamp_rows(&mut v, cuerpo, usable, layout::filas_de(&stats_footer(), usable));
+    v.push(stats_footer());
     v
 }
 
 /// Filas de resumen para el cierre: los contadores con los que el motor cerró
 /// la pasada (los MISMOS que usó su resumen impreso), sin reinterpretarlos.
-pub fn resumen_lines(fin: &PanelFin) -> Vec<String> {
+pub fn summary_lines(fin: &PanelFin) -> Vec<String> {
     let s = &fin.totals;
     let mut v = vec![textos::tf("rp_fin_inspected", &[&(s.scanned), &(s.bad + s.recovered), &(s.recovered)])];
     if s.regenerated_ok > 0 {
@@ -323,28 +323,28 @@ pub fn resumen_lines(fin: &PanelFin) -> Vec<String> {
 }
 
 /// Qué se está mostrando mientras la pasada vive.
-enum Vista {
-    Ejecucion,
-    Pausa,
-    Estadisticas,
+enum PanelView {
+    Running,
+    Paused,
+    Stats,
 }
 
 /// Detener la pasada desde cualquier vista: la MISMA puerta que el ESC del panel
 /// de CLI. Si el hook está dormido en la pausa hay que soltarlo primero, o no
 /// vería la cancelación (y el checkpoint lo escribe el motor al abortar, no el
 /// panel).
-fn detener(
-    est: &mut EstadoPanel,
-    vista: &mut Vista,
+fn stop(
+    est: &mut PanelState,
+    vista: &mut PanelView,
     post: &mut PostRun,
     pause: &Arc<AtomicBool>,
     cancel: &Arc<AtomicBool>,
     what: PostRun,
 ) {
     *post = what;
-    est.cancelado = true;
+    est.cancelled = true;
     pause.store(false, Ordering::SeqCst);
-    *vista = Vista::Ejecucion;
+    *vista = PanelView::Running;
     cancel.store(true, Ordering::SeqCst);
 }
 
@@ -353,7 +353,7 @@ fn detener(
 /// T32: reloj de trabajo del panel = tiempo de pared menos todo lo pasado en
 /// PAUSA (lo cerrado en `pausado`, lo en curso en `pausa_activa`). Mientras el
 /// motor está idle, `elapsed` y la ETA se congelan con el progreso.
-pub fn reloj_motor(el: Duration, pausado: Duration, pausa_activa: Option<Instant>) -> Duration {
+pub fn engine_clock(el: Duration, pausado: Duration, pausa_activa: Option<Instant>) -> Duration {
     let viva = pausa_activa.map(|p| p.elapsed()).unwrap_or_default();
     el.saturating_sub(pausado.saturating_add(viva))
 }
@@ -380,10 +380,10 @@ pub fn run_pass(
         code
     });
 
-    let mut est = EstadoPanel::default();
+    let mut est = PanelState::default();
     let mut fin: Option<PanelFin> = None;
     let mut post = PostRun::Nothing;
-    let mut vista = Vista::Ejecucion;
+    let mut vista = PanelView::Running;
     // T32: bajo PAUSA el reloj de trabajo se congela. `pausado` acumula las
     // pausas cerradas y `pausa_activa` marca la en curso: el tiempo en pausa
     // no es tiempo trabajando sobre el disco, y ni `elapsed` ni la ETA deben
@@ -414,23 +414,23 @@ pub fn run_pass(
         let (w, h) = vigia::size().unwrap_or((80, 24));
         let cuerpo = layout::filas_cuerpo(h);
         let usable = (w as usize).clamp(24, layout::ANCHO_MAX).saturating_sub(3);
-        let el = reloj_motor(t0.elapsed(), pausado, pausa_activa);
+        let el = engine_clock(t0.elapsed(), pausado, pausa_activa);
         let (titulo, lines) = match vista {
-            Vista::Ejecucion => (
+            PanelView::Running => (
                 textos::t("rp_title_live"),
                 panel_lines(&est, objetivo, el, cuerpo, usable, rango),
             ),
-            Vista::Pausa => (
+            PanelView::Paused => (
                 textos::t("rp_title_pause"),
                 pause_lines(&est, objetivo, el, cuerpo, usable, rango),
             ),
-            Vista::Estadisticas => (
+            PanelView::Stats => (
                 textos::t("rp_title_stats"),
                 stats_lines(&est, cuerpo, usable, rango),
             ),
         };
         if !terminal_muerta {
-            pinta_o_degrada((&titulo, &lines), w, h, &vista, &est, rango, &mut prev_plano);
+            paint_or_degrade((&titulo, &lines), w, h, &vista, &est, rango, &mut prev_plano);
         }
         // 3) teclas y cadencia: la vigía (T31, RF-13) espera con cadencia
         //    acotada y mide el fd real por su cuenta: terminal caído ⇒ la
@@ -449,7 +449,7 @@ pub fn run_pass(
                 Bomba::Vivo => None, // tick de cadencia: refresco a su tiempo
                 Bomba::Muerta => {
                     terminal_muerta = true;
-                    detener(
+                    stop(
                         &mut est,
                         &mut vista,
                         &mut post,
@@ -468,9 +468,9 @@ pub fn run_pass(
                     k.code == KeyCode::Char('c') && k.modifiers.contains(KeyModifiers::CONTROL);
                 let salir = matches!(k.code, KeyCode::Esc | KeyCode::Char('q')) || ctrl_c;
                 match vista {
-                    Vista::Ejecucion => match k.code {
+                    PanelView::Running => match k.code {
                         // ESC, q o Ctrl+C: checkpoint garantizado y cierre
-                        _ if salir => detener(
+                        _ if salir => stop(
                             &mut est,
                             &mut vista,
                             &mut post,
@@ -481,22 +481,22 @@ pub fn run_pass(
                         KeyCode::Char('p') => {
                             pause.store(true, Ordering::SeqCst);
                             pausa_activa = Some(Instant::now()); // T32: congelar el reloj
-                            vista = Vista::Pausa;
+                            vista = PanelView::Paused;
                         }
                         _ => {}
                     },
                     // En pausa: Esc o 1 continuar (mockup); ver estadísticas NO
                     // aborta nada; 3, 4 y 5 salen por la puerta del motor.
-                    Vista::Pausa => match k.code {
+                    PanelView::Paused => match k.code {
                         KeyCode::Esc | KeyCode::Char('1') => {
                             pause.store(false, Ordering::SeqCst);
                             if let Some(p) = pausa_activa.take() {
                                 pausado += p.elapsed(); // T32: la pausa cerrada no cuenta
                             }
-                            vista = Vista::Ejecucion;
+                            vista = PanelView::Running;
                         }
-                        KeyCode::Char('2') => vista = Vista::Estadisticas,
-                        KeyCode::Char('3') => detener(
+                        KeyCode::Char('2') => vista = PanelView::Stats,
+                        KeyCode::Char('3') => stop(
                             &mut est,
                             &mut vista,
                             &mut post,
@@ -504,7 +504,7 @@ pub fn run_pass(
                             &cancel,
                             PostRun::ChangeRange,
                         ),
-                        KeyCode::Char('4') => detener(
+                        KeyCode::Char('4') => stop(
                             &mut est,
                             &mut vista,
                             &mut post,
@@ -512,7 +512,7 @@ pub fn run_pass(
                             &cancel,
                             PostRun::ChangeMode,
                         ),
-                        _ if salir => detener(
+                        _ if salir => stop(
                             &mut est,
                             &mut vista,
                             &mut post,
@@ -522,9 +522,9 @@ pub fn run_pass(
                         ),
                         _ => {}
                     },
-                    Vista::Estadisticas => match k.code {
-                        KeyCode::Esc | KeyCode::Char('1') => vista = Vista::Pausa,
-                        KeyCode::Char('3') => detener(
+                    PanelView::Stats => match k.code {
+                        KeyCode::Esc | KeyCode::Char('1') => vista = PanelView::Paused,
+                        KeyCode::Char('3') => stop(
                             &mut est,
                             &mut vista,
                             &mut post,
@@ -532,7 +532,7 @@ pub fn run_pass(
                             &cancel,
                             PostRun::ChangeRange,
                         ),
-                        KeyCode::Char('4') => detener(
+                        KeyCode::Char('4') => stop(
                             &mut est,
                             &mut vista,
                             &mut post,
@@ -540,7 +540,7 @@ pub fn run_pass(
                             &cancel,
                             PostRun::ChangeMode,
                         ),
-                        _ if salir => detener(
+                        _ if salir => stop(
                             &mut est,
                             &mut vista,
                             &mut post,
@@ -569,7 +569,7 @@ pub fn run_pass(
         }
     }
     let code = handle.join().unwrap_or_else(|_| ExitCode::from(1));
-    let resumen = fin.as_ref().map(resumen_lines).unwrap_or_default();
+    let resumen = fin.as_ref().map(summary_lines).unwrap_or_default();
     RunReport {
         code,
         notes: est.notes,
@@ -598,12 +598,12 @@ fn pinta(frame: &[String], h: u16) {
 /// pinta el frame (y recupera el panel si había degradación caliente); bajo el
 /// mínimo baja limpio a plano SIN restos y el avance queda visible con la
 /// semántica de la barra de 0.7.0.
-fn pinta_o_degrada(
+fn paint_or_degrade(
     pantalla: (&str, &[String]),
     w: u16,
     h: u16,
-    vista: &Vista,
-    est: &EstadoPanel,
+    vista: &PanelView,
+    est: &PanelState,
     rango: (u32, u32),
     prev_plano: &mut Option<(u8, u16, u16)>,
 ) {
@@ -618,7 +618,7 @@ fn pinta_o_degrada(
     if !super::live::plano() {
         super::live::bajar_a_plano_hot();
     }
-    let llave = (vista_tag(vista), w, h);
+    let llave = (view_tag(vista), w, h);
     if *prev_plano != Some(llave) {
         // T31 (RF-13): escritura tolerante — con la terminal caída el fd 1
         // murió con ella; jamás un pánico de `println!` sobre un fd muerto.
@@ -627,7 +627,7 @@ fn pinta_o_degrada(
             let _ = writeln!(std::io::stdout(), "{l}");
         }
         *prev_plano = Some(llave);
-    } else if matches!(vista, Vista::Ejecucion) {
+    } else if matches!(vista, PanelView::Running) {
         // una sola fila de avance: el MISMO token del catálogo que usa el
         // frame (RF-11); en plano el `\r` es la barra de 0.7.0
         if let Some(t) = &est.tick {
@@ -647,11 +647,11 @@ fn pinta_o_degrada(
     let _ = std::io::stdout().flush();
 }
 
-fn vista_tag(v: &Vista) -> u8 {
+fn view_tag(v: &PanelView) -> u8 {
     match v {
-        Vista::Ejecucion => 0,
-        Vista::Pausa => 1,
-        Vista::Estadisticas => 2,
+        PanelView::Running => 0,
+        PanelView::Paused => 1,
+        PanelView::Stats => 2,
     }
 }
 
@@ -664,11 +664,11 @@ mod tests {
         // T32: tiempo en pausa no es tiempo trabajando: elapsed y ETA se
         // congelan con el progreso.
         let el = Duration::from_secs(10);
-        assert_eq!(reloj_motor(el, Duration::ZERO, None), el, "sin pausa, el de siempre");
-        assert_eq!(reloj_motor(el, Duration::from_secs(4), None), Duration::from_secs(6));
+        assert_eq!(engine_clock(el, Duration::ZERO, None), el, "sin pausa, el de siempre");
+        assert_eq!(engine_clock(el, Duration::from_secs(4), None), Duration::from_secs(6));
         // Pausa en curso: la cuenta está congelada en el instante de entrada.
         let activa = Instant::now();
-        let r = reloj_motor(el, Duration::from_secs(4), Some(activa));
+        let r = engine_clock(el, Duration::from_secs(4), Some(activa));
         assert!(r <= Duration::from_secs(6) && r >= Duration::from_secs(5), "{r:?}");
     }
 
@@ -690,35 +690,35 @@ mod tests {
 
     #[test]
     fn la_barra_de_avance_mide_el_rango_de_la_pasada() {
-        assert!(barra_progreso(0, 100, 20).chars().all(|c| c == '░'), "sin avance: vacía");
+        assert!(progress_bar(0, 100, 20).chars().all(|c| c == '░'), "sin avance: vacía");
         assert_eq!(
-            barra_progreso(50, 100, 20).chars().filter(|c| *c == '█').count(),
+            progress_bar(50, 100, 20).chars().filter(|c| *c == '█').count(),
             10,
             "la mitad del rango, la mitad de la barra"
         );
         assert_eq!(
-            barra_progreso(100, 100, 20).chars().filter(|c| *c == '█').count(),
+            progress_bar(100, 100, 20).chars().filter(|c| *c == '█').count(),
             20,
             "rango completo: barra llena"
         );
         assert_eq!(
-            barra_progreso(500, 100, 20).chars().filter(|c| *c == '█').count(),
+            progress_bar(500, 100, 20).chars().filter(|c| *c == '█').count(),
             20,
             "nunca se pasa del ancho, pase lo que pase"
         );
-        assert_eq!(barra_progreso(0, 0, 20).chars().count(), 20, "rango vacío: barra vacía");
+        assert_eq!(progress_bar(0, 0, 20).chars().count(), 20, "rango vacío: barra vacía");
     }
 
     #[test]
     fn la_barra_del_mapa_mide_las_celdas_del_motor() {
-        let vacia = barra(None, 20);
+        let vacia = cell_bar(None, 20);
         assert_eq!(vacia.chars().count(), 20);
         assert!(vacia.chars().all(|c| c == '░'), "sin tick: barra vacía");
         let mut cells = [Cell::Empty; GRID_CELLS];
         for i in 0..GRID_CELLS / 5 {
             cells[i] = Cell::Scan;
         }
-        let llena = barra(Some(&cells), 20);
+        let llena = cell_bar(Some(&cells), 20);
         assert_eq!(
             llena.chars().filter(|c| *c == '█').count(),
             20 * (GRID_CELLS / 5) / GRID_CELLS,
@@ -728,13 +728,13 @@ mod tests {
 
     #[test]
     fn el_panel_muestra_progreso_contadores_y_texto_de_la_pasada() {
-        let est = EstadoPanel {
+        let est = PanelState {
             tick: Some(tick(4_120)),
             notes: vec![
                 "lento.img: 6000 sectores (medio: medio desconocido), rango [0..6000) — modo ESCANEO".into(),
                 "garantía aplicada: sync off".into(),
             ],
-            cancelado: false,
+            cancelled: false,
         };
         let v = panel_lines(&est, "lento.img", Duration::from_secs(190), 21, 75, (0, 6000));
         let txt = v.join("\n");
@@ -748,30 +748,30 @@ mod tests {
         assert!(txt.contains("[█"), "barra de avance dentro del frame: {txt}");
         assert!(!txt.contains("engine map"), "sin hallazgos no se inventa el mapa: {txt}");
         // el pie dice lo que las teclas hacen, con su garantía real
-        assert!(txt.contains(&pie_panel()), "{txt}");
+        assert!(txt.contains(&panel_footer()), "{txt}");
         // el texto de la pasada aparece tal cual, sin reescribir
         assert!(txt.contains("— modo ESCANEO"), "{txt}");
         // y cuando no cabe, se anuncia cuántas líneas quedaron arriba
         let muchas: Vec<String> = (0..40).map(|i| format!("línea {i}")).collect();
-        let est2 = EstadoPanel {
+        let est2 = PanelState {
             tick: Some(tick(1)),
             notes: muchas,
-            cancelado: false,
+            cancelled: false,
         };
         let v2 = panel_lines(&est2, "x", Duration::from_secs(1), 21, 75, (0, 100));
         let txt2 = v2.join("\n");
         assert!(txt2.contains("30 more lines above"), "{txt2}");
         assert!(!txt2.contains("línea 29"), "lo que no cabe no se pinta: {txt2}");
         assert!(txt2.contains("línea 39"), "lo último sí: {txt2}");
-        assert!(txt2.contains(&pie_panel()), "el pie sigue ahí aunque desborden: {txt2}");
+        assert!(txt2.contains(&panel_footer()), "el pie sigue ahí aunque desborden: {txt2}");
     }
 
     #[test]
     fn cancelar_se_anuncia_sin_inventar_un_final() {
-        let est = EstadoPanel {
+        let est = PanelState {
             tick: Some(tick(10)),
             notes: vec![],
-            cancelado: true,
+            cancelled: true,
         };
         let txt = panel_lines(&est, "x", Duration::from_secs(2), 5, 75, (0, 100)).join("\n");
         assert!(txt.contains("stopping…"), "{txt}");
@@ -785,7 +785,7 @@ mod tests {
         for i in 0..GRID_CELLS / 3 {
             cells[i] = Cell::Scan;
         }
-        let est = EstadoPanel {
+        let est = PanelState {
             tick: Some(PanelTick {
                 sector: 210_755,
                 stats: EngineStats {
@@ -795,7 +795,7 @@ mod tests {
                 cells,
             }),
             notes: (0..30).map(|i| format!("nota {i}")).collect(),
-            cancelado: false,
+            cancelled: false,
         };
         let (w, h) = (78u16, 24u16);
         let cuerpo = layout::filas_cuerpo(h);
@@ -811,7 +811,7 @@ mod tests {
             txt.contains("engine map"),
             "con hallazgos el mapa del motor se muestra: {txt}"
         );
-        assert!(txt.contains(&pie_panel()), "el pie va dentro del frame: {txt}");
+        assert!(txt.contains(&panel_footer()), "el pie va dentro del frame: {txt}");
         assert!(txt.contains("more lines above"), "y dice cuántas notas quedaron fuera: {txt}");
         assert!(
             !txt.contains("the terminal is short"),
@@ -821,10 +821,10 @@ mod tests {
 
     #[test]
     fn la_pausa_muestra_el_menu_normativo_sin_declarar_el_final() {
-        let est = EstadoPanel {
+        let est = PanelState {
             tick: Some(tick(4_120)),
             notes: vec!["— modo ESCANEO".into()],
-            cancelado: false,
+            cancelled: false,
         };
         let v = pause_lines(&est, "lento.img", Duration::from_secs(190), 21, 75, (0, 6_000));
         let txt = v.join("\n");
@@ -841,7 +841,7 @@ mod tests {
         ] {
             assert!(txt.contains(opcion), "falta {opcion}: {txt}");
         }
-        assert!(txt.contains(&pie_pausa()), "el pie de la pausa: {txt}");
+        assert!(txt.contains(&pause_footer()), "el pie de la pausa: {txt}");
         // pausar no es terminar: nada del panel puede insinuar un cierre
         assert!(!txt.contains("completed"), "{txt}");
         assert!(!txt.contains("PASE ABORTADO"), "el aviso lo escribe el motor: {txt}");
@@ -849,10 +849,10 @@ mod tests {
 
     #[test]
     fn la_pausa_cabe_en_la_terminal_con_sus_cinco_opciones() {
-        let est = EstadoPanel {
+        let est = PanelState {
             tick: Some(tick(210_755)),
             notes: (0..30).map(|i| format!("nota {i}")).collect(),
-            cancelado: false,
+            cancelled: false,
         };
         let (w, h) = (78u16, 24u16);
         let cuerpo = layout::filas_cuerpo(h);
@@ -867,15 +867,15 @@ mod tests {
             txt.contains("5. Exit (checkpoint guaranteed)"),
             "la opción de salir nunca la sacrifica el recorte: {txt}"
         );
-        assert!(txt.contains(&pie_pausa()), "{txt}");
+        assert!(txt.contains(&pause_footer()), "{txt}");
     }
 
     #[test]
     fn las_estadisticas_de_la_pausa_salen_de_lo_que_el_motor_mide() {
-        let est = EstadoPanel {
+        let est = PanelState {
             tick: Some(tick(4_120)),
             notes: vec![],
-            cancelado: false,
+            cancelled: false,
         };
         let txt = stats_lines(&est, 21, 75, (0, 6_000)).join("\n");
         assert!(txt.contains("inspected 4120"), "{txt}");
@@ -885,7 +885,7 @@ mod tests {
         assert!(txt.contains("recovered 1"), "{txt}");
         assert!(txt.contains("durability: 4 flushes (12 ms"), "{txt}");
         // sin tick todavía no hay estadísticas que inventar
-        let vacio = EstadoPanel::default();
+        let vacio = PanelState::default();
         let txt2 = stats_lines(&vacio, 21, 75, (0, 100)).join("\n");
         assert!(txt2.contains("has not measured anything"), "{txt2}");
     }
