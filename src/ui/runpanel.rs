@@ -25,7 +25,7 @@ use crate::engine::{Cell, EngineStats, GRID_CELLS};
 use crate::textos;
 use crate::menucore::app::{RunReport, PostRun};
 use crate::{
-    panel_install, panel_remove, PanelBridge, PanelFin, PanelMsg, PanelTick, PANEL_REFRESCO_MS,
+    panel_install, panel_remove, PanelBridge, PanelEnd, PanelMsg, PanelTick, PANEL_REFRESCO_MS,
 };
 
 use super::layout;
@@ -302,7 +302,7 @@ pub fn stats_lines(est: &PanelState, cuerpo: usize, usable: usize, rango: (u32, 
 
 /// Summary rows for the closure: the counters the engine closed the run with
 /// (the SAME ones its printed summary used), without reinterpreting them.
-pub fn summary_lines(fin: &PanelFin) -> Vec<String> {
+pub fn summary_lines(fin: &PanelEnd) -> Vec<String> {
     let s = &fin.totals;
     let mut v = vec![textos::tf("rp_fin_inspected", &[&(s.scanned), &(s.bad + s.recovered), &(s.recovered)])];
     if s.regenerated_ok > 0 {
@@ -383,7 +383,7 @@ pub fn run_pass(
     });
 
     let mut est = PanelState::default();
-    let mut fin: Option<PanelFin> = None;
+    let mut fin: Option<PanelEnd> = None;
     let mut post = PostRun::Nothing;
     let mut vista = PanelView::Running;
     // T32: bajo PAUSA el reloj de trabajo se congela. `pausado` acumula las
@@ -408,7 +408,7 @@ pub fn run_pass(
             match msg {
                 PanelMsg::Tick(t) => est.tick = Some(t),
                 PanelMsg::Line(l) => est.notes.push(l),
-                PanelMsg::Fin(f) => fin = Some(f),
+                PanelMsg::End(f) => fin = Some(f),
             }
         }
         // 2) pintar la pantalla que corresponda, con las medidas REALES del
@@ -562,7 +562,7 @@ pub fn run_pass(
                 match msg {
                     PanelMsg::Tick(t) => est.tick = Some(t),
                     PanelMsg::Line(l) => est.notes.push(l),
-                    PanelMsg::Fin(f) => fin = Some(f),
+                    PanelMsg::End(f) => fin = Some(f),
                 }
             }
             if nuevos == 0 {

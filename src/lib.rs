@@ -1796,7 +1796,7 @@ fn cli_prescan(o: &CommonOpts) -> ExitCode {
         let unit = o.id;
         // Esta orden no journaliza durante su pasada: cualquier cola que haya
         // en el disco es de una anterior, así que se lee aquí mismo.
-        write_chain(o, unit, records, src.sector_count(), cola_previa(o, unit));
+        write_chain(o, unit, records, src.sector_count(), prior_queue(o, unit));
     }
     ExitCode::SUCCESS
 }
@@ -1895,7 +1895,7 @@ fn default_result_map(import: &Path) -> PathBuf {
 }
 
 /// «1 tramo pendiente» / «7 tramos pendientes»: concuerda el número.
-fn tramos_pendentes(n: usize) -> String {
+fn pending_spans(n: usize) -> String {
     if n == 1 {
         textos::t("tramos_1")
     } else {
@@ -1940,7 +1940,7 @@ fn build_surgical_plan(
                     }
                 };
                 let pend: u64 = ranges.iter().map(|&(a, b)| (b - a) as u64).sum();
-                println_safe!("{}", textos::tf("surgical_resume", &[&(mode_word(mode)), &(tramos_pendentes(ranges.len())), &(pend), &(rp.display())]));
+                println_safe!("{}", textos::tf("surgical_resume", &[&(mode_word(mode)), &(pending_spans(ranges.len())), &(pend), &(rp.display())]));
                 let window = match (ranges.first(), ranges.last()) {
                     (Some(f), Some(l)) => (f.0, l.1),
                     _ => win,
@@ -1999,7 +1999,7 @@ fn build_surgical_plan(
     } else {
         textos::tf("sectores_window", &[&(win.0), &(win.1)])
     };
-    println_safe!("{}", textos::tf("bisturi_note", &[&(tramos_pendentes(ranges.len())), &(pend), &format!("{:.2}", pend as f64 * 512.0 / 1e9), &(scraped), &(ventana)]));
+    println_safe!("{}", textos::tf("bisturi_note", &[&(pending_spans(ranges.len())), &(pend), &format!("{:.2}", pend as f64 * 512.0 / 1e9), &(scraped), &(ventana)]));
     let map_path = o.map_path.clone().unwrap_or_else(|| default_result_map(import));
     let window = match (ranges.first(), ranges.last()) {
         (Some(f), Some(l)) => (f.0, l.1),
@@ -2301,27 +2301,27 @@ fn live_rows(
 /// La cola se lee al ABRIR la pasada, nunca al escribir su `.LOG`: leída al
 /// final, la pasada se absorbería a sí misma y le contaría al operador sus
 /// propios records como si vinieran de un corte duro.
-enum Cola {
+enum Queue {
     /// No había archivo: lo que la pasada journalice es suyo y vive en su `.LOG`.
-    Ninguna,
+    None,
     /// Veredictos de un corte duro previo; se retira la cola al escribir el `.LOG`.
-    Leida(Vec<Record>),
+    Loaded(Vec<Record>),
     /// Hay archivo pero no se pudo leer: se CONSERVA, la resistencia no puede
     /// depender de que la lectura haya salido bien.
-    NoLeible,
+    Unreadable,
 }
 
 /// Lee la cola que una pasada anterior pudo dejar sin volcar.
-fn cola_previa(o: &CommonOpts, unit: u32) -> Cola {
+fn prior_queue(o: &CommonOpts, unit: u32) -> Queue {
     let journal = log::LogJournal::new(log::LogJournal::journal_path(&o.log_dir, unit));
     if !journal.exists() {
-        return Cola::Ninguna;
+        return Queue::None;
     }
     match journal.read_records() {
-        Ok(v) => Cola::Leida(v),
+        Ok(v) => Queue::Loaded(v),
         Err(e) => {
             eprintln_safe!("{}", textos::tf("read_file_err", &[&(journal.path().display()), &(e)]));
-            Cola::NoLeible
+            Queue::Unreadable
         }
     }
 }
@@ -2333,7 +2333,7 @@ fn write_chain(
     unit: u32,
     records: Vec<Record>,
     sectors: u64,
-    cola: Cola,
+    queue: Queue,
 ) -> usize {
     let disk_line = format_disk_line(unit, sectors);
     let created = format!(
@@ -2360,9 +2360,9 @@ fn write_chain(
     let journal = log::LogJournal::new(log::LogJournal::journal_path(&o.log_dir, unit));
     // `retirable` se decide ANTES de mover la cola: un journal que no pudimos
     // leer no se borra.
-    let retirable = !matches!(cola, Cola::NoLeible);
-    let recovered = match cola {
-        Cola::Leida(v) => v,
+    let retirable = !matches!(queue, Queue::Unreadable);
+    let recovered = match queue {
+        Queue::Loaded(v) => v,
         _ => Vec::new(),
     };
     let mut absorbed = false;
@@ -2524,13 +2524,13 @@ pub enum PanelMsg {
     /// Cierre de la pasada: los MISMOS contadores con los que se imprimió el
     /// resumen (el panel de cierre no los reinventa).
     #[allow(dead_code)]
-    Fin(PanelFin),
+    End(PanelEnd),
 }
 
 /// Reporte de cierre de la pasada: contadores finales y si terminó o se abortó.
 #[allow(dead_code)]
 #[derive(Clone, Copy, Debug, Default)]
-pub struct PanelFin {
+pub struct PanelEnd {
     pub totals: engine::EngineStats,
     pub aborted: bool,
 }
@@ -2608,7 +2608,7 @@ pub(crate) fn process_run(
         let rp = state::ranges_path(&o.log_dir, o.id);
         if let Ok(saved) = state::RangePlan::load(&rp) {
             if saved.unit == o.id && saved.mode == mode {
-                eprintln_safe!("{}", textos::tf("surgical_pending_cli", &[&(mode_word(mode)), &(saved.total()), &(tramos_pendentes(saved.ranges.len())), &(rp.display())]));
+                eprintln_safe!("{}", textos::tf("surgical_pending_cli", &[&(mode_word(mode)), &(saved.total()), &(pending_spans(saved.ranges.len())), &(rp.display())]));
                 return ExitCode::from(1);
             }
         }
@@ -2707,7 +2707,7 @@ pub(crate) fn process_run(
         say(line);
     }
     if surgical {
-        say(textos::tf("surgical_note", &[&(tramos_pendentes(plan_ranges)), &(sparse_total.unwrap_or(0))]));
+        say(textos::tf("surgical_note", &[&(pending_spans(plan_ranges)), &(sparse_total.unwrap_or(0))]));
     }
     if phys != 512 {
         say(textos::tf("phys_block_note", &[&(phys)]));
@@ -2814,10 +2814,10 @@ pub(crate) fn process_run(
     // Cola de resistencia dejada por una pasada anterior: se lee ANTES de arrancar
     // la de hoy. Leída al final (dentro de write_chain), la pasada absorbería sus
     // propios records y los contaría al operador como un corte duro que no ocurrió.
-    let cola = if o.no_log {
-        Cola::Ninguna
+    let queue = if o.no_log {
+        Queue::None
     } else {
-        cola_previa(o, unit)
+        prior_queue(o, unit)
     };
 
     let t_start = Instant::now();
@@ -3141,7 +3141,7 @@ pub(crate) fn process_run(
     // viajan como mensaje aparte, con los contadores del resumen (el panel no
     // los reinventa ni los recalcula).
     if let Some(b) = &bridge {
-        let _ = b.tx.send(PanelMsg::Fin(PanelFin {
+        let _ = b.tx.send(PanelMsg::End(PanelEnd {
             totals,
             aborted: report.aborted || report.error.is_some(),
         }));
@@ -3153,7 +3153,7 @@ pub(crate) fn process_run(
         // incrementalmente). La reanudación con `--merge`/`--resume` fusiona
         // los flags sobre la cadena.
         if !o.no_log {
-            write_chain(o, unit, report.records.clone(), src.sector_count(), cola);
+            write_chain(o, unit, report.records.clone(), src.sector_count(), queue);
         }
         say(textos::tf("pass_aborted", &[&(report.last_sector), &(sp.display())]));
         if surgical {
@@ -3163,7 +3163,7 @@ pub(crate) fn process_run(
     }
 
     if !o.no_log {
-        write_chain(o, unit, report.records.clone(), src.sector_count(), cola);
+        write_chain(o, unit, report.records.clone(), src.sector_count(), queue);
     }
 
     // Pasada completa: el checkpoint ya no hace falta.
@@ -3653,7 +3653,7 @@ pub mod tests {
                 },
             ],
             100,
-            Cola::Ninguna,
+            Queue::None,
         );
         let t = fs::read_to_string(dir.join("DISK5.LOG")).unwrap();
         assert!(t.contains("0=S1"), "log parcial: {t}");
@@ -3682,7 +3682,7 @@ pub mod tests {
                 },
             ],
             100,
-            Cola::Ninguna,
+            Queue::None,
         );
         let t2 = fs::read_to_string(dir.join("DISK5.LOG")).unwrap();
         assert!(t2.contains("10=B2"), "merge conserva el flag de la pasada cortada: {t2}");
@@ -4195,7 +4195,7 @@ pub mod tests {
         let jp = log::LogJournal::journal_path(&dir, 31);
         fs::write(&jp, b"10=B2\r\n30=R1\r\n").unwrap();
         // La cola se captura al abrir la pasada, como hace process_run.
-        write_chain(&o, 31, vec![rec(0, Flag::S, 1), rec(63, Flag::L, 1)], 64, cola_previa(&o, 31));
+        write_chain(&o, 31, vec![rec(0, Flag::S, 1), rec(63, Flag::L, 1)], 64, prior_queue(&o, 31));
         let text = fs::read_to_string(dir.join("DISK31.LOG")).unwrap();
         assert!(text.contains("10=B2"), "se perdió lo recuperado:\n{text}");
         assert!(text.contains("30=R1"), "se perdió el recuperado:\n{text}");
@@ -4223,14 +4223,14 @@ pub mod tests {
             32,
             vec![rec(0, Flag::S, 1), rec(5, Flag::B, 5), rec(99, Flag::L, 1)],
             100,
-            Cola::Ninguna,
+            Queue::None,
         );
         // Corte duro de una pasada intermedia: solo quedó su cola.
         let jp = log::LogJournal::journal_path(&dir, 32);
         fs::write(&jp, b"5=B3\r\n60=R2\r\n").unwrap();
         // Pasada 3 reanudada (merge): barrido limpio del mismo rango.
         let om = opts(&dir, 32, true);
-        write_chain(&om, 32, vec![rec(0, Flag::S, 1), rec(99, Flag::L, 1)], 100, cola_previa(&om, 32));
+        write_chain(&om, 32, vec![rec(0, Flag::S, 1), rec(99, Flag::L, 1)], 100, prior_queue(&om, 32));
         let text = fs::read_to_string(dir.join("DISK32.LOG")).unwrap();
         assert!(text.contains("60=R2"), "se perdió el recuperado:\n{text}");
         assert!(
@@ -4293,8 +4293,8 @@ pub mod tests {
         let dir = tw_dir("journal_no_self");
         let o = opts(&dir, 35, false);
         // Al abrir la pasada no había cola previa.
-        let cola = cola_previa(&o, 35);
-        assert!(matches!(cola, Cola::Ninguna));
+        let queue = prior_queue(&o, 35);
+        assert!(matches!(queue, Queue::None));
         // Durante el barrido el hook va volcando veredictos a la cola...
         let mut j = log::LogJournal::new(log::LogJournal::journal_path(&dir, 35));
         j.append(&[rec(10, Flag::T, 1), rec(20, Flag::U, 1)]).unwrap();
@@ -4309,7 +4309,7 @@ pub mod tests {
                 rec(63, Flag::L, 1),
             ],
             64,
-            cola,
+            queue,
         );
         assert_eq!(absorbed, 0, "la pasada se absorbió a sí misma");
         let text = fs::read_to_string(dir.join("DISK35.LOG")).unwrap();
@@ -4337,8 +4337,8 @@ pub mod tests {
         let o = opts(&dir, 37, false);
         let jp = log::LogJournal::journal_path(&dir, 37);
         fs::write(&jp, b"10=B2\r\n").unwrap(); // corte duro previo: 1 record
-        let cola = cola_previa(&o, 37); // leído ANTES de journalizar lo propio
-        assert!(matches!(cola, Cola::Leida(_)));
+        let queue = prior_queue(&o, 37); // leído ANTES de journalizar lo propio
+        assert!(matches!(queue, Queue::Loaded(_)));
         // Y durante esta pasada el hook sigue volcando lo suyo en la misma cola.
         log::LogJournal::new(&jp)
             .append(&[rec(30, Flag::T, 1)])
@@ -4348,7 +4348,7 @@ pub mod tests {
             37,
             vec![rec(0, Flag::S, 1), rec(30, Flag::T, 1), rec(63, Flag::L, 1)],
             64,
-            cola,
+            queue,
         );
         assert_eq!(absorbed, 1, "contó también lo journalizado por esta pasada");
         let text = fs::read_to_string(dir.join("DISK37.LOG")).unwrap();
@@ -4372,9 +4372,9 @@ pub mod tests {
         let jp = log::LogJournal::journal_path(&dir, 36);
         fs::write(&jp, b"10=B2\r\n").unwrap();
         fs::set_permissions(&jp, fs::Permissions::from_mode(0o000)).unwrap();
-        let cola = cola_previa(&o, 36);
-        assert!(matches!(cola, Cola::NoLeible), "un journal ilegible debe conservarse");
-        let absorbed = write_chain(&o, 36, vec![rec(0, Flag::S, 1), rec(63, Flag::L, 1)], 64, cola);
+        let queue = prior_queue(&o, 36);
+        assert!(matches!(queue, Queue::Unreadable), "un journal ilegible debe conservarse");
+        let absorbed = write_chain(&o, 36, vec![rec(0, Flag::S, 1), rec(63, Flag::L, 1)], 64, queue);
         assert_eq!(absorbed, 0, "se absorbió un journal que no pudimos leer");
         fs::set_permissions(&jp, fs::Permissions::from_mode(0o644)).ok();
         assert!(jp.exists(), "se retiró un journal que no pudimos leer");
@@ -4472,7 +4472,7 @@ pub mod tests {
                     }
                 }
                 Ok(PanelMsg::Line(l)) => lineas.push(l),
-                Ok(PanelMsg::Fin(_)) => {}
+                Ok(PanelMsg::End(_)) => {}
                 Err(_) => {
                     if h.is_finished() {
                         break;
