@@ -428,7 +428,7 @@ pub fn mode_of_action(a: Action, cp: Option<&Checkpoint>) -> Option<RunMode> {
 /// motivos de cada puerta) y cómo ejecutar. Las advertencias fuertes de cada
 /// modo se muestran aquí, igual que en el menú 0.7.0.
 /// Ficha del objetivo activo, para las decisiones puras del modelo.
-fn ficha(ctx: &Ctx) -> model::MediaInfo {
+fn media_sheet(ctx: &Ctx) -> model::MediaInfo {
     model::MediaInfo {
         objective: ctx.target.clone(),
         path: ctx.target.path().clone(),
@@ -451,7 +451,7 @@ fn ficha(ctx: &Ctx) -> model::MediaInfo {
 /// Con ventana derivada (`ventana`), la pasada se convierte en quirúrgica:
 /// recibe el ARTIFACTO como mapfile ajeno (`--import-map`) y su resultado se
 /// anota en `<artefacto>.regrow.map`, jamás en el maestro (`map_path = None`).
-fn opts_efectivos(
+fn effective_options(
     o: &CommonOpts,
     a: &super::app::Tuning,
     ventana: Option<&IslandWindow>,
@@ -517,8 +517,8 @@ pub fn launch_lines(
     v.push(textos::t("rt_ajuste_header"));
     // Una sola fuente: las filas son las decisiones del motor (RF-4/RF-5).
     if let Some(mode) = mode_of_action(a, ctx.pending.as_ref()) {
-        let opts = opts_efectivos(o, &state.tuning, ventana);
-        for r in model::effective_options(a, &ficha(ctx), &opts, mode, surgical) {
+        let opts = effective_options(o, &state.tuning, ventana);
+        for r in model::effective_options(a, &media_sheet(ctx), &opts, mode, surgical) {
             v.push(tuning_row(&r));
         }
     }
@@ -801,14 +801,14 @@ fn run_pipeline(
     // Rango: el del checkpoint si se reanuda; si no, el fijado por el panel de
     // ajuste o por `--start/--end`, o preguntado (número o Mb con 'M').
     // Aquí es donde el ajuste declarado en el panel se convierte en las
-    // opciones que ve el motor (opts_efectivos): lo que el panel muestra ES lo
+    // opciones que ve el motor (effective_options): lo que el panel muestra ES lo
     // que la pasada aplica, con los mismos topes con que fue editado.
     if ventana_agotada {
         // El checkpoint dice que la ventana ya está recorrida: no hay nada que
         // relanzar (y barrirla otra vez sería tocar lo ya reparado).
         return None;
     }
-    let opciones = opts_efectivos(o, ajuste, ventana);
+    let opciones = effective_options(o, ajuste, ventana);
     let total64 = ctx.total as u64;
     let (start, end) = launch_range(
         io,
@@ -2192,7 +2192,7 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
         None => return ExitCode::SUCCESS, // EOF sin objetivo
     };
 
-    state.targets = objetivos_for(&o, &ctx);
+    state.targets = targets_for(&o, &ctx);
     // Sincronización única (T28): lo elegido —bootstrap o selector plano— o lo
     // traído por argumentos es el objetivo activo y es el que va marcado con ▶.
     if let Some(i) = state.targets.iter().position(|m| m.objective == ctx.target) {
@@ -2225,7 +2225,7 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
         }
         match state.screen {
             Screen::Target => {
-                state.targets = objetivos_for(&o, &ctx);
+                state.targets = targets_for(&o, &ctx);
                 let lines = target_lines(&state);
                 view.show_screen(&textos::t("scr_objetivo"), &lines);
                 let key = match io.read_key(&textos::t("rt_choose_r")) {
@@ -2815,7 +2815,7 @@ fn launch_action(
             // la CLI, resumen visible hasta el Enter del operador.
             let total64 = ctx.total as u64;
             view.with_plain(&mut |_v| {
-                let mut oo = opts_efectivos(o, &state.tuning, None);
+                let mut oo = effective_options(o, &state.tuning, None);
                 if oo.start == 0 && oo.end.is_none() {
                     let start = match ask_sector(io, &textos::t("rt_first_q"), 0, total64) {
                         Some(v) => v,
@@ -2934,7 +2934,7 @@ fn try_change_target(o: &mut CommonOpts, ctx: &mut Ctx, t: Objective) {
     }
 }
 
-pub fn objetivos_for(o: &CommonOpts, ctx: &Ctx) -> Vec<super::model::MediaInfo> {
+pub fn targets_for(o: &CommonOpts, ctx: &Ctx) -> Vec<super::model::MediaInfo> {
     let natives = list_native_disks();
     let mut list = model::detect_list(&natives, o);
     // garantizar que el objetivo activo esté en la lista aunque no venga de opts
@@ -3658,7 +3658,7 @@ mod tests {
 
     #[test]
     fn el_ajuste_editado_se_materializa_en_las_opciones_que_ve_el_motor() {
-        // launch construye CommonOpts vía opts_efectivos: todo lo declarado
+        // launch construye CommonOpts vía effective_options: todo lo declarado
         // en el panel debe aparecer tal cual en las opciones del pipeline.
         let dir = temp_dir("ajuste_mat");
         let o = opts(dir.join("img.raw"), &dir, 77);
@@ -3672,7 +3672,7 @@ mod tests {
             retries: 2,
             window: Some((8, 16)),
         };
-        let v = opts_efectivos(&o, &aj, None);
+        let v = effective_options(&o, &aj, None);
         assert_eq!(v.bulk, Some(256));
         assert!(v.no_prefetch);
         assert_eq!(v.jobs, Some(2));
@@ -3683,7 +3683,7 @@ mod tests {
         assert_eq!(v.start, 8);
         assert_eq!(v.end, Some(16));
         // sin edición (ajuste sembrado con defaults): idéntico a la CLI muda
-        let d = opts_efectivos(&o, &super::super::app::Tuning::default(), None);
+        let d = effective_options(&o, &super::super::app::Tuning::default(), None);
         assert_eq!(d.bulk, Some(1024));
         assert!(!d.no_prefetch);
         assert_eq!(d.jobs, None);
