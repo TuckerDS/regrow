@@ -6,6 +6,8 @@ y el versionado sigue [Semantic Versioning](https://semver.org/lang/es/).
 
 ## [Unreleased]
 
+## [0.8.2] - 2026-12-05
+
 ### Fixed
 
 - Importar un mapfile de ddrescue ya no pasa en silencio sobre su leyenda:
