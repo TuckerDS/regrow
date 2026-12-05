@@ -1857,6 +1857,13 @@ pub fn islotes_lines(state: &AppState, islas: &[crate::mapfile::Island]) -> Vec<
     const ANCHO_FILA: usize = 75;
     let plural = if islas.len() == 1 { textos::t("isl_singular") } else { textos::t("isl_plural") };
     let mut v = vec![textos::tf("isl_title", &[&(islas.len()), &(plural)])];
+    // T47: con el mismo mapa, ISLOTES y las «áreas» de `maps status` dan
+    // cuentas distintas y en pantalla se leía como contradicción. No lo es:
+    // islotes fusiona tramos no-buenos contiguos aunque difiera el estado y
+    // traga huecos sin mapear. Se dice aquí, junto al número que sorprende.
+    if islas.len() > 1 {
+        v.push(textos::t("isl_note_fusion"));
+    }
     // T43: con la altura conocida (el renderer la ajusta) la lista sale por
     // páginas y el paginador dice cuántas filas muestra y cuántas hay. Sin
     // altura que respetar (plano) sale la lista entera y no se promete ningún
@@ -2647,6 +2654,10 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
                         let nota = textos::t("isl_master_note");
                         let mut acompañantes: Vec<String> =
                             vec![bar, titulo, nota, "x".to_string()];
+                        if islas.len() > 1 {
+                            // T47: la nota de fusión ocupa su propia fila
+                            acompañantes.push("x".to_string());
+                        }
                         if let Some(m) = &heredado {
                             acompañantes.push(textos::tf("rt_map_adopted", &[&(m.display())]));
                         }
@@ -3740,18 +3751,20 @@ mod tests {
         st.marcados = vec![1];
         let v = islotes_lines(&st, &islas);
         assert!(v[0].contains("3 islets"), "{v:#?}");
+        // T47: con más de un islote, la nota de fusión va bajo el título.
+        assert!(v[1].contains("fuse adjacent"), "nota de fusión: {}", v[1]);
         // orden por tamaño decreciente: 100, 50, 10
         assert!(
-            v[1].starts_with(" □ 1.") && v[1].contains("0..100") && v[1].contains("100 sectors"),
+            v[2].starts_with(" □ 1.") && v[2].contains("0..100") && v[2].contains("100 sectors"),
             "fila 1: {}",
-            v[1]
+            v[2]
         );
-        assert!(v[2].contains('■') && v[2].contains("400..450"), "marcado en ■: {}", v[2]);
-        assert!(v[2].contains("MiB") && v[3].contains("MiB"), "{v:#?}");
+        assert!(v[3].contains('■') && v[3].contains("400..450"), "marcado en ■: {}", v[3]);
+        assert!(v[3].contains("MiB") && v[4].contains("MiB"), "{v:#?}");
         // situación desde los datos del propio islote, jamás inventada
-        assert!(v[1].contains("unreadables exhausted") && v[1].contains("retries 4"), "fila 1: {}", v[1]);
-        assert!(v[2].contains("pending"), "fila 2: {}", v[2]);
-        assert!(v[3].contains("exhausted"), "fila 3: {}", v[3]);
+        assert!(v[2].contains("unreadables exhausted") && v[2].contains("retries 4"), "fila 1: {}", v[2]);
+        assert!(v[3].contains("pending"), "fila 2: {}", v[3]);
+        assert!(v[4].contains("exhausted"), "fila 3: {}", v[4]);
         assert!(v.iter().any(|l| l.contains("master map is NOT edited")), "{v:#?}");
         let _ = fs::remove_dir_all(&dir);
     }
@@ -3780,12 +3793,13 @@ mod tests {
             },
         ];
         let v = islotes_lines(&st, &islas);
-        for l in &v[1..=2] {
+        for l in &v[1..=3] {
+            // la nota de fusión también tiene que caber entera
             assert!(l.chars().count() <= 75, "fila de {} columnas: {}", l.chars().count(), l);
         }
-        assert!(v[1].contains("939860792..939873456") && v[1].contains("12664 sectors"), "{}", v[1]);
-        assert!(v[1].contains("MiB") && v[1].contains("pend"), "{}", v[1]);
-        assert!(v[2].contains("hammered") && v[2].contains("retries 255"), "{}", v[2]);
+        assert!(v[2].contains("939860792..939873456") && v[2].contains("12664 sectors"), "{}", v[2]);
+        assert!(v[2].contains("MiB") && v[2].contains("pend"), "{}", v[2]);
+        assert!(v[3].contains("hammered") && v[3].contains("retries 255"), "{}", v[3]);
     }
 
     #[test]
@@ -3978,23 +3992,23 @@ mod tests {
         st.ajustar_islotes(20);
         st.islotes_pagina = 7;
         let v = islotes_lines(&st, &islas);
-        // título + 20 filas + paginador + nota del maestro
-        assert_eq!(v.len(), 23, "{:#?}", v);
+        // título + nota de fusión (T47) + 20 filas + paginador + nota del maestro
+        assert_eq!(v.len(), 24, "{:#?}", v);
         assert!(
-            v[1].starts_with(" □ 141.") && v[1].contains("1400..1403"),
+            v[2].starts_with(" □ 141.") && v[2].contains("1400..1403"),
             "primera fila de la página: {}",
-            v[1]
+            v[2]
         );
-        assert!(v[20].starts_with(" □ 160."), "última fila de la página: {}", v[20]);
-        for l in &v[1..=20] {
+        assert!(v[21].starts_with(" □ 160."), "última fila de la página: {}", v[21]);
+        for l in &v[2..=21] {
             assert!(l.chars().count() <= 75, "fila partida rompería el click: {}", l);
         }
         assert!(
-            v[21].contains("rows 141-160 of 941") && v[21].contains("[n]") && v[21].contains("[p]"),
+            v[22].contains("rows 141-160 of 941") && v[22].contains("[n]") && v[22].contains("[p]"),
             "paginador honesto: {}",
-            v[21]
+            v[22]
         );
-        assert!(v[22].contains("master map is NOT edited"), "{}", v[22]);
+        assert!(v[23].contains("master map is NOT edited"), "{}", v[23]);
     }
 
     #[test]
@@ -4019,9 +4033,9 @@ mod tests {
             })
             .collect();
         let v = islotes_lines(&st, &islas);
-        assert_eq!(v.len(), 943, "título + 941 filas + nota del maestro");
+        assert_eq!(v.len(), 944, "título + nota de fusión + 941 filas + nota del maestro");
         assert!(!v.iter().any(|l| l.contains("[n]")), "{:#?}", v[1]);
-        assert!(v[941].starts_with(" □ 941."), "la última fila sigue ahí: {}", v[941]);
+        assert!(v[942].starts_with(" □ 941."), "la última fila sigue ahí: {}", v[942]);
     }
 
     // ---- pasada-ventana derivada de los islotes ------------------------------

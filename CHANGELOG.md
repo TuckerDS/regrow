@@ -37,6 +37,10 @@ y el versionado sigue [Semantic Versioning](https://semver.org/lang/es/).
   «fuera del disco» en vez de presentarse como una fila más; cuando ninguna
   entrada cabe, el informe lo declara explícitamente: eso se lee como basura
   residual del sector 0, no como una tabla de particiones.
+- La lista de islotes pendientes explica su propio conteo bajo el título:
+  los islotes fusionan tramos malos contiguos y huecos sin mapear, y por eso
+  el mismo mapa da un número distinto que las áreas de `maps status`, que
+  las mantiene separadas a propósito.
 
 ## [0.8.1] - 2026-12-04
 
