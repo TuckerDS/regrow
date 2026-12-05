@@ -215,7 +215,7 @@ fn extract_guided(
     let mut extraidos = 0usize;
     let mut completos = 0usize;
     let mut pospuestos = 0usize;
-    let mut huecos = 0usize;
+    let mut gaps = 0usize;
     let mut aborted = false;
     let mapa = SortedMap::new(map);
     for (ov, e) in ovs.iter().zip(w.entries.iter()) {
@@ -252,14 +252,14 @@ fn extract_guided(
                 objs.push(ObjRecord {
                     id,
                     rel,
-                    estado: "sin runs",
+                    status: "sin runs",
                     origen: e.source,
                     regla,
                     confianza,
-                    tamano: e.real_size,
-                    huecos: 1,
+                    size: e.real_size,
+                    gaps: 1,
                     runs: vec![(0, e.real_size, "pending", None)],
-                    razon: format!("la metadata promete {} B sin runlist $DATA localizable", e.real_size),
+                    reason: format!("la metadata promete {} B sin runlist $DATA localizable", e.real_size),
                     ..Default::default()
                 });
             }
@@ -275,21 +275,21 @@ fn extract_guided(
                     objs.push(ObjRecord {
                         id,
                         rel,
-                        estado: "parcial",
+                        status: "parcial",
                         origen: e.source,
                         regla,
                         confianza,
-                        tamano: e.real_size,
-                        huecos: 1,
+                        size: e.real_size,
+                        gaps: 1,
                         runs: vec![(0, e.real_size, "pending", None)],
-                        razon: "registro residente con sectores pendientes: el valor $DATA no es recuperable todavía".into(),
+                        reason: "registro residente con sectores pendientes: el valor $DATA no es recuperable todavía".into(),
                         ..Default::default()
                     });
                 }
             }
             continue;
         }
-        let tamano = if e.real_size > 0 { e.real_size } else { ov.total.saturating_mul(512) };
+        let size = if e.real_size > 0 { e.real_size } else { ov.total.saturating_mul(512) };
         let segs: Vec<Seg> = ov
             .runs
             .iter()
@@ -301,15 +301,15 @@ fn extract_guided(
                 }
             })
             .collect();
-        let (bytes, runs) = materialize(src, &mapa, &segs, tamano)?;
+        let (bytes, runs) = materialize(src, &mapa, &segs, size)?;
         write_atomic(&cand, &bytes)?;
         let nh = runs.iter().filter(|(_, _, k, _)| *k != "good").count();
-        huecos += nh;
+        gaps += nh;
         extraidos += 1;
         if ov.state == "completo" {
             completos += 1;
         }
-        let razon = if ov.state == "parcial" {
+        let reason = if ov.state == "parcial" {
             format!("{} sectores pendientes y {} agotados de {} en el runlist", ov.pending, ov.exhausted, ov.total)
         } else {
             String::new()
@@ -317,18 +317,18 @@ fn extract_guided(
         objs.push(ObjRecord {
             id,
             rel,
-            estado: ov.state,
+            status: ov.state,
             origen: e.source,
             regla,
             confianza,
-            tamano,
-            huecos: nh,
+            size,
+            gaps: nh,
             runs,
-            razon,
+            reason,
             ..Default::default()
         });
     }
-    println_safe!("{}", textos::tf("rec_inv_ntfs", &[&(w.entries.len()), &(dirs), &(extraidos), &(completos), &(huecos), &(pospuestos)]));
+    println_safe!("{}", textos::tf("rec_inv_ntfs", &[&(w.entries.len()), &(dirs), &(extraidos), &(completos), &(gaps), &(pospuestos)]));
     if w.truncated {
         eprintln_safe!("{}", textos::tf("rec_truncated", &[&(w.entries.len())]));
     }
@@ -353,9 +353,9 @@ fn materialize(
     src: &mut dyn SectorSource,
     mapa: &SortedMap,
     segs: &[Seg],
-    tamano: u64,
+    size: u64,
 ) -> Result<(Vec<u8>, Vec<ByteRun>), String> {
-    let mut bytes = vec![0u8; tamano as usize];
+    let mut bytes = vec![0u8; size as usize];
     let mut runs: Vec<ByteRun> = Vec::new();
     let mut off = 0u64;
     for seg in segs {
@@ -364,22 +364,22 @@ fn materialize(
                 // hueco sparse del propio runlist: ceros conocidos, verdad
                 // de contenido; no hay nada que rescatar ni posición real.
                 let blen = len.saturating_mul(512);
-                if off < tamano {
-                    push_run(&mut runs, off, blen.min(tamano - off), "good", None);
+                if off < size {
+                    push_run(&mut runs, off, blen.min(size - off), "good", None);
                 }
                 off = off.saturating_add(blen);
             }
             Seg::Phys { start, len } => {
                 for (cstart, clen, kind) in mapa.classify(start, len) {
                     let blen = clen.saturating_mul(512);
-                    if off < tamano {
-                        push_run(&mut runs, off, blen.min(tamano - off), kind, Some(cstart));
+                    if off < size {
+                        push_run(&mut runs, off, blen.min(size - off), kind, Some(cstart));
                         if kind == "good" {
-                            let need = (tamano - off).min(blen).div_ceil(512);
+                            let need = (size - off).min(blen).div_ceil(512);
                             let mut buf = vec![0u8; (need as usize) * 512];
                             src.read_chunk(cstart, need as usize, &mut buf)
                                 .map_err(|er| textos::tf("rec_sector_read", &[&(cstart), &(er)]))?;
-                            let take = ((tamano - off).min(blen)) as usize;
+                            let take = ((size - off).min(blen)) as usize;
                             bytes[off as usize..off as usize + take].copy_from_slice(&buf[..take]);
                         }
                     }
@@ -388,9 +388,9 @@ fn materialize(
             }
         }
     }
-    if off < tamano {
+    if off < size {
         // la metadata promete más bytes de los que los runs cubren
-        push_run(&mut runs, off, tamano - off, "pending", None);
+        push_run(&mut runs, off, size - off, "pending", None);
     }
     Ok((bytes, runs))
 }
@@ -412,7 +412,7 @@ fn extract_fat(
     let mut extraidos = 0usize;
     let mut completos = 0usize;
     let mut pospuestos = 0usize;
-    let mut huecos = 0usize;
+    let mut gaps = 0usize;
     let mut aborted = false;
     let mapa = SortedMap::new(map);
     for (i, e) in w.entries.iter().enumerate() {
@@ -448,14 +448,14 @@ fn extract_fat(
                 objs.push(ObjRecord {
                     id,
                     rel,
-                    estado: "sin runs",
+                    status: "sin runs",
                     origen: "fat",
                     regla: "fat",
                     confianza,
-                    tamano: e.size,
-                    huecos: 1,
+                    size: e.size,
+                    gaps: 1,
                     runs: vec![(0, e.size, "pending", None)],
-                    razon: format!("la entrada FAT promete {} B sin clústeres asignados", e.size),
+                    reason: format!("la entrada FAT promete {} B sin clústeres asignados", e.size),
                     ..Default::default()
                 });
             }
@@ -465,13 +465,13 @@ fn extract_fat(
         let (bytes, runs) = materialize(src, &mapa, &segs, e.size)?;
         write_atomic(&cand, &bytes)?;
         let nh = runs.iter().filter(|(_, _, k, _)| *k != "good").count();
-        huecos += nh;
+        gaps += nh;
         extraidos += 1;
-        let estado = if nh == 0 && !e.chain_broken { "completo" } else { "parcial" };
-        if estado == "completo" {
+        let status = if nh == 0 && !e.chain_broken { "completo" } else { "parcial" };
+        if status == "completo" {
             completos += 1;
         }
-        let razon = if estado == "completo" {
+        let reason = if status == "completo" {
             String::new()
         } else {
             let mal: u64 = runs
@@ -498,18 +498,18 @@ fn extract_fat(
         objs.push(ObjRecord {
             id,
             rel,
-            estado,
+            status,
             origen: "fat",
             regla: "fat",
             confianza,
-            tamano: e.size,
-            huecos: nh,
+            size: e.size,
+            gaps: nh,
             runs,
-            razon,
+            reason,
             ..Default::default()
         });
     }
-    println_safe!("{}", textos::tf("rec_inv_fat32", &[&(w.entries.len()), &(dirs), &(extraidos), &(completos), &(huecos), &(pospuestos), &(w.chain_warnings)]));
+    println_safe!("{}", textos::tf("rec_inv_fat32", &[&(w.entries.len()), &(dirs), &(extraidos), &(completos), &(gaps), &(pospuestos), &(w.chain_warnings)]));
     if w.truncated {
         eprintln_safe!("{}", textos::tf("rec_truncated", &[&(w.entries.len())]));
     }
@@ -527,8 +527,8 @@ fn extract_resident(
     rel: &str,
     objs: &mut Vec<ObjRecord>,
 ) -> bool {
-    let tamano = if e.real_size > 0 { e.real_size } else { 0 };
-    if tamano == 0 || ov.state != "completo" {
+    let size = if e.real_size > 0 { e.real_size } else { 0 };
+    if size == 0 || ov.state != "completo" {
         return false; // residente herido: pendiente hasta poder leer el registro sano
     }
     let mut raw = vec![0u8; (e.sectors as usize) * 512];
@@ -543,24 +543,24 @@ fn extract_resident(
     if valor.is_empty() {
         return false;
     }
-    valor.resize(tamano as usize, 0); // promesa de la metadata cumplida
+    valor.resize(size as usize, 0); // promesa de la metadata cumplida
     if write_atomic(cand, &valor).is_err() {
         return false;
     }
-    let runs = vec![(0u64, tamano, "good", Some(e.sector_start))];
+    let runs = vec![(0u64, size, "good", Some(e.sector_start))];
     let id = stable_id("residente", &rel.to_lowercase(), e.sector_start);
     let confianza = if e.source == "primario" { "alta" } else { "media" };
     objs.push(ObjRecord {
         id,
         rel: rel.to_string(),
-        estado: "completo",
+        status: "completo",
         origen: e.source,
         regla: "residente",
         confianza,
-        tamano,
-        huecos: 0,
+        size,
+        gaps: 0,
         runs,
-        razon: String::new(),
+        reason: String::new(),
         ..Default::default()
     });
     true
@@ -737,7 +737,7 @@ fn extract_carved(
         }
         let head = &bytes[..(obj.len.min(65536)) as usize];
         let hint = namer::probe(head, sig);
-        let (regla, mut rel, dueo, confianza, mut razon) = if let Some((_, oi)) = best {
+        let (regla, mut rel, owner, confianza, mut reason) = if let Some((_, oi)) = best {
             let (dir, stem) = split_name(&objs[oi].rel);
             let oid = objs[oi].id.clone();
             (
@@ -776,8 +776,8 @@ fn extract_carved(
             rel = con_sufijo;
         }
         let nh = runs.iter().filter(|(_, _, k, _)| *k != "good").count();
-        let estado = if obj.closed == "pie" && nh == 0 { "completo" } else { "parcial" };
-        if estado == "parcial" {
+        let status = if obj.closed == "pie" && nh == 0 { "completo" } else { "parcial" };
+        if status == "parcial" {
             let mal: u64 = runs
                 .iter()
                 .filter(|(_, _, k, _)| *k != "good")
@@ -788,7 +788,7 @@ fn extract_carved(
                 "hit" => "acortado por la siguiente firma anunciada",
                 _ => "tope de tamaño o de alcance",
             };
-            razon.push_str(&format!(
+            reason.push_str(&format!(
                 "{}; {} sectores pendientes o agotados de {} tallados",
                 cierre,
                 mal,
@@ -805,25 +805,25 @@ fn extract_carved(
         }
         write_atomic(&cand, &bytes)?;
         if let Some((_, oi)) = best {
-            objs[oi].toca.push(id.clone());
+            objs[oi].touched.push(id.clone());
         }
         objs.push(ObjRecord {
             id,
             rel,
-            estado,
+            status,
             origen: "tallado",
             regla,
             confianza,
-            tamano: obj.len,
-            huecos: nh,
+            size: obj.len,
+            gaps: nh,
             runs,
-            razon,
-            dueo,
-            toca: Vec::new(),
-            firma: sig.name.clone(),
+            reason,
+            owner,
+            touched: Vec::new(),
+            fingerprint: sig.name.clone(),
         });
         ok += 1;
-        if estado == "completo" {
+        if status == "completo" {
             completos += 1;
         }
     }
@@ -849,7 +849,7 @@ impl SortedMap {
     /// (`Scraped`) es hueco sin esperanza de rescate. Devuelve tramos
     /// físicos ordenados (sectores), fusionando vecinos del mismo estado.
     fn classify(&self, start: u64, len: u64) -> Vec<(u64, u64, &'static str)> {
-        fn push_tramo(v: &mut Vec<(u64, u64, &'static str)>, s: u64, l: u64, k: &'static str) {
+        fn push_span(v: &mut Vec<(u64, u64, &'static str)>, s: u64, l: u64, k: &'static str) {
             if l == 0 {
                 return;
             }
@@ -871,7 +871,7 @@ impl SortedMap {
         while i < self.ents.len() && self.ents[i].start < end {
             let en = self.ents[i];
             if en.start > cur {
-                push_tramo(&mut out, cur, en.start - cur, "pending");
+                push_span(&mut out, cur, en.start - cur, "pending");
                 cur = en.start;
             }
             let s = cur.max(en.start);
@@ -882,13 +882,13 @@ impl SortedMap {
                     MapStatus::Scraped => "hole",
                     MapStatus::Failed => "pending",
                 };
-                push_tramo(&mut out, s, e2 - s, kind);
+                push_span(&mut out, s, e2 - s, kind);
                 cur = e2;
             }
             i += 1;
         }
         if cur < end {
-            push_tramo(&mut out, cur, end - cur, "pending");
+            push_span(&mut out, cur, end - cur, "pending");
         }
         out
     }
@@ -943,20 +943,20 @@ fn stable_id(rule: &str, owner: &str, anchor: u64) -> String {
 struct ObjRecord {
     id: String,
     rel: String,
-    estado: &'static str,
+    status: &'static str,
     origen: &'static str,
     regla: &'static str,
     confianza: &'static str,
-    tamano: u64,
-    huecos: usize,
+    size: u64,
+    gaps: usize,
     runs: Vec<ByteRun>,
-    razon: String,
+    reason: String,
     /// Tallados: id del objeto guiado dueño de la zona (vacío si huérfano).
-    dueo: String,
+    owner: String,
     /// Dueños: ids de tallados que les tocan (`tambien_toca` del plan).
-    toca: Vec<String>,
+    touched: Vec<String>,
     /// Nombre de la firma que produjo un tallado.
-    firma: String,
+    fingerprint: String,
 }
 
 /// Una línea del manifiesto JSONL (RF-10). El estado HUERFANO queda
@@ -968,29 +968,29 @@ fn manifest_line(o: &ObjRecord) -> String {
         .map(|(off, len, k, _)| format!("{{\"off\":{off},\"len\":{len},\"kind\":\"{k}\"}}"))
         .collect::<Vec<_>>()
         .join(",");
-    let rz = if o.razon.is_empty() {
+    let rz = if o.reason.is_empty() {
         String::new()
     } else {
-        format!(",\"razon\":\"{}\"", crate::fsops::json_escape(&o.razon))
+        format!(",\"razon\":\"{}\"", crate::fsops::json_escape(&o.reason))
     };
     // campos de tallado: dueño, toca (dueño) y firma; vacíos ⇒ omitidos
     let mut extra = String::new();
-    if !o.dueo.is_empty() {
-        extra.push_str(&format!(",\"dueo\":\"{}\"", o.dueo));
+    if !o.owner.is_empty() {
+        extra.push_str(&format!(",\"dueo\":\"{}\"", o.owner));
     }
-    if !o.toca.is_empty() {
-        let list = o.toca.iter().map(|t| format!("\"{t}\"")).collect::<Vec<_>>().join(",");
+    if !o.touched.is_empty() {
+        let list = o.touched.iter().map(|t| format!("\"{t}\"")).collect::<Vec<_>>().join(",");
         extra.push_str(&format!(",\"tambien_toca\":[{list}]"));
     }
-    if !o.firma.is_empty() {
-        extra.push_str(&format!(",\"firma\":\"{}\"", o.firma));
+    if !o.fingerprint.is_empty() {
+        extra.push_str(&format!(",\"firma\":\"{}\"", o.fingerprint));
     }
     let esc = crate::fsops::json_escape(&o.rel);
     format!(
         "{{\"id\":\"{}\",\"ruta\":\"{esc}\",\"estado\":\"{}\",\"origen\":\"{}\",\
          \"regla\":\"{}\",\"confianza\":\"{}\",\"dono\":\"{esc}\",\"tamano\":{},\
          \"huecos\":{},\"byte_runs\":[{br}]{rz}{extra}}}",
-        o.id, o.estado, o.origen, o.regla, o.confianza, o.tamano, o.huecos
+        o.id, o.status, o.origen, o.regla, o.confianza, o.size, o.gaps
     )
 }
 
@@ -1008,9 +1008,9 @@ fn dfxml_recover(img_label: &str, objs: &[ObjRecord]) -> String {
     for o in objs {
         out.push_str("  <fileobject>\n");
         out.push_str(&format!("    <filename>{}</filename>\n", esc(&o.rel)));
-        out.push_str(&format!("    <filesize>{}</filesize>\n", o.tamano));
+        out.push_str(&format!("    <filesize>{}</filesize>\n", o.size));
         out.push_str(&format!("    <id>{}</id>\n", o.id));
-        out.push_str(&format!("    <estado>{}</estado>\n", o.estado));
+        out.push_str(&format!("    <estado>{}</estado>\n", o.status));
         out.push_str(&format!("    <regla>{}</regla>\n", o.regla));
         out.push_str(&format!("    <origen>{}</origen>\n", o.origen));
         out.push_str("    <byte_runs>\n");
@@ -1910,10 +1910,10 @@ mod tests {
         extract_carved(&mut mem, &mapa_malo, &plan, &mut objs, &out, &|| false).unwrap();
         assert_eq!(objs.len(), 1);
         let o = &objs[0];
-        assert_eq!(o.estado, "parcial");
-        assert_eq!(o.huecos, 1);
-        assert!(o.razon.contains("cerrado por pie"));
-        assert!(o.razon.contains("pendientes o agotados"));
+        assert_eq!(o.status, "parcial");
+        assert_eq!(o.gaps, 1);
+        assert!(o.reason.contains("cerrado por pie"));
+        assert!(o.reason.contains("pendientes o agotados"));
         let file = std::fs::read(out.join(&o.rel)).unwrap();
         assert_eq!(file.len(), 5934 - 5120);
         assert_eq!(&file[..3], &[0xFF, 0xD8, 0xFF]);
@@ -1942,12 +1942,12 @@ mod tests {
             vec![ObjRecord {
                 id: "g0000000000".into(),
                 rel: "docs/NOTAS.TXT".into(),
-                estado: "completo",
+                status: "completo",
                 origen: "guiada",
                 regla: "guiada",
                 confianza: "alta",
-                tamano: 1024,
-                huecos: 0,
+                size: 1024,
+                gaps: 0,
                 runs: vec![(0, 1024, "good", Some(5))],
                 ..Default::default()
             }]
@@ -1960,7 +1960,7 @@ mod tests {
             extract_carved(&mut mem, &mapa, &plan, &mut objs, &out, &|| false).unwrap();
             let tallados: Vec<(String, String, &'static str)> = objs[1..]
                 .iter()
-                .map(|o| (o.id.clone(), o.rel.clone(), o.estado))
+                .map(|o| (o.id.clone(), o.rel.clone(), o.status))
                 .collect();
             // la colisión de nombres toma sufijo determinista por sector
             assert!(out.join("_tallados/docs/NOTAS.jpg").is_file());
