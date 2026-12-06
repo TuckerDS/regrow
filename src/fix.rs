@@ -203,6 +203,14 @@ pub(crate) struct SectorWrite {
     bytes: Vec<u8>,
     kind: WriteKind,
     origin: OriginRef,
+    /// Hash del contenido actual en ese mismo span: lo que el respaldo guarda
+    /// y lo que el manifiesto registra como `anterior` (T9/T12).
+    current_hash: u32,
+}
+
+/// Hash del contenido actual sobre el span que se va a sobrescribir.
+fn current_hash_of(current: &[u8], span: usize) -> u32 {
+    crc32(&current[..span.min(current.len())])
 }
 
 /// Clase de la escritura; se corresponde con el `tipo` del manifiesto (T9).
@@ -298,6 +306,7 @@ fn plan_side(
             bytes: counterpart.entries.clone(),
             kind: WriteKind::Array,
             origin,
+            current_hash: current_hash_of(&copy.entries, counterpart.entries.len()),
         });
     }
 
@@ -327,7 +336,13 @@ fn plan_side(
         let hdr_size = u32::from_le_bytes(hdr[12..16].try_into().unwrap()).clamp(92, 512) as usize;
         let hdr_crc = crc32(&hdr[..hdr_size]);
         put_u32(&mut hdr, 16, hdr_crc);
-        out.push(SectorWrite { lba: dest_header_lba, bytes: hdr, kind: WriteKind::Header, origin });
+        out.push(SectorWrite {
+            lba: dest_header_lba,
+            bytes: hdr.clone(),
+            kind: WriteKind::Header,
+            origin,
+            current_hash: current_hash_of(&copy.header, hdr.len()),
+        });
     }
     Ok(out)
 }
@@ -360,7 +375,16 @@ fn plan_gpt(
                 mbr[446 + 4] = 0xEE; // entrada 0: protector GPT
                 put_u32(&mut mbr, 446 + 8, 1);
                 put_u32(&mut mbr, 446 + 12, (total - 1) as u32);
-                plan.insert(0, SectorWrite { lba: 0, bytes: mbr, kind: WriteKind::Mbr, origin: OriginRef::HealthyGeometry });
+                plan.insert(
+                    0,
+                    SectorWrite {
+                        lba: 0,
+                        bytes: mbr.clone(),
+                        kind: WriteKind::Mbr,
+                        origin: OriginRef::HealthyGeometry,
+                        current_hash: current_hash_of(bytes0, mbr.len()),
+                    },
+                );
             }
         }
     }
@@ -517,12 +541,97 @@ fn plan_boot_fix(
     // arranque es la copia digna de fe: el respaldo es por definición su copia.
     let backup_needs = !v.backup.healthy() || (v.differ && !primary_needs);
     if primary_needs {
-        plan.push(SectorWrite { lba: geom.base, bytes: source.clone(), kind: WriteKind::BootPrimary, origin });
+        plan.push(SectorWrite {
+            lba: geom.base,
+            bytes: source.clone(),
+            kind: WriteKind::BootPrimary,
+            origin,
+            current_hash: current_hash_of(&v.primary.bytes, source.len()),
+        });
     }
     if backup_needs {
-        plan.push(SectorWrite { lba: backup_lba, bytes: source.clone(), kind: WriteKind::BootBackup, origin });
+        plan.push(SectorWrite {
+            lba: backup_lba,
+            bytes: source.clone(),
+            kind: WriteKind::BootBackup,
+            origin,
+            current_hash: current_hash_of(&v.backup.bytes, source.len()),
+        });
     }
     Ok(plan)
+}
+
+// ---- Vista previa (T7, RF-5) ----------------------------------------------
+
+/// Etiqueta de la clase de escritura, dicha por el catálogo: ni una cadena
+/// cocida en el código (NFR-2).
+#[allow(dead_code)] // consumida por render_preview, que run_fix usará en C4
+fn kind_label(k: WriteKind) -> String {
+    catalog::t(match k {
+        WriteKind::Header => "fix_kind_header",
+        WriteKind::Array => "fix_kind_array",
+        WriteKind::Mbr => "fix_kind_mbr",
+        WriteKind::BootPrimary => "fix_kind_boot_primary",
+        WriteKind::BootBackup => "fix_kind_boot_backup",
+    })
+}
+
+/// Etiqueta del origen del contenido propuesto — la prueba de que regrow copia
+/// de una contraparte verificada y no inventa.
+#[allow(dead_code)] // consumida por render_preview, que run_fix usará en C4
+fn origin_label(o: OriginRef) -> String {
+    catalog::t(match o {
+        OriginRef::PrimaryCopy => "fix_origin_primary",
+        OriginRef::BackupCopy => "fix_origin_backup",
+        OriginRef::HealthyGeometry => "fix_origin_geometry",
+    })
+}
+
+fn hash_hex(v: u32) -> String {
+    format!("{v:08x}")
+}
+
+/// Vista previa sector a sector (RF-5): una línea por escritura proyectada con
+/// su span, su clase, su origen y los hashes actual→propuesto; más una
+/// anotación por cada tramo de sectores que el mapa del rescate declara no
+/// buenos («la reparación escribirá bytes reconstruidos sobre un original
+/// declarado ilegible»). Función pura y determinista: mismo plan ⇒ mismas
+/// líneas. `map_state` devuelve el carácter del mapa para un sector — `None`
+/// cuando no hay `--map` — y vive desacoplado de `MapFile` para que el ensayo
+/// se pueda probar sin dominio alguno.
+#[allow(dead_code)] // consumido por run_fix en C4
+fn render_preview(plan: &[SectorWrite], sector_size: usize, map_state: &dyn Fn(u64) -> Option<char>) -> Vec<String> {
+    let mut out = vec![catalog::tf("fix_preview_header", &[&plan.len()])];
+    let ss = sector_size.max(1);
+    for w in plan {
+        out.push(catalog::tf(
+            "fix_preview_row",
+            &[
+                &w.lba,
+                &kind_label(w.kind),
+                &origin_label(w.origin),
+                &hash_hex(w.current_hash),
+                &hash_hex(crc32(&w.bytes)),
+            ],
+        ));
+        let secs = (w.bytes.len().div_ceil(ss)) as u64;
+        let end = w.lba + secs;
+        let mut at = w.lba;
+        while at < end {
+            match map_state(at) {
+                Some(c) if c != '+' => {
+                    let mut run = at + 1;
+                    while run < end && map_state(run) == Some(c) {
+                        run += 1;
+                    }
+                    out.push(catalog::tf("fix_preview_map_note", &[&at, &(run - 1), &c]));
+                    at = run;
+                }
+                _ => at += 1,
+            }
+        }
+    }
+    out
 }
 
 /// C0 (T1): el pedido válido se acepta y refus honesto — el dictamen, el plan
@@ -936,5 +1045,112 @@ mod tests {
         corromper(&mut disk, (FAT_BASE as usize + 6) * SS + 13);
         let r = plan_boot_fix(BootFixKind::Fat32, &sector(&disk, FAT_BASE), &sector(&disk, FAT_BASE + 6), &geom_fat());
         assert!(matches!(r, Err(PlanRefusal::NoBootCounterpart)));
+    }
+
+    // ---- vista previa (T7, RF-5) ------------------------------------------
+
+    fn sin_mapa(_: u64) -> Option<char> {
+        None
+    }
+
+    #[test]
+    fn render_preview_lista_cada_escritura_con_origen_y_hashes() {
+        let mut disk = disco_gpt_ntfs_fat();
+        corromper(&mut disk, SS + 24); // header primario podrido
+        let plan = plan_del(&disk, false).unwrap();
+        let lineas = render_preview(&plan, SS, &sin_mapa);
+        assert_eq!(lineas.len(), 2, "cabecera + una escritura proyectada: {lineas:?}");
+        assert!(lineas[0].contains("planned writes: 1"), "cabecera contadora: {:?}", lineas[0]);
+        let fila = &lineas[1];
+        assert!(fila.contains("sector 1"), "el sector exacto: {fila}");
+        assert!(fila.contains("GPT header"), "la clase de escritura: {fila}");
+        assert!(fila.contains("healthy backup copy"), "el origen declarado: {fila}");
+        let anterior = format!("{:08x}", crc32(&disk[SS..2 * SS]));
+        let propuesto = format!("{:08x}", crc32(&plan[0].bytes));
+        let n = DISK_SECTORS as usize;
+        assert!(fila.contains(&anterior) && fila.contains(&propuesto), "hashes actual->propuesto: {fila}");
+        assert_ne!(anterior, propuesto, "lo podrido y lo propuesto no pueden coincidir");
+        assert_ne!(propuesto, format!("{:08x}", crc32(&disk[(n - 1) * SS..n * SS])), "el header propuesto es la reconstrucción para ESTE lado, no un pegado literal del backup");
+    }
+
+    #[test]
+    fn render_preview_es_determinista_para_el_mismo_plan() {
+        let mut disk = disco_gpt_ntfs_fat();
+        corromper(&mut disk, 2 * SS + 32);
+        let a = render_preview(&plan_del(&disk, false).unwrap(), SS, &sin_mapa);
+        let b = render_preview(&plan_del(&disk, false).unwrap(), SS, &sin_mapa);
+        assert_eq!(a, b, "mismo plan, mismas líneas: {a:?} vs {b:?}");
+    }
+
+    #[test]
+    fn render_preview_anota_lo_ilegible_y_no_lo_bueno() {
+        let mut disk = disco_gpt_ntfs_fat();
+        corromper(&mut disk, SS + 24);
+        let plan = plan_del(&disk, false).unwrap();
+        let bueno = |lba: u64| Some(if lba == 1 { '+' } else { '-' });
+        assert_eq!(render_preview(&plan, SS, &bueno).len(), 2, "sector bueno: sin anotación");
+        let ilegible = |_l: u64| Some('?');
+        let anotado = render_preview(&plan, SS, &ilegible);
+        assert_eq!(anotado.len(), 3, "una anotación por el sector declarado ilegible: {anotado:?}");
+        assert!(anotado[2].contains("«?»") && anotado[2].contains("sectors 1..1"), "{:?}", anotado[2]);
+        assert_eq!(render_preview(&plan, SS, &sin_mapa).len(), 2, "sin --map: cero anotaciones");
+    }
+
+    #[test]
+    fn render_preview_anota_el_span_entero_de_un_array() {
+        let mut disk = disco_gpt_ntfs_fat();
+        corromper(&mut disk, 2 * SS + 32);
+        let plan = plan_del(&disk, false).unwrap(); // array primario: 32 sectores desde 2
+        let pendiente = |l: u64| Some(if l < 34 { '-' } else { '+' });
+        let lineas = render_preview(&plan, SS, &pendiente);
+        assert_eq!(lineas.len(), 3, "un solo tramo anotado: {lineas:?}");
+        assert!(lineas[2].contains("sectors 2..33"), "el span completo del array: {:?}", lineas[2]);
+        // tramos partidos por leyenda: `?` agotado y `-` pendiente se declaran aparte
+        let mixto = |l: u64| Some(if l < 10 { '?' } else if l < 20 { '+' } else { '-' });
+        let mix = render_preview(&plan, SS, &mixto);
+        assert_eq!(mix.len(), 4, "dos tramos anotados: {mix:?}");
+        assert!(mix[2].contains("sectors 2..9") && mix[3].contains("sectors 20..33"), "{mix:?}");
+    }
+
+    /// Los marcadores {0}..{n} de una fila, ordenados: la gramática no cambia
+    /// de idioma.
+    fn marcadores(s: &str) -> Vec<String> {
+        let mut v: Vec<String> = s
+            .match_indices('{')
+            .map(|(i, _)| s[i + 1..].split('}').next().unwrap_or_default().to_string())
+            .collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn las_filas_de_la_vista_preview_tienen_golden_bilingue() {
+        use crate::catalog::Lang;
+        const FILAS: [(&str, &str, &str); 11] = [
+            ("fix_preview_header",
+             "planned writes: {0} — projection only, nothing has been written yet",
+             "escrituras proyectadas: {0} — solo proyección, todavía no se ha escrito nada"),
+            ("fix_preview_row",
+             "  sector {0}  {1}  from {2}  {3} -> {4}",
+             "  sector {0}  {1}  desde {2}  {3} -> {4}"),
+            ("fix_preview_map_note",
+             "  note: the map marks sectors {0}..{1} as «{2}»: the repair writes rebuilt bytes over originals declared unreadable there",
+             "  nota: el mapa marca los sectores {0}..{1} como «{2}»: la reparación escribirá bytes reconstruidos sobre originales declarados ilegibles ahí"),
+            ("fix_kind_header", "GPT header", "cabecera GPT"),
+            ("fix_kind_array", "GPT entry array", "array de entradas GPT"),
+            ("fix_kind_mbr", "protective MBR", "MBR protector"),
+            ("fix_kind_boot_primary", "boot sector", "sector de arranque"),
+            ("fix_kind_boot_backup", "boot backup sector", "respaldo del sector de arranque"),
+            ("fix_origin_primary", "healthy primary copy", "copia primaria sana"),
+            ("fix_origin_backup", "healthy backup copy", "copia backup sana"),
+            ("fix_origin_geometry", "geometry of a healthy copy", "geometría de una copia sana"),
+        ];
+        for (k, en, es) in FILAS {
+            assert_eq!(catalog::text_for(Lang::En, k).as_ref(), en, "golden inglés de {k}");
+            assert_eq!(catalog::text_for(Lang::Es, k).as_ref(), es, "golden español de {k}");
+        }
+        for (k, en, es) in FILAS {
+            assert_eq!(marcadores(en), marcadores(es), "la gramática de {k} es la misma en ambos idiomas");
+        }
     }
 }
