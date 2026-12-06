@@ -180,6 +180,7 @@ fn el_verbo_fix_describe_en_el_idioma_detectado() {
     assert!(t_en.contains("usage: regrow fix"), "sin LANG: describe en inglés: {t_en}");
     assert!(t_en.contains("fix gpt") && t_en.contains("bootsector"), "describe ambos objetivos");
     assert!(t_en.contains("--dry-run") && t_en.contains("--backup"), "describe las banderas que existen");
+    assert!(t_en.contains("--restore-from"), "el retroceso existe y se describe: {t_en}");
     assert_eq!(en.status.code(), Some(2));
 
     let es = regrow(&dir, &["fix"], Some("es_MX.UTF-8"));
@@ -204,6 +205,26 @@ fn el_verbo_fix_describe_en_el_idioma_detectado() {
     assert_eq!(neg_es.status.code(), Some(1));
     assert!(texto(&neg_es).contains("partición"), "diagnóstico en español con locale es");
 
+    fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn el_retroceso_se_declara_en_el_idioma_activo() {
+    // T12: el retroceso existe y sus refus se dicen en el idioma activo.
+    let dir = dir_de("fix_retro");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("disco.raw"), vec![0u8; 4096]).unwrap();
+
+    let en = regrow(&dir, &["fix", "gpt", "disco.raw", "--restore-from", "no-existe.manifiesto", "--yes"], None);
+    assert_eq!(en.status.code(), Some(1), "manifiesto inexistente: refus: {:?}", texto(&en));
+    assert!(texto(&en).contains("restore manifest"), "el refus en inglés habla del retroceso: {}", texto(&en));
+
+    let es = regrow(&dir, &["fix", "gpt", "disco.raw", "--restore-from", "no-existe.manifiesto", "--yes"], Some("es_MX.UTF-8"));
+    assert_eq!(es.status.code(), Some(1));
+    assert!(texto(&es).contains("retroceso"), "el refus en español: {}", texto(&es));
+
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 1, "el refus no crea artefactos");
     fs::remove_dir_all(&dir).ok();
 }
 

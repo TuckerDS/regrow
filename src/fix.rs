@@ -2,9 +2,10 @@
 //! desde sus contrapartes sanas. El flujo de `run_fix` es: abrir dominio (con
 //! puerta de montaje) → localizar y dictaminar contrapartes → plan → puerta de
 //! caché → vista previa → ensayo (`--dry-run`) → palabra REPARAR → respaldo
-//! sector a sector → escrituras con flush → manifiesto JSONL. La revalidación
-//! con relectura y el retroceso `--restore-from` llegan en T12; las acciones
-//! de menú en T13. Ninguna escritura ocurre fuera del plan proyectado, y
+//! sector a sector → escrituras con flush → manifiesto JSONL → revalidación
+//! con relectura y re-dictamen. El retroceso `--restore-from` rearma el mismo
+//! flujo desde los registros de ese manifiesto (`tipo=retroceso`). Las acciones
+//! de menú llegan en T13. Ninguna escritura ocurre fuera del plan proyectado, y
 //! ninguna sin respaldo previo.
 
 use std::io::Write;
@@ -30,8 +31,9 @@ enum Target {
 }
 
 /// Pedido de reparación parseado. El dominio es exactamente uno (imagen,
-/// --raw o --dev). `--restore-from` no se acepta todavía: llega con su
-/// consumidor en T12, y la interfaz jamás describe lo que no existe.
+/// --raw o --dev). `--restore-from` rearma el mismo flujo sobre los registros
+/// de un manifiesto previo (T12): misma proyección, misma palabra, manifiesto
+/// propio con `tipo=retroceso`.
 struct FixArgs {
     target: Target,
     image: Option<String>,
@@ -50,6 +52,8 @@ struct FixArgs {
     sync: Option<SyncLevel>,
     /// Reemplaza teclear la palabra; no salta el resto del flujo (D2).
     yes: bool,
+    /// Retroceso (T12): revertir una reparación previa desde su manifiesto.
+    restore_from: Option<PathBuf>,
 }
 
 pub(crate) fn cli_fix(args: &[String]) -> ExitCode {
@@ -88,6 +92,7 @@ fn parse_fix_args(target: Target, rest: &[String]) -> Result<FixArgs, String> {
         map: None,
         sync: None,
         yes: false,
+        restore_from: None,
     };
     let mut i = 0usize;
     while i < rest.len() {
@@ -118,6 +123,7 @@ fn parse_fix_args(target: Target, rest: &[String]) -> Result<FixArgs, String> {
             "--backup" => a.backup_dir = Some(PathBuf::from(next("--backup")?)),
             "--backup-file" => a.backup_file = Some(PathBuf::from(next("--backup-file")?)),
             "--map" => a.map = Some(PathBuf::from(next("--map")?)),
+            "--restore-from" => a.restore_from = Some(PathBuf::from(next("--restore-from")?)),
             "--sync" => {
                 let raw = next("--sync")?;
                 a.sync = Some(
@@ -170,7 +176,6 @@ fn parse_fix_args(target: Target, rest: &[String]) -> Result<FixArgs, String> {
 /// Veredicto de una copia GPT: presente (firma `EFI PART`) y salud de cada
 /// CRC por separado. Un header podrido no invalida el array: son hechos
 /// independientes, cada uno con su CRC propio.
-#[allow(dead_code)] // consumido por run_fix en C4 (plan 008)
 #[derive(Debug)]
 pub(crate) struct CopyVerdict {
     present: bool,
@@ -182,7 +187,6 @@ pub(crate) struct CopyVerdict {
     entries: Vec<u8>,
 }
 
-#[allow(dead_code)] // consumido por plan_gpt en C1/C4
 impl CopyVerdict {
     fn healthy(&self) -> bool {
         self.present && self.header_crc_ok && self.entries_crc_ok
@@ -190,14 +194,12 @@ impl CopyVerdict {
 }
 
 /// Veredicto del par de copias GPT (RF-10: son dos estructuras independientes).
-#[allow(dead_code)] // consumido por plan_gpt en C1/C4
 #[derive(Debug)]
 pub(crate) struct GptVerdict {
     primary: CopyVerdict,
     backup: CopyVerdict,
 }
 
-#[allow(dead_code)] // consumido por run_fix en C4
 impl GptVerdict {
     /// Ninguna copia sirve de contraparte: no hay reparación posible (RF-1).
     fn no_healthy_copy(&self) -> bool {
@@ -205,7 +207,6 @@ impl GptVerdict {
     }
 }
 
-#[allow(dead_code)] // consumido por verdict_gpt, que run_fix usará en C4
 fn verdict_copy(header: &[u8], entries: &[u8]) -> CopyVerdict {
     match fsops::parse_gpt(header, entries) {
         Some(g) => CopyVerdict {
@@ -229,7 +230,6 @@ fn verdict_copy(header: &[u8], entries: &[u8]) -> CopyVerdict {
 
 /// Dictamen del GPT completo a partir de los bytes ya leídos de ambas copias.
 /// Función pura: sin reloj, sin dominio, sin efectos.
-#[allow(dead_code)] // consumido por run_fix en C4
 fn verdict_gpt(
     primary_header: &[u8],
     primary_entries: &[u8],
@@ -247,7 +247,6 @@ fn verdict_gpt(
 /// Una escritura proyectada: sector exacto, contenido exacto, clase y origen.
 /// Nada se ejecuta sin haber aparecido aquí (RF-2: ninguna escritura fuera de
 /// estos rangos; RF-5: todo visible en la vista previa).
-#[allow(dead_code)] // consumido por la ejecución (C4) y la vista previa (C3)
 #[derive(Debug)]
 pub(crate) struct SectorWrite {
     lba: u64,
@@ -265,7 +264,6 @@ fn current_hash_of(current: &[u8], span: usize) -> u32 {
 }
 
 /// Clase de la escritura; se corresponde con el `tipo` del manifiesto (T9).
-#[allow(dead_code)] // consumido por el manifiesto en C4
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum WriteKind {
     Header,
@@ -273,21 +271,23 @@ pub(crate) enum WriteKind {
     Mbr,
     BootPrimary,
     BootBackup,
+    /// Retroceso (T12): devolver el span a sus bytes «anterior» guardados.
+    Rollback,
 }
 
 /// De dónde sale el contenido propuesto: una copia sana contraria o la
 /// geometría de una copia sana. Ningún otro origen existe (sala limpia:
 /// regrow repara desde contrapartes verificadas, no inventa).
-#[allow(dead_code)] // consumido por la vista previa (C3) y el manifiesto (C4)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum OriginRef {
     PrimaryCopy,
     BackupCopy,
     HealthyGeometry,
+    /// El contenido sale del sidecar de respaldo por sector (retroceso, T12).
+    StoredBackup,
 }
 
 /// Por qué no hay plan: negativa diagnosticada (RF-1).
-#[allow(dead_code)] // consumido por run_fix en C4
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PlanRefusal {
     /// Ninguna copia pasa su CRC de header: no hay header del que reconstruir.
@@ -319,7 +319,6 @@ fn healthy_anchor(v: &GptVerdict) -> Option<&fsops::Gpt> {
 /// reparación independiente). Orden dentro del lado: array primero y header
 /// después — interrumpida entre los dos, el header viejo sigue apuntando a su
 /// propio array intacto en la contraparte sana (plan 008).
-#[allow(dead_code)] // consumido por plan_gpt, que run_fix usará en C4
 fn plan_side(
     copy: &CopyVerdict,
     counterpart: &CopyVerdict,
@@ -405,7 +404,6 @@ fn dest_header_lba_of(counterpart: &CopyVerdict, _is_primary: bool) -> u64 {
 
 /// Plan completo del GPT (y protective MBR solo bajo petición explícita, D4).
 /// Función pura: dictámenes dentro, `SectorWrite`s fuera; cero efectos.
-#[allow(dead_code)] // consumido por run_fix en C4
 fn plan_gpt(
     v: &GptVerdict,
     want_mbr: bool,
@@ -451,7 +449,6 @@ fn plan_gpt(
 
 /// Qué par de copias se dictamina: NTFS (arranque + último sector del
 /// volumen) o FAT32 (arranque + respaldo en el offset declarado, `+6`).
-#[allow(dead_code)] // consumido por run_fix en C4
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BootFixKind {
     Ntfs,
@@ -459,7 +456,6 @@ pub(crate) enum BootFixKind {
 }
 
 /// La partición dentro de la imagen: primer y último sector (inclusive).
-#[allow(dead_code)] // consumido por run_fix en C4
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct BootGeom {
     base: u64,
@@ -469,7 +465,6 @@ pub(crate) struct BootGeom {
 /// Veredicto de una copia del arranque: parsea su BPB y concuerda con la
 /// geometría de la partición. `differ` registra que las dos copias no son
 /// idénticas: es un hecho observado, jamás una suposición (RF-5 lo muestra).
-#[allow(dead_code)] // consumido por la vista previa (C3) y run_fix en C4
 #[derive(Debug)]
 pub(crate) struct SideVerdict {
     parses: bool,
@@ -477,7 +472,6 @@ pub(crate) struct SideVerdict {
     bytes: Vec<u8>,
 }
 
-#[allow(dead_code)] // consumido por plan_boot_fix
 impl SideVerdict {
     fn healthy(&self) -> bool {
         self.parses && self.consistent
@@ -485,10 +479,8 @@ impl SideVerdict {
 }
 
 /// Dictamen del par de arranque. Función pura sobre los bytes ya leídos.
-#[allow(dead_code)] // consumido por run_fix en C4
 #[derive(Debug)]
 pub(crate) struct BootVerdict {
-    kind: BootFixKind,
     geom: BootGeom,
     primary: SideVerdict,
     backup: SideVerdict,
@@ -518,7 +510,6 @@ fn side_consistent(kind: BootFixKind, geom: &BootGeom, bytes: &[u8]) -> bool {
     }
 }
 
-#[allow(dead_code)] // consumido por verdict_boot
 fn side_verdict(kind: BootFixKind, geom: &BootGeom, bytes: &[u8]) -> SideVerdict {
     SideVerdict {
         parses: match kind {
@@ -530,17 +521,15 @@ fn side_verdict(kind: BootFixKind, geom: &BootGeom, bytes: &[u8]) -> SideVerdict
     }
 }
 
-#[allow(dead_code)] // consumido por run_fix en C4
 fn verdict_boot(kind: BootFixKind, primary: &[u8], backup: &[u8], geom: BootGeom) -> BootVerdict {
     let primary = side_verdict(kind, &geom, primary);
     let backup = side_verdict(kind, &geom, backup);
     let differ = primary.bytes != backup.bytes;
-    BootVerdict { kind, geom, primary, backup, differ }
+    BootVerdict { geom, primary, backup, differ }
 }
 
 /// Sector donde vive el respaldo FAT32 según una copia sana: si el arranque
 /// está podrido lo dice el propio respaldo (donde efectivamente lo encontramos).
-#[allow(dead_code)] // consumido por plan_boot_fix
 fn fat32_backup_lba(v: &BootVerdict) -> Option<u64> {
     let offset = fsops::parse_fat32_bpb(&v.primary.bytes)
         .or_else(|| fsops::parse_fat32_bpb(&v.backup.bytes))
@@ -554,7 +543,6 @@ fn fat32_backup_lba(v: &BootVerdict) -> Option<u64> {
 /// Plan del par de arranque (RF-10: cada copia es una reparación independiente;
 /// RF-2: solo los dos sectores del par; RF-11: si ya son idénticos y sanos,
 /// cero escrituras). El FSInfo FAT32 no entra: no es una copia de nadie.
-#[allow(dead_code)] // consumido por run_fix en C4
 fn plan_boot_fix(
     kind: BootFixKind,
     primary: &[u8],
@@ -616,7 +604,6 @@ fn plan_boot_fix(
 
 /// Etiqueta de la clase de escritura, dicha por el catálogo: ni una cadena
 /// cocida en el código (NFR-2).
-#[allow(dead_code)] // consumida por render_preview, que run_fix usará en C4
 fn kind_label(k: WriteKind) -> String {
     catalog::t(match k {
         WriteKind::Header => "fix_kind_header",
@@ -624,17 +611,18 @@ fn kind_label(k: WriteKind) -> String {
         WriteKind::Mbr => "fix_kind_mbr",
         WriteKind::BootPrimary => "fix_kind_boot_primary",
         WriteKind::BootBackup => "fix_kind_boot_backup",
+        WriteKind::Rollback => "fix_kind_retroceso",
     })
 }
 
 /// Etiqueta del origen del contenido propuesto — la prueba de que regrow copia
 /// de una contraparte verificada y no inventa.
-#[allow(dead_code)] // consumida por render_preview, que run_fix usará en C4
 fn origin_label(o: OriginRef) -> String {
     catalog::t(match o {
         OriginRef::PrimaryCopy => "fix_origin_primary",
         OriginRef::BackupCopy => "fix_origin_backup",
         OriginRef::HealthyGeometry => "fix_origin_geometry",
+        OriginRef::StoredBackup => "fix_origin_stored",
     })
 }
 
@@ -650,7 +638,6 @@ fn hash_hex(v: u32) -> String {
 /// líneas. `map_state` devuelve el carácter del mapa para un sector — `None`
 /// cuando no hay `--map` — y vive desacoplado de `MapFile` para que el ensayo
 /// se pueda probar sin dominio alguno.
-#[allow(dead_code)] // consumido por run_fix en C4
 fn render_preview(plan: &[SectorWrite], sector_size: usize, map_state: &dyn Fn(u64) -> Option<char>) -> Vec<String> {
     let mut out = vec![catalog::tf("fix_preview_header", &[&plan.len()])];
     let ss = sector_size.max(1);
@@ -690,7 +677,6 @@ fn render_preview(plan: &[SectorWrite], sector_size: usize, map_state: &dyn Fn(u
 /// Qué camino hay hasta el medio, según lo que el nodo reportó al abrirse
 /// (jamás supuesto). `Ata` es el único caso cuya caché de escritura regrow
 /// puede gobernar con SET FEATURES.
-#[allow(dead_code)] // consumido por run_fix en C4
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DevKind {
     /// Imagen o archivo: no hay caché de medio que gobernar.
@@ -709,7 +695,6 @@ pub(crate) enum DevKind {
 /// escribir. `Degraded(clave)`: no se puede gobernar la caché y se DECLARA el
 /// motivo (clave del catálogo, con su texto en ambos idiomas) — degradar y
 /// seguir, jamás refusar (D5). `NotApplicable`: destino de archivo.
-#[allow(dead_code)] // consumido por run_fix en C4
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum CacheDecision {
     Disabled,
@@ -721,7 +706,6 @@ pub(crate) enum CacheDecision {
 /// Puerta pura: decide a partir de lo que el nodo reportó. El efecto físico
 /// vive en `ata::set_write_cache`, que run_fix llama después de esta decisión
 /// y cuyo rechazo (`Unsupported`) se registra como `fix_cache_set_failed`.
-#[allow(dead_code)] // consumido por run_fix en C4
 fn cache_gate(kind: &DevKind) -> CacheDecision {
     match kind {
         DevKind::Image => CacheDecision::NotApplicable,
@@ -740,7 +724,6 @@ fn cache_gate(kind: &DevKind) -> CacheDecision {
 // parámetro explícito: la capa de reloj jamás se cuela en una función pura.
 
 /// Qué clase de estructura se escribió, en token estable para el manifiesto.
-#[allow(dead_code)] // consumido por el manifiesto en C4
 fn kind_token(k: WriteKind) -> &'static str {
     match k {
         WriteKind::Header => "gpt-cabecera",
@@ -748,26 +731,29 @@ fn kind_token(k: WriteKind) -> &'static str {
         WriteKind::Mbr => "mbr-protector",
         WriteKind::BootPrimary => "arranque",
         WriteKind::BootBackup => "arranque-respaldo",
+        WriteKind::Rollback => "retroceso",
     }
 }
 
 /// De dónde salió el contenido, en token estable.
-#[allow(dead_code)] // consumido por el manifiesto en C4
 fn origin_token(o: OriginRef) -> &'static str {
     match o {
         OriginRef::PrimaryCopy => "copia-primaria",
         OriginRef::BackupCopy => "copia-backup",
         OriginRef::HealthyGeometry => "geometria-sana",
+        OriginRef::StoredBackup => "respaldo-guardado",
     }
 }
 
 /// Una escritura de reparación registrada: sector exacto, hash del contenido
 /// que había (el que el respaldo guarda), hash de lo escrito, clase, origen,
 /// dominio y hora dicha por el llamador.
-#[allow(dead_code)] // consumido por run_fix en C4
 #[derive(Debug, Clone)]
 pub(crate) struct FixRecord {
     sector: u64,
+    /// Span de la escritura en sectores. El identificador es inglés; la clave
+    /// serializada del manifiesto sigue siendo `sectores` (gramática de datos).
+    span: usize,
     prev_hash: String,
     new_hash: String,
     kind: WriteKind,
@@ -780,7 +766,6 @@ pub(crate) struct FixRecord {
 
 /// Cabecera de sesión del manifiesto: qué se fue a reparar, sobre qué dominio,
 /// cuántas escrituras se proyectaron y con qué degradación de caché.
-#[allow(dead_code)] // consumido por run_fix en C4
 #[derive(Debug, Clone)]
 pub(crate) struct FixSession {
     target: &'static str,
@@ -790,7 +775,6 @@ pub(crate) struct FixSession {
     degraded: Option<&'static str>,
 }
 
-#[allow(dead_code)] // consumido por run_fix en C4
 impl FixRecord {
     /// Registro derivado de una escritura proyectada: `anterior` sale del hash
     /// del span actual (lo que el respaldo debe conservar) y `posterior` del
@@ -798,6 +782,7 @@ impl FixRecord {
     fn of(w: &SectorWrite, domain: &str, at: &str, degraded: Option<&'static str>) -> Self {
         FixRecord {
             sector: w.lba,
+            span: w.bytes.len().div_ceil(SECTOR_SIZE),
             prev_hash: hash_hex(w.current_hash),
             new_hash: hash_hex(crc32(&w.bytes)),
             kind: w.kind,
@@ -816,7 +801,6 @@ fn json_kv(key: &str, value: &str) -> String {
 
 /// Línea de la cabecera de sesión. Sin degradación, el campo `degradacion` se
 /// omite (no se escribe null: el manifiesto dice hechos, nunca huecos).
-#[allow(dead_code)] // consumido por run_fix en C4
 fn fix_session_line(s: &FixSession) -> String {
     let mut out = String::from("{");
     out.push_str(&json_kv("registro", "sesion"));
@@ -837,11 +821,11 @@ fn fix_session_line(s: &FixSession) -> String {
 
 /// Línea JSONL de una escritura reparada (RF-3): sector, anterior, posterior,
 /// origen, tipo, dominio, hora y, si la había, la degradación declarada.
-#[allow(dead_code)] // consumido por run_fix en C4
 fn fix_manifest_line(r: &FixRecord) -> String {
     let mut out = String::from("{");
     out.push_str(&json_kv("registro", "escritura"));
     out.push_str(&format!(",\"sector\":{}", r.sector));
+    out.push_str(&format!(",\"sectores\":{}", r.span));
     out.push(',');
     out.push_str(&json_kv("anterior", &r.prev_hash));
     out.push(',');
@@ -864,7 +848,6 @@ fn fix_manifest_line(r: &FixRecord) -> String {
 
 /// Manifiesto completo: cabecera de sesión + una línea por escritura, en el
 /// orden en que se van a ejecutar. Determinista: mismas entradas ⇒ mismos bytes.
-#[allow(dead_code)] // consumido por run_fix en C4
 fn fix_manifest_text(s: &FixSession, records: &[FixRecord]) -> String {
     let mut out = String::new();
     out.push_str(&fix_session_line(s));
@@ -1031,7 +1014,10 @@ fn announce_beyond(lb: &fsops::StructureLbas) {
     }
 }
 
-fn fix_plan_gpt(a: &FixArgs, dom: &mut FixDomain) -> Result<Vec<SectorWrite>, String> {
+/// Dictamen y plan del GPT. `announce` controla si se declara lo que el
+/// dominio no alcanza: la primera pasada sí; la revalidación no, porque lo que
+/// hay que oír ya se dijo al proyectar.
+fn fix_plan_gpt(a: &FixArgs, dom: &mut FixDomain, announce: bool) -> Result<Vec<SectorWrite>, String> {
     let c = read_gpt_copies(&mut *dom.src);
     let v = verdict_gpt(&c.primary_header, &c.primary_entries, &c.backup_header, &c.backup_entries);
     if v.no_healthy_copy() {
@@ -1046,7 +1032,9 @@ fn fix_plan_gpt(a: &FixArgs, dom: &mut FixDomain) -> Result<Vec<SectorWrite>, St
         // Sin partición declarada para este objetivo: la regla no se consulta.
         fsops::BootBackupRule::LastSectorOfVolume,
     );
-    announce_beyond(&lb);
+    if announce {
+        announce_beyond(&lb);
+    }
     plan_gpt(&v, a.fix_mbr, SECTOR_SIZE, Some(&c.mbr0[..])).map_err(refusal_text)
 }
 
@@ -1076,7 +1064,11 @@ fn partition_geometry(v: &GptVerdict, mbr0: &[u8; SECTOR_SIZE], n: usize) -> Opt
     None
 }
 
-fn fix_plan_boot(a: &FixArgs, dom: &mut FixDomain) -> Result<Vec<SectorWrite>, String> {
+/// Dictamen y plan del par de arranque. El booleano que devuelve declara que
+/// las dos copias difieren byte a byte — `run_fix` lo muestra solo la primera
+/// pasada. Acá lo que el dominio no alcanza es refus, no declaración, así que
+/// no hay nada que silenciar en la revalidación.
+fn fix_plan_boot(a: &FixArgs, dom: &mut FixDomain) -> Result<(Vec<SectorWrite>, bool), String> {
     let n = dom.src.sector_count();
     let part_n = a.partition.expect("parse lo exige");
     let c = read_gpt_copies(&mut *dom.src);
@@ -1119,10 +1111,10 @@ fn fix_plan_boot(a: &FixArgs, dom: &mut FixDomain) -> Result<Vec<SectorWrite>, S
         (fsops::BootKind::Fat32, _) | (_, fsops::BootKind::Fat32) => BootFixKind::Fat32,
         _ => return Err(catalog::t("fix_boot_fs_unsupported")),
     };
-    if verdict_boot(kind, &boot0, &boot_b, geom).differ {
-        eprintln_safe!("{}", catalog::t("fix_boot_differ"));
-    }
-    plan_boot_fix(kind, &boot0, &boot_b, &geom).map_err(refusal_text)
+    let differ = verdict_boot(kind, &boot0, &boot_b, geom).differ;
+    plan_boot_fix(kind, &boot0, &boot_b, &geom)
+        .map(|plan| (plan, differ))
+        .map_err(refusal_text)
 }
 
 /// Puerta de la palabra (RF-5, D2): REPARAR o REPAIR, en cualquier caso y con
@@ -1138,6 +1130,40 @@ fn ask_repair(a: &FixArgs, ask: &dyn Fn() -> Option<String>) -> bool {
     }
     println_safe!("{}", catalog::t("fix_ask_prompt"));
     ask().map(|w| word_ok(&w)).unwrap_or(false)
+}
+
+/// Lectura del manifiesto (lado del retroceso, T12): valor de una clave
+/// literal; `None` si la línea no la declara.
+fn manifest_value(line: &str, key: &str) -> Option<String> {
+    let marca = format!("\"{key}\":\"");
+    line.split(&marca)
+        .nth(1)
+        .map(|resto| resto.split('"').next().unwrap_or_default().to_string())
+}
+
+/// Lectura del manifiesto: valor numérico de una clave; `None` si falta o no
+/// son dígitos.
+fn manifest_num(line: &str, key: &str) -> Option<u64> {
+    let marca = format!("\"{key}\":");
+    let resto = line.split(&marca).nth(1)?;
+    let digitos: String = resto.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digitos.parse().ok()
+}
+
+/// ¿El re-dictamen de la revalidación (RF-7) sigue pidiendo reparaciones? Un
+/// dictamen que no proyecta ninguna escritura es la prueba de que la reparación
+/// quedó completa; cualquier otra cosa —incluido un dictamen que no se pudo
+/// leer— declara la reparación incompleta.
+fn sigue_incompleta(nuevo: &Result<Vec<SectorWrite>, String>) -> bool {
+    match nuevo {
+        Ok(p) => !p.is_empty(),
+        Err(_) => true,
+    }
+}
+
+/// Un hash como los que escribe el manifiesto: ocho hex minúsculas.
+fn hex8_ok(v: &str) -> bool {
+    v.len() == 8 && v.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
 }
 
 /// Manifiesto atómico: tmp + fsync + rename. Mismas entradas, mismos bytes.
@@ -1159,36 +1185,130 @@ fn run_fix_with(a: &FixArgs, ask: &dyn Fn() -> Option<String>) -> ExitCode {
         Ok(x) => x,
         Err(e) => return fix_refusal(e),
     };
+    // Retroceso (T12): el mismo flujo, con los registros del manifiesto como plan.
+    if let Some(man) = &a.restore_from {
+        return run_restore(a, &dominio, &mut dom, man, ask);
+    }
     // 2–4. Localizar, dictaminar y proyectar; plan vacío ⇒ estructura sana.
-    let plan = match a.target {
-        Target::Gpt => fix_plan_gpt(a, &mut dom),
-        Target::Bootsector => fix_plan_boot(a, &mut dom),
-    };
-    let plan = match plan {
-        Ok(p) => p,
-        Err(e) => return fix_refusal(e),
+    let (plan, differ) = match a.target {
+        Target::Gpt => match fix_plan_gpt(a, &mut dom, true) {
+            Ok(p) => (p, false),
+            Err(e) => return fix_refusal(e),
+        },
+        Target::Bootsector => match fix_plan_boot(a, &mut dom) {
+            Ok(x) => x,
+            Err(e) => return fix_refusal(e),
+        },
     };
     if plan.is_empty() {
         println_safe!("{}", catalog::t("fix_healthy"));
         return ExitCode::SUCCESS; // RF-11: cero escrituras, cero artefactos
     }
+    if differ {
+        eprintln_safe!("{}", catalog::t("fix_boot_differ"));
+    }
     // 5. Puerta de caché (RF-6, D5): gobernarla o declararla — jamás refus.
-    let mut degraded: Option<&'static str> = None;
-    match cache_gate(&dom.kind) {
+    let degraded = cache_step(&mut dom, a.dry_run);
+    execute_plan(
+        a,
+        &mut dom,
+        ask,
+        RunPlan {
+            dominio: &dominio,
+            plan: &plan,
+            degraded,
+            target_token: match a.target {
+                Target::Gpt => "gpt",
+                Target::Bootsector => "bootsector",
+            },
+            manifest_path: PathBuf::from(format!("{dominio}.fix-manifiesto")),
+            revalidate: true,
+        },
+    )
+}
+
+/// Puerta de caché: gobernar la caché del disco o declarar la degradación
+/// (jamás refus, D5). Devuelve la clave del catálogo de la degradación
+/// declarada, si la hubo — el manifiesto la registra antes de escribir.
+fn cache_step(dom: &mut FixDomain, dry: bool) -> Option<&'static str> {
+    let gate = cache_gate(&dom.kind);
+    match &gate {
         CacheDecision::Disabled => {
+            // Un ensayo no empuja una orden SET FEATURES: la puerta se declara.
+            if dry {
+                println_safe!("{}", catalog::t("fix_cache_dry"));
+                return None;
+            }
             println_safe!("{}", catalog::t("fix_cache_disabled"));
-            if let Err(e) = dom.src.disable_write_cache(Duration::from_secs(30)) {
-                eprintln_safe!("{}", catalog::t("fix_cache_set_failed"));
-                let _ = e;
-                degraded = Some("fix_cache_set_failed");
+            match dom.src.disable_write_cache(Duration::from_secs(30)) {
+                Ok(()) => None,
+                Err(_) => {
+                    eprintln_safe!("{}", catalog::t("fix_cache_set_failed"));
+                    Some("fix_cache_set_failed")
+                }
             }
         }
+        // El medio degradado se declara también en ensayo (es un hecho del
+        // medio), pero solo la corrida real tiene manifiesto donde registrarlo.
         CacheDecision::Degraded(k) => {
             eprintln_safe!("{}", catalog::t(k));
-            degraded = Some(k);
+            cache_record(&gate, dry)
         }
-        CacheDecision::NotApplicable => {}
+        CacheDecision::NotApplicable => None,
     }
+}
+
+/// Qué degradación debe anotar el manifiesto. En ensayo no hay manifiesto: la
+/// degradación se declara por pantalla y no se registra en ninguna parte.
+fn cache_record(gate: &CacheDecision, dry: bool) -> Option<&'static str> {
+    match gate {
+        CacheDecision::Degraded(k) if !dry => Some(k),
+        _ => None,
+    }
+}
+
+/// Ruta del respaldo por sector. Por defecto un sidecar junto al dominio;
+/// `--backup`/`--backup-file` la manda el operario. El retroceso usa un sidecar
+/// PROPIO: jamás pisa los bytes «anterior» del respaldo de la reparación que
+/// está revirtiendo (la cadena de auditoría de los dos manifiestos se sostiene
+/// en discos distintos).
+fn backup_path_for(a: &FixArgs, dominio: &str, retroceso: bool) -> PathBuf {
+    match (&a.backup_file, &a.backup_dir) {
+        (Some(f), _) => f.clone(),
+        (None, Some(d)) if retroceso => d.join("DISK0.bak-retroceso.raw"),
+        (None, Some(d)) => d.join("DISK0.bak.raw"),
+        (None, None) if retroceso => PathBuf::from(format!("{dominio}.fix-retroceso-respaldo")),
+        (None, None) => PathBuf::from(format!("{dominio}.fix-respaldo")),
+    }
+}
+
+/// Un plan ya proyectado, listo para ejecutar: sobre qué dominio, con qué
+/// avisos de caché, con qué manifiesto y si debe re-dictaminarse al final.
+struct RunPlan<'a> {
+    dominio: &'a str,
+    plan: &'a [SectorWrite],
+    /// Degradación de caché declarada (RF-6), si la hubo.
+    degraded: Option<&'static str>,
+    /// Token del objetivo para la cabecera del manifiesto (`retroceso` en el
+    /// retroceso).
+    target_token: &'static str,
+    manifest_path: PathBuf,
+    /// La reparación sí se re-dictamina; el retroceso no (devuelve a un estado
+    /// anterior declarado).
+    revalidate: bool,
+}
+
+/// Pasos 6–11 compartidos por la reparación y el retroceso: preview, ensayo,
+/// palabra, respaldo, escrituras, manifiesto y revalidación (esta solo para la
+/// reparación: el retroceso devuelve a un estado previo DECLARADO y su prueba
+/// es el hash escrito, ya comprobado en el bucle).
+fn execute_plan(
+    a: &FixArgs,
+    dom: &mut FixDomain,
+    ask: &dyn Fn() -> Option<String>,
+    run: RunPlan<'_>,
+) -> ExitCode {
+    let RunPlan { dominio, plan, degraded, target_token, manifest_path, revalidate } = run;
     // 6. Vista previa sector a sector, anotada con el mapa si se dio (RF-5).
     let map = match &a.map {
         Some(p) => match MapFile::load(p) {
@@ -1202,7 +1322,7 @@ fn run_fix_with(a: &FixArgs, ask: &dyn Fn() -> Option<String>) -> ExitCode {
             .and_then(|m| m.entries().iter().find(|e| e.start <= lba && lba < e.start + e.len))
             .map(|e| e.status.char())
     };
-    for line in render_preview(&plan, SECTOR_SIZE, &map_state) {
+    for line in render_preview(plan, SECTOR_SIZE, &map_state) {
         println_safe!("{}", line);
     }
     // 7. Ensayo: cero escrituras, cero respaldos, cero manifiestos.
@@ -1223,21 +1343,13 @@ fn run_fix_with(a: &FixArgs, ask: &dyn Fn() -> Option<String>) -> ExitCode {
             .unwrap_or(0),
     );
     let session = FixSession {
-        target: match a.target {
-            Target::Gpt => "gpt",
-            Target::Bootsector => "bootsector",
-        },
-        domain: dominio.clone(),
+        target: target_token,
+        domain: dominio.to_string(),
         at,
         planned: plan.len(),
         degraded,
     };
-    let backup_path = match (&a.backup_file, &a.backup_dir) {
-        (Some(f), _) => f.clone(),
-        (None, Some(d)) => d.join("DISK0.bak.raw"),
-        (None, None) => PathBuf::from(format!("{dominio}.fix-respaldo")),
-    };
-    let manifest_path = PathBuf::from(format!("{dominio}.fix-manifiesto"));
+    let backup_path = backup_path_for(a, dominio, target_token == "retroceso");
     // 10. Respaldo antes de cada escritura; escrituras solo del plan.
     let mut backup = match FileBackup::open_at(&backup_path) {
         Ok(b) => b,
@@ -1254,7 +1366,7 @@ fn run_fix_with(a: &FixArgs, ask: &dyn Fn() -> Option<String>) -> ExitCode {
         }
         fix_refusal(msg)
     };
-    for w in &plan {
+    for w in plan {
         let sectors = w.bytes.len().div_ceil(SECTOR_SIZE);
         let cur = match read_span(&mut *dom.src, w.lba, sectors) {
             Some(c) => c,
@@ -1283,7 +1395,7 @@ fn run_fix_with(a: &FixArgs, ask: &dyn Fn() -> Option<String>) -> ExitCode {
         if flush_unit && dom.src.sync_to_media(false).is_err() {
             return abort(&records, catalog::tf("write_err", &[&dominio, &"flush falló"]));
         }
-        records.push(FixRecord::of(w, &dominio, &session.at, degraded));
+        records.push(FixRecord::of(w, dominio, &session.at, degraded));
     }
     // Descarga final del medio (la caché del disco ya quedó apagada arriba;
     // regrow no la re-activa: RF-6).
@@ -1291,8 +1403,142 @@ fn run_fix_with(a: &FixArgs, ask: &dyn Fn() -> Option<String>) -> ExitCode {
     if let Err(e) = finish_manifest(&manifest_path, &session, &records) {
         return fix_refusal(catalog::tf("write_err", &[&manifest_path.display(), &e]));
     }
+    // 11. Relectura + re-dictamen completo (T12, RF-7): la reparación queda
+    // confirmada cuando el nuevo dictamen no proyecta ninguna escritura. Si
+    // algo sigue pidiendo reparación se declara fallida: respaldo y manifiesto
+    // se conservan y se imprime el comando de retroceso. El retroceso no se
+    // re-dictamina a sí mismo: devuelve deliberadamente a un estado anterior
+    // declarado, y su prueba es el hash escrito, comprobado en el bucle.
+    if revalidate {
+        let nuevo = match a.target {
+            Target::Gpt => fix_plan_gpt(a, dom, false),
+            Target::Bootsector => fix_plan_boot(a, dom).map(|(p, _)| p),
+        };
+        if sigue_incompleta(&nuevo) {
+            let cmd = format!(
+                "regrow fix {} {} --restore-from {}",
+                target_token,
+                dominio,
+                manifest_path.display()
+            );
+            eprintln_safe!("{}", catalog::tf("fix_revalidation_failed", &[&cmd]));
+            return ExitCode::from(1);
+        }
+    }
     println_safe!("{}", catalog::tf("fix_done", &[&records.len(), &backup_path.display(), &manifest_path.display()]));
     ExitCode::SUCCESS
+}
+
+/// Retroceso (T12, RF-7): rearma el flujo con los registros de escrituras del
+/// manifiesto — para cada sector declarado cuyo hash actual no es el
+/// `anterior` registrado, se proyecta escribir los bytes guardados en el
+/// respaldo por sector. Misma vista previa, misma palabra, misma disciplina;
+/// su manifiesto declara `tipo=retroceso` y su origen es el propio respaldo.
+fn run_restore(
+    a: &FixArgs,
+    dominio: &str,
+    dom: &mut FixDomain,
+    man_path: &Path,
+    ask: &dyn Fn() -> Option<String>,
+) -> ExitCode {
+    let texto = match std::fs::read_to_string(man_path) {
+        Ok(t) => t,
+        Err(e) => return fix_refusal(catalog::tf("fix_restore_bad", &[&man_path.display(), &e])),
+    };
+    // El manifiesto declara qué reparación es la suya: el retroceso revierte
+    // ESA reparación y no otra, y los manifiestos de retroceso no se retrocen.
+    let declarado = texto
+        .lines()
+        .find(|l| l.contains("\"registro\":\"sesion\""))
+        .and_then(|l| manifest_value(l, "objetivo"));
+    let esperado = match a.target {
+        Target::Gpt => "gpt",
+        Target::Bootsector => "bootsector",
+    };
+    if declarado.as_deref() != Some(esperado) {
+        let d = declarado.unwrap_or_else(|| "?".to_string());
+        return fix_refusal(catalog::tf("fix_restore_target_mismatch", &[&man_path.display(), &d, &esperado]));
+    }
+    // Solo las líneas de escritura del manifiesto son instrucciones de retroceso.
+    let mut wants: Vec<(u64, usize, String)> = Vec::new();
+    for linea in texto.lines() {
+        if !linea.contains("\"registro\":\"escritura\"") {
+            continue;
+        }
+        let (Some(lba), Some(sectores), Some(anterior)) = (
+            manifest_num(linea, "sector"),
+            manifest_num(linea, "sectores"),
+            manifest_value(linea, "anterior"),
+        ) else {
+            return fix_refusal(catalog::tf("fix_restore_line", &[&man_path.display()]));
+        };
+        if !hex8_ok(&anterior) {
+            return fix_refusal(catalog::tf("fix_restore_line", &[&man_path.display()]));
+        }
+        // Un span imposible (cero sectores o más grande que el dominio) es un
+        // manifiesto ajeno o manipulado: se declara, no se interpreta.
+        if sectores == 0 || sectores > dom.src.sector_count() {
+            return fix_refusal(catalog::tf("fix_restore_line", &[&man_path.display()]));
+        }
+        wants.push((lba, sectores as usize, anterior));
+    }
+    if wants.is_empty() {
+        return fix_refusal(catalog::t("fix_restore_empty"));
+    }
+    // El contenido del retroceso sale del respaldo por sector de la reparación:
+    // jamás se supone. El respaldo que este retroceso vaya guardando va en su
+    // propio sidecar, para no borrar esos bytes «anterior».
+    let origen_back = backup_path_for(a, dominio, false);
+    let respaldo = match std::fs::read(&origen_back) {
+        Ok(b) => b,
+        Err(e) => return fix_refusal(catalog::tf("fix_restore_no_backup", &[&origen_back.display(), &e])),
+    };
+    let declaradas = wants.len();
+    let mut plan: Vec<SectorWrite> = Vec::new();
+    let mut ya_restaurados = 0usize;
+    for (lba, sectores, anterior) in wants {
+        let span = sectores * SECTOR_SIZE;
+        let cur = match read_span(&mut *dom.src, lba, sectores) {
+            Some(c) => c,
+            None => return fix_refusal(catalog::tf("fix_restore_missing_sector", &[&lba])),
+        };
+        if hash_hex(crc32(&cur[..cur.len().min(span)])) == anterior {
+            ya_restaurados += 1; // ese span ya guarda su anterior declarado
+            continue;
+        }
+        let off = (lba as usize) * SECTOR_SIZE;
+        if off + span > respaldo.len() {
+            return fix_refusal(catalog::tf("fix_restore_missing_sector", &[&lba]));
+        }
+        plan.push(SectorWrite {
+            lba,
+            bytes: respaldo[off..off + span].to_vec(),
+            kind: WriteKind::Rollback,
+            origin: OriginRef::StoredBackup,
+            current_hash: crc32(&cur[..cur.len().min(span)]),
+        });
+    }
+    if plan.is_empty() {
+        println_safe!("{}", catalog::t("fix_restore_already"));
+        return ExitCode::SUCCESS;
+    }
+    if ya_restaurados > 0 {
+        eprintln_safe!("{}", catalog::tf("fix_restore_skipped", &[&ya_restaurados, &declaradas]));
+    }
+    let degraded = cache_step(dom, a.dry_run);
+    execute_plan(
+        a,
+        dom,
+        ask,
+        RunPlan {
+            dominio,
+            plan: &plan,
+            degraded,
+            target_token: "retroceso",
+            manifest_path: PathBuf::from(format!("{dominio}.fix-retroceso-manifiesto")),
+            revalidate: false,
+        },
+    )
 }
 
 fn usage_fix() -> ExitCode {
@@ -1812,11 +2058,12 @@ mod tests {
         let (ses, regs) = registros_del_plan_gpt(&mut disk, "disco.raw", "2026-12-06T12:00:00Z");
         let linea = fix_manifest_line(&regs[0]);
         // claves literales en español, gramática byte-estable (D3)
-        for k in ["registro", "sector", "anterior", "posterior", "origen", "tipo", "dominio", "hora"] {
+        for k in ["registro", "sector", "sectores", "anterior", "posterior", "origen", "tipo", "dominio", "hora"] {
             assert!(linea.contains(&format!("\"{k}\":")), "clave {k}: {linea}");
         }
         assert!(linea.contains("\"registro\":\"escritura\""), "{linea}");
         assert!(linea.contains("\"sector\":1"), "el sector exacto: {linea}");
+        assert!(linea.contains("\"sectores\":1"), "el span cubierto por el hash (base del retroceso, T12): {linea}");
         assert!(linea.contains("\"origen\":\"copia-backup\""), "el origen declarado: {linea}");
         assert!(linea.contains("\"tipo\":\"gpt-cabecera\""), "la clase: {linea}");
         assert!(linea.contains("\"dominio\":\"disco.raw\"") && linea.contains("\"hora\":\"2026-12-06T12:00:00Z\""), "{linea}");
@@ -1901,7 +2148,7 @@ mod tests {
         // golden verbatim: cabecera de sesión + una escritura, claves literales
         // en español, hashes hex de 8, hora dicha por el llamador
         let esperado = "{\"registro\":\"sesion\",\"objetivo\":\"gpt\",\"dominio\":\"disco.raw\",\"hora\":\"2026-12-06T12:00:00Z\",\"escrituras\":1}\n\
-                        {\"registro\":\"escritura\",\"sector\":1,\"anterior\":\"a4d754db\",\"posterior\":\"2dd3f3a3\",\"origen\":\"copia-backup\",\"tipo\":\"gpt-cabecera\",\"dominio\":\"disco.raw\",\"hora\":\"2026-12-06T12:00:00Z\"}\n";
+                        {\"registro\":\"escritura\",\"sector\":1,\"sectores\":1,\"anterior\":\"a4d754db\",\"posterior\":\"2dd3f3a3\",\"origen\":\"copia-backup\",\"tipo\":\"gpt-cabecera\",\"dominio\":\"disco.raw\",\"hora\":\"2026-12-06T12:00:00Z\"}\n";
         assert_eq!(texto, esperado);
     }
 
@@ -1910,6 +2157,15 @@ mod tests {
     #[test]
     fn cache_gate_ata_controlable_desactiva_la_caché() {
         assert_eq!(cache_gate(&DevKind::Ata), CacheDecision::Disabled);
+    }
+
+    #[test]
+    fn la_degradación_de_caché_solo_se_registra_cuando_hay_escrituras() {
+        let nvme = cache_gate(&DevKind::Nvme);
+        assert_eq!(cache_record(&nvme, false), Some("fix_cache_nvme"), "la corrida real la anota");
+        assert_eq!(cache_record(&nvme, true), None, "el ensayo la declara pero no la registra");
+        assert_eq!(cache_record(&cache_gate(&DevKind::Ata), true), None);
+        assert_eq!(cache_record(&cache_gate(&DevKind::Image), false), None);
     }
 
     #[test]
@@ -1946,6 +2202,377 @@ mod tests {
             assert!(en.contains("flush") || en.contains("SG_IO"), "{k} debe decir qué compensa o por qué: {en}");
             assert!(es.contains("vaci") || es.contains("SG_IO"), "{k} debe decir qué compensa o por qué: {es}");
         }
+    }
+
+    // ---- revalidación y retroceso (T12, RF-7) ----------------------------
+
+    /// FixArgs de laboratorio para el objetivo gpt sobre una imagen.
+    fn args_gpt(img: &std::path::Path, extra: &[&str]) -> FixArgs {
+        let mut v = vec![img.to_string_lossy().into_owned()];
+        v.extend(extra.iter().map(|s| s.to_string()));
+        parse_fix_args(Target::Gpt, &v).expect("el pedido del banco es válido")
+    }
+
+    fn ruta_manifiesto(img: &std::path::Path, sufijo: &str) -> std::path::PathBuf {
+        std::path::PathBuf::from(format!("{}.{sufijo}", img.to_string_lossy()))
+    }
+
+    fn borrar_respaldo(img: &std::path::Path) {
+        std::fs::remove_file(ruta_manifiesto(img, "fix-respaldo")).unwrap();
+    }
+
+    fn sector_write_de_muestra() -> SectorWrite {
+        SectorWrite {
+            lba: 1,
+            bytes: vec![0u8; SS],
+            kind: WriteKind::Header,
+            origin: OriginRef::BackupCopy,
+            current_hash: 0,
+        }
+    }
+
+    #[test]
+    fn sigue_incompleta_solo_cuando_quedan_escrituras_o_falta_el_dictamen() {
+        assert!(!sigue_incompleta(&Ok(vec![])), "dictamen limpio: reparación confirmada");
+        assert!(sigue_incompleta(&Ok(vec![sector_write_de_muestra()])), "quedan escrituras");
+        assert!(sigue_incompleta(&Err("no se pudo dictaminar".to_string())), "sin dictamen no se confirma");
+    }
+
+    #[test]
+    fn la_revalidación_redictamina_el_destino_ya_escrito_y_queda_limpio() {
+        let img = img_corrupta("t12_reval", &[SS + 24]);
+        let a = args_gpt(&img, &[]);
+        // antes de reparar: el dictamen pide escrituras (revalidar ahora fallaría)
+        let (_d, mut dom) = open_fix(&a).unwrap();
+        let antes = fix_plan_gpt(&a, &mut dom, false).unwrap();
+        assert!(!antes.is_empty(), "el dominio podrido sí pide reparación");
+        assert!(sigue_incompleta(&Ok(antes)));
+        drop(dom);
+        // reparación real
+        assert_eq!(
+            cli_fix_with(&[arg("gpt"), img.to_string_lossy().into_owned(), arg("--yes")], &|| None),
+            ExitCode::SUCCESS,
+        );
+        // re-dictamen sobre el destino ya escrito: cero escrituras proyectadas
+        let (_d, mut dom) = open_fix(&a).unwrap();
+        let despues = fix_plan_gpt(&a, &mut dom, false).unwrap();
+        assert!(despues.is_empty(), "RF-7: el re-dictamen no proyecta ninguna escritura");
+        assert!(!sigue_incompleta(&Ok(despues)), "la reparación quedó confirmada");
+        limpiar(&img);
+    }
+
+    #[test]
+    fn el_retroceso_devuelve_el_destino_a_lo_que_había_y_lo_manifiesta() {
+        let img = img_corrupta("t12_retro", &[SS + 24]);
+        let podrido = std::fs::read(&img).unwrap();
+        assert_eq!(
+            cli_fix_with(&[arg("gpt"), img.to_string_lossy().into_owned(), arg("--yes")], &|| None),
+            ExitCode::SUCCESS,
+        );
+        let reparado = std::fs::read(&img).unwrap();
+        assert_ne!(reparado, podrido);
+        let dir = img.parent().unwrap();
+        let man = ruta_manifiesto(&img, "fix-manifiesto");
+        let code = cli_fix_with(
+            &[
+                arg("gpt"),
+                img.to_string_lossy().into_owned(),
+                arg("--restore-from"),
+                man.to_string_lossy().into_owned(),
+                arg("--yes"),
+            ],
+            &|| None,
+        );
+        assert_eq!(code, ExitCode::SUCCESS, "el retroceso se ejecutó: {:?}", dir);
+        assert_eq!(std::fs::read(&img).unwrap(), podrido, "el destino volvió a lo que había");
+        // el manifiesto del retroceso declara su clase y su origen
+        let texto = std::fs::read_to_string(ruta_manifiesto(&img, "fix-retroceso-manifiesto")).unwrap();
+        let lineas: Vec<&str> = texto.lines().collect();
+        assert_eq!(lineas.len(), 2, "cabecera + la escritura revertida: {texto}");
+        assert!(lineas[0].contains("\"objetivo\":\"retroceso\""), "cabecera: {}", lineas[0]);
+        assert!(lineas[1].contains("\"tipo\":\"retroceso\""), "la clase: {}", lineas[1]);
+        assert!(lineas[1].contains("\"origen\":\"respaldo-guardado\""), "el origen: {}", lineas[1]);
+        // cadena auditable: el posterior del retroceso es el anterior de la reparación
+        let man1 = std::fs::read_to_string(&man).unwrap();
+        let escritura1 = man1.lines().find(|l| l.contains("\"registro\":\"escritura\"")).unwrap();
+        assert_eq!(
+            valor(lineas[1], "posterior"),
+            valor(escritura1, "anterior"),
+            "el retroceso restituye exactamente lo declarado como anterior",
+        );
+        // la cadena sigue auditable: el sidecar de la reparación conserva los
+        // bytes «anterior» y el retroceso respaldó lo que borró en el suyo
+        let sidecar = std::fs::read(dir.join("disco.raw.fix-respaldo")).unwrap();
+        assert_eq!(
+            crc32(&sidecar[SS..2 * SS]),
+            crc32(&podrido[SS..2 * SS]),
+            "el sidecar original no se pisó",
+        );
+        let retro_back = std::fs::read(dir.join("disco.raw.fix-retroceso-respaldo")).unwrap();
+        assert_eq!(
+            crc32(&retro_back[SS..2 * SS]),
+            crc32(&reparado[SS..2 * SS]),
+            "el sidecar del retroceso guarda lo que el retroceso reemplazó",
+        );
+        limpiar(&img);
+    }
+
+    #[test]
+    fn el_retroceso_del_arranque_devuelve_el_sector_podrido_original() {
+        let img = img_corrupta("t12_retro_boot", &[NTFS_BASE as usize * SS + 40]);
+        let podrido = std::fs::read(&img).unwrap();
+        assert_eq!(
+            cli_fix_with(
+                &[arg("bootsector"), img.to_string_lossy().into_owned(), arg("--partition"), arg("1"), arg("--yes")],
+                &|| None,
+            ),
+            ExitCode::SUCCESS,
+        );
+        let man = ruta_manifiesto(&img, "fix-manifiesto");
+        let code = cli_fix_with(
+            &[
+                arg("bootsector"),
+                img.to_string_lossy().into_owned(),
+                arg("--partition"),
+                arg("1"),
+                arg("--restore-from"),
+                man.to_string_lossy().into_owned(),
+                arg("--yes"),
+            ],
+            &|| None,
+        );
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert_eq!(std::fs::read(&img).unwrap(), podrido, "el arranque volvió a lo que había");
+        limpiar(&img);
+    }
+
+    #[test]
+    fn el_retroceso_sin_respaldo_refusa_porque_el_retroceso_no_es_suposición() {
+        let img = img_corrupta("t12_retro_sin", &[SS + 24]);
+        assert_eq!(
+            cli_fix_with(&[arg("gpt"), img.to_string_lossy().into_owned(), arg("--yes")], &|| None),
+            ExitCode::SUCCESS,
+        );
+        let reparado = std::fs::read(&img).unwrap();
+        let man = ruta_manifiesto(&img, "fix-manifiesto");
+        borrar_respaldo(&img);
+        let code = cli_fix_with(
+            &[arg("gpt"), img.to_string_lossy().into_owned(), arg("--restore-from"), man.to_string_lossy().into_owned(), arg("--yes")],
+            &|| None,
+        );
+        assert_eq!(code, ExitCode::from(1), "sin los bytes guardados no hay retroceso");
+        assert_eq!(std::fs::read(&img).unwrap(), reparado, "el refus no toca el destino");
+        assert!(ruta_manifiesto(&img, "fix-retroceso-manifiesto").exists() == false, "refus: cero manifiesto de retroceso");
+        limpiar(&img);
+    }
+
+    #[test]
+    fn el_retroceso_vuelve_a_pedir_la_palabra() {
+        let img = img_corrupta("t12_retro_palabra", &[SS + 24]);
+        assert_eq!(
+            cli_fix_with(&[arg("gpt"), img.to_string_lossy().into_owned(), arg("--yes")], &|| None),
+            ExitCode::SUCCESS,
+        );
+        let reparado = std::fs::read(&img).unwrap();
+        let man = ruta_manifiesto(&img, "fix-manifiesto");
+        let code = cli_fix_with(
+            &[arg("gpt"), img.to_string_lossy().into_owned(), arg("--restore-from"), man.to_string_lossy().into_owned()],
+            &ask_negada,
+        );
+        assert_eq!(code, ExitCode::from(1), "sin la palabra no se revierte nada");
+        assert_eq!(std::fs::read(&img).unwrap(), reparado, "el destino sigue reparado");
+        assert!(!ruta_manifiesto(&img, "fix-retroceso-manifiesto").exists(), "cero manifiesto");
+        limpiar(&img);
+    }
+
+    #[test]
+    fn el_retroceso_ensayado_proyecta_sin_escribir() {
+        let img = img_corrupta("t12_retro_dry", &[SS + 24]);
+        assert_eq!(
+            cli_fix_with(&[arg("gpt"), img.to_string_lossy().into_owned(), arg("--yes")], &|| None),
+            ExitCode::SUCCESS,
+        );
+        let reparado = std::fs::read(&img).unwrap();
+        let man = ruta_manifiesto(&img, "fix-manifiesto");
+        let code = cli_fix_with(
+            &[arg("gpt"), img.to_string_lossy().into_owned(), arg("--restore-from"), man.to_string_lossy().into_owned(), arg("--dry-run")],
+            &ask_reparar,
+        );
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert_eq!(std::fs::read(&img).unwrap(), reparado, "el ensayo no revierte nada");
+        assert_eq!(std::fs::read_dir(img.parent().unwrap()).unwrap().count(), 3, "imagen + sidecar + manifiesto, nada más");
+        limpiar(&img);
+    }
+
+    #[test]
+    fn el_retroceso_segunda_vez_declara_que_no_hay_nada_que_revertir() {
+        let img = img_corrupta("t12_retro_dos", &[SS + 24]);
+        assert_eq!(
+            cli_fix_with(&[arg("gpt"), img.to_string_lossy().into_owned(), arg("--yes")], &|| None),
+            ExitCode::SUCCESS,
+        );
+        let man = ruta_manifiesto(&img, "fix-manifiesto");
+        let args = vec![
+            arg("gpt"),
+            img.to_string_lossy().into_owned(),
+            arg("--restore-from"),
+            man.to_string_lossy().into_owned(),
+            arg("--yes"),
+        ];
+        assert_eq!(cli_fix_with(&args, &|| None), ExitCode::SUCCESS);
+        let revertido = std::fs::read(&img).unwrap();
+        let artefactos = std::fs::read_dir(img.parent().unwrap()).unwrap().count();
+        // segunda pasada del mismo retroceso: cero escrituras y cero artefactos nuevos
+        assert_eq!(cli_fix_with(&args, &|| None), ExitCode::SUCCESS);
+        assert_eq!(std::fs::read(&img).unwrap(), revertido, "nada que revertir, nada escrito");
+        assert_eq!(
+            std::fs::read_dir(img.parent().unwrap()).unwrap().count(),
+            artefactos,
+            "la pasada que no escribe no crea sidecars ni manifiestos",
+        );
+        limpiar(&img);
+    }
+
+    #[test]
+    fn el_retroceso_refusa_un_manifiesto_sin_el_span_declarado() {
+        let img = img_corrupta("t12_retro_linea", &[SS + 24]);
+        assert_eq!(
+            cli_fix_with(&[arg("gpt"), img.to_string_lossy().into_owned(), arg("--yes")], &|| None),
+            ExitCode::SUCCESS,
+        );
+        let reparado = std::fs::read(&img).unwrap();
+        let man = ruta_manifiesto(&img, "fix-manifiesto");
+        // manifiesto mutilado: una escritura sin «sectores»
+        let texto = std::fs::read_to_string(&man).unwrap().replace(",\"sectores\":1", "");
+        let mutilado = img.parent().unwrap().join("mutilado.manifiesto");
+        std::fs::write(&mutilado, texto).unwrap();
+        let code = cli_fix_with(
+            &[arg("gpt"), img.to_string_lossy().into_owned(), arg("--restore-from"), mutilado.to_string_lossy().into_owned(), arg("--yes")],
+            &|| None,
+        );
+        assert_eq!(code, ExitCode::from(1), "un retroceso parcial no se ejecuta a medias");
+        assert_eq!(std::fs::read(&img).unwrap(), reparado, "el refus no toca el destino");
+        limpiar(&img);
+    }
+
+    #[test]
+    fn el_retroceso_declara_un_span_imposible_en_el_manifiesto() {
+        // un `sectores` mayor que el dominio (manifiesto ajeno o manipulado) se
+        // declara: el retroceso no se pone a reinterpretar el span
+        let img = img_corrupta("t12_retro_span", &[SS + 24]);
+        assert_eq!(
+            cli_fix_with(&[arg("gpt"), img.to_string_lossy().into_owned(), arg("--yes")], &|| None),
+            ExitCode::SUCCESS,
+        );
+        let estado = std::fs::read(&img).unwrap();
+        let texto = std::fs::read_to_string(ruta_manifiesto(&img, "fix-manifiesto"))
+            .unwrap()
+            .replace("\"sectores\":1", "\"sectores\":999999");
+        let ajeno = img.parent().unwrap().join("ajeno.manifiesto");
+        std::fs::write(&ajeno, texto).unwrap();
+        let code = cli_fix_with(
+            &[arg("gpt"), img.to_string_lossy().into_owned(), arg("--restore-from"), ajeno.to_string_lossy().into_owned(), arg("--yes")],
+            &|| None,
+        );
+        assert_eq!(code, ExitCode::from(1), "un span que no cabe en el dominio no se ejecuta");
+        assert_eq!(std::fs::read(&img).unwrap(), estado, "el refus no toca el destino");
+        limpiar(&img);
+    }
+
+    #[test]
+    fn el_retroceso_no_se_retrocede_a_si_mismo() {
+        let img = img_corrupta("t12_retro_nido", &[SS + 24]);
+        assert_eq!(
+            cli_fix_with(&[arg("gpt"), img.to_string_lossy().into_owned(), arg("--yes")], &|| None),
+            ExitCode::SUCCESS,
+        );
+        let man = ruta_manifiesto(&img, "fix-manifiesto");
+        assert_eq!(
+            cli_fix_with(
+                &[arg("gpt"), img.to_string_lossy().into_owned(), arg("--restore-from"), man.to_string_lossy().into_owned(), arg("--yes")],
+                &|| None,
+            ),
+            ExitCode::SUCCESS,
+        );
+        let estado = std::fs::read(&img).unwrap();
+        let retro = ruta_manifiesto(&img, "fix-retroceso-manifiesto");
+        let code = cli_fix_with(
+            &[arg("gpt"), img.to_string_lossy().into_owned(), arg("--restore-from"), retro.to_string_lossy().into_owned(), arg("--yes")],
+            &|| None,
+        );
+        assert_eq!(code, ExitCode::from(1), "el manifiesto de retroceso no es una reparación que retrocer");
+        assert_eq!(std::fs::read(&img).unwrap(), estado, "el refus no toca el destino");
+        limpiar(&img);
+    }
+
+    #[test]
+    fn el_retroceso_refusa_el_manifiesto_de_otro_objetivo() {
+        let img = img_corrupta("t12_retro_objetivo", &[NTFS_BASE as usize * SS + 40]);
+        assert_eq!(
+            cli_fix_with(
+                &[arg("bootsector"), img.to_string_lossy().into_owned(), arg("--partition"), arg("1"), arg("--yes")],
+                &|| None,
+            ),
+            ExitCode::SUCCESS,
+        );
+        let estado = std::fs::read(&img).unwrap();
+        let man = ruta_manifiesto(&img, "fix-manifiesto");
+        // el manifiesto es de arranque; pedirlo bajo `fix gpt` es un cruce de objetivos
+        let code = cli_fix_with(
+            &[arg("gpt"), img.to_string_lossy().into_owned(), arg("--restore-from"), man.to_string_lossy().into_owned(), arg("--yes")],
+            &|| None,
+        );
+        assert_eq!(code, ExitCode::from(1), "un retroceso revierte su propia reparación");
+        assert_eq!(std::fs::read(&img).unwrap(), estado, "el refus no toca el destino");
+        limpiar(&img);
+    }
+
+    #[test]
+    fn la_revalidación_declara_fallida_la_reparación_quedó_incompleta() {
+        // podrir header Y array primarios y aplicar solo la escritura del header:
+        // el re-dictamen sigue viendo el array podrido ⇒ RF-7 declara la
+        // reparación fallida, conserva respaldo y manifiesto y da el retroceso.
+        let img = img_corrupta("t12_reval_fail", &[SS + 24, 3 * SS + 7]);
+        let podrido = std::fs::read(&img).unwrap();
+        let a = args_gpt(&img, &["--yes"]);
+        let (dominio, mut dom) = open_fix(&a).unwrap();
+        let completo = fix_plan_gpt(&a, &mut dom, false).unwrap();
+        let solo_header: Vec<SectorWrite> = completo
+            .into_iter()
+            .filter(|w| matches!(w.kind, WriteKind::Header))
+            .collect();
+        assert_eq!(solo_header.len(), 1, "la reparación parcial ensayada es el header");
+        let code = execute_plan(
+            &a,
+            &mut dom,
+            &ask_reparar,
+            RunPlan {
+                dominio: &dominio,
+                plan: &solo_header,
+                degraded: None,
+                target_token: "gpt",
+                manifest_path: ruta_manifiesto(&img, "fix-manifiesto"),
+                revalidate: true,
+            },
+        );
+        assert_eq!(code, ExitCode::from(1), "RF-7: re-dictamen incompleto ⇒ reparación declarada fallida");
+        assert!(ruta_manifiesto(&img, "fix-manifiesto").exists(), "el manifiesto se conserva");
+        // el sidecar guarda los bytes «anterior» exactos de lo que se escribió
+        let sidecar = std::fs::read(ruta_manifiesto(&img, "fix-respaldo")).unwrap();
+        assert_eq!(crc32(&sidecar[SS..2 * SS]), crc32(&podrido[SS..2 * SS]), "el header podrido quedó respaldado antes de escribirse");
+        // y el comando de retroceso que se imprime es ejecutable tal cual
+        let code = cli_fix_with(
+            &[
+                arg("gpt"),
+                img.to_string_lossy().into_owned(),
+                arg("--restore-from"),
+                ruta_manifiesto(&img, "fix-manifiesto").to_string_lossy().into_owned(),
+                arg("--yes"),
+            ],
+            &|| None,
+        );
+        assert_eq!(code, ExitCode::SUCCESS, "el retroceso del manifiesto conservado funciona");
+        limpiar(&img);
     }
 
     // ---- end-to-end e idempotencia (T11, RF-2, RF-3, RF-8, RF-11) --------

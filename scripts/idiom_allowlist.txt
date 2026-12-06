@@ -27,8 +27,9 @@ seg:mapfile  # mapfile (mapa de rescate; también raíz de artefactos)
 #   claves serializadas de manifiesto/DFXML/log ("ruta", "huecos", "dueo",
 #   "tambien_toca", "firma", "byte_runs"…; las del manifiesto de reparación
 #   008: "registro", "objetivo", "anterior", "posterior", "origen", "tipo",
-#   "dominio", "hora", "degradacion", y sus tokens de valor como
-#   "gpt-cabecera" o "copia-backup"): son DATOS del producto, no
+#   "dominio", "hora", "degradacion", "sector", "sectores", y sus tokens de
+#   valor como "gpt-cabecera", "copia-backup", "retroceso",
+#   "respaldo-guardado"): son DATOS del producto, no
 #   identificadores declarados; el auditor no recorre cadenas. Declaradas aquí
 #   para que la exención esté escrita y justificada (RF-8). —
 

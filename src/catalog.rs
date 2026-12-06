@@ -1503,6 +1503,8 @@ pub const TEXTOS: &[(&str, &str, &str)] = &[
          \x20 --partition N    partition whose boot structure is repaired (required here)\n\
          \x20 --dry-run        show the projection; write nothing (no backup, no manifest)\n\
          \x20 --fix-mbr        also repair the protective MBR (off by default)\n\
+         \x20 --restore-from M  roll a previous repair back using its manifest and\n\
+         \x20                    its sector backup (writes the stored \"anterior\" bytes)\n\
          \x20 --backup DIR     sector backup into DIR/DISK0.bak.raw\n\
          \x20 --backup-file R  sector backup into the exact sidecar R\n\
          \x20 --map M          read-only: annotate the preview with the rescue map's state\n\
@@ -1524,6 +1526,8 @@ pub const TEXTOS: &[(&str, &str, &str)] = &[
          \x20 --partition N    partición cuyo arranque se repara (requerida aquí)\n\
          \x20 --dry-run        ver la proyección; no escribir nada (sin respaldo ni manifiesto)\n\
          \x20 --fix-mbr        reparar también el MBR protector (desactivado por defecto)\n\
+         \x20 --restore-from M revertir una reparación previa con su manifiesto y su\n\
+         \x20                    respaldo por sector (escribe los bytes «anterior» guardados)\n\
          \x20 --backup DIR     respaldo por sector en DIR/DISK0.bak.raw\n\
          \x20 --backup-file R  respaldo por sector en el sidecar exacto R\n\
          \x20 --map M          solo lectura: anota la vista previa con el estado del mapa\n\
@@ -1568,6 +1572,39 @@ pub const TEXTOS: &[(&str, &str, &str)] = &[
     ("fix_done",
      "repair applied: {0} writes; backup at {1}; manifest at {2}",
      "reparación aplicada: {0} escrituras; respaldo en {1}; manifiesto en {2}"),
+    ("fix_revalidation_failed",
+     "the re-read re-dictamen declares the repair incomplete: backup and manifest are kept — to roll the target back run: {0}",
+     "la relectura y el re-dictamen declaran la reparación incompleta: respaldo y manifiesto se conservan — para revertir el destino ejecute: {0}"),
+    ("fix_restore_bad",
+     "the restore manifest {0} cannot be read: {1}",
+     "no se puede leer el manifiesto de retroceso {0}: {1}"),
+    ("fix_restore_empty",
+     "the manifest declares no writes to roll back",
+     "el manifiesto no declara escrituras que revertir"),
+    ("fix_restore_no_backup",
+     "the sector backup at {0} is missing or unreadable: without the stored 'anterior' bytes there is no rollback (rollback is never a guess)",
+     "el respaldo por sector en {0} falta o no se lee: sin los bytes «anterior» guardados no hay retroceso (el retroceso jamás es una suposición)"),
+    ("fix_restore_missing_sector",
+     "neither the stored backup nor the domain covers sector {0}: that write cannot be rolled back from the stored bytes",
+     "ni el respaldo guardado ni el dominio cubren el sector {0}: esa escritura no puede revertirse desde los bytes guardados"),
+    ("fix_restore_line",
+     "the manifest {0} declares a write without sector, sectores or anterior: a rollback needs every one of them",
+     "el manifiesto {0} declara una escritura sin sector, sectores o anterior: un retroceso los necesita todos"),
+    ("fix_restore_target_mismatch",
+     "the manifest {0} declares objetivo {1}, not {2}: a rollback restores its own repair (rollback manifests are not rolled back)",
+     "el manifiesto {0} declara objetivo {1}, no {2}: un retroceso revierte su propia reparación (los manifiestos de retroceso no se retroceden)"),
+    ("fix_restore_already",
+     "every sector in the manifest already holds its declared 'anterior' bytes: nothing to roll back, zero writes",
+     "cada sector del manifiesto ya guarda sus bytes «anterior» declarados: nada que revertir, cero escrituras"),
+    ("fix_restore_skipped",
+     "{0} of the {1} declared writes already hold their 'anterior' bytes: they are skipped",
+     "{0} de {1} escrituras declaradas ya guardan sus bytes «anterior»: se saltan"),
+    ("fix_kind_retroceso",
+     "rollback restore",
+     "retroceso"),
+    ("fix_origin_stored",
+     "stored backup (the sector backup sidecar)",
+     "respaldo guardado (el sidecar de respaldo por sector)"),
     ("fix_two_sources",
      "fix accepts exactly one origin: an image path or --raw/--dev",
      "fix acepta un solo origen: una ruta de imagen o --raw/--dev"),
@@ -1583,6 +1620,9 @@ pub const TEXTOS: &[(&str, &str, &str)] = &[
     ("fix_cache_disabled",
      "the drive write cache will be disabled with SET FEATURES before writing; every structural write is flushed before the next",
      "la caché de escritura del disco se desactivará con SET FEATURES antes de escribir; cada escritura estructural se vaciará antes de la siguiente"),
+    ("fix_cache_dry",
+     "dry run: the write-cache gate is declared here only — the medium is not touched",
+     "ensayo: la puerta de caché solo se declara aquí — el medio no se toca"),
     ("fix_cache_set_failed",
      "the drive refused to change its write cache setting: declared degradation — flush requests and re-read verification still apply",
      "el disco rechazó cambiar su ajuste de caché de escritura: degradación declarada — siguen valiendo el vaciado y la revalidación por relectura"),
