@@ -6,6 +6,38 @@ y el versionado sigue [Semantic Versioning](https://semver.org/lang/es/).
 
 ## [Unreleased]
 
+## [0.9.0-alpha.1] - 2026-12-06
+
+### Added
+
+- `CONTRIBUTING.md`: la convención de lengua del código, el auditor
+  idiomático (`scripts/idiom_audit.py` con su allowlist justificada) y los
+  gates completos, por escrito en el repo.
+- CI: job `docs` (ambas variantes) que trata los enlaces intra-doc rotos
+  como error, y corre los doc-tests junto al libro de docs.
+
+### Changed
+
+- Superficie de la librería reducida a lo que regrow expone de verdad: el
+  binario, los módulos del menú (`menucore`) y el formato de mapfile
+  (`mapfile`) siguen documentados en inglés y sellados por
+  `#![warn(missing_docs)]` a nivel de crate; los módulos internos del motor
+  dejan de formar parte del libro de API.
+- Todo el código declarado en español pasa a inglés (renames puros, sin
+  cambio de comportamiento): la capa de interfaz viva (`vigia`→`watch`),
+  el panel de ejecución, la máquina de estados del menú, el registro forense
+  de objetos y el módulo del catálogo bilingüe (`textos`→`catalog`). Los
+  formatos observados —`DISKn.LOG`, mapfiles, manifiestos, salida de la CLI—
+  quedan byte a byte idénticos.
+- La documentación `///` de la superficie pública y las cabeceras de sus
+  módulos están en inglés; los tests conservan sus nombres en español como
+  requisitos legibles.
+
+### Notes
+
+- Escalón alfa de la nomenclatura: los formatos y la CLI no cambian; la
+  gradación alfa→beta→final la marca el trabajo de campo.
+
 ## [0.8.2] - 2026-12-05
 
 ### Fixed
