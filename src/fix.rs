@@ -9,6 +9,10 @@ use std::process::ExitCode;
 
 use crate::catalog;
 
+/// Banco de pruebas sintético (T2): solo existe para los tests.
+#[cfg(test)]
+pub(crate) mod lab;
+
 /// Qué estructura se va a reparar (D1: verbo propio `fix` con objetivo).
 enum Target {
     Gpt,
