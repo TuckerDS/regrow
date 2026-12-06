@@ -6,6 +6,50 @@ y el versionado sigue [Semantic Versioning](https://semver.org/lang/es/).
 
 ## [Unreleased]
 
+### Añadido
+
+- `regrow fix gpt` y `regrow fix bootsector`: reparación de estructuras de
+  arranque desde su contraparte sana. GPT: cabecera y array de entradas,
+  primaria o backup, dictaminadas cada copia por su propio CRC32; arranque:
+  el sector 0 de NTFS con la copia en el último sector del volumen, y el de
+  FAT32 con su respaldo declarado (+6). regrow copia bytes verificados y
+  jamás los inventa: si ninguna copia es contraparte dictaminada, refus con
+  el diagnóstico de cada una. La reparación es bidireccional (sano→podrido en
+  ambos sentidos) y cada sector proyectado se muestra antes de escribir.
+- Disciplina de la corrida: respaldo propio antes de cada escritura
+  (`<dominio>.fix-respaldo`, o `DIR/DISK0.bak.raw` con `--backup`), corrida
+  declarada sector a sector en un manifiesto JSONL junto al dominio
+  (`<dominio>.fix-manifiesto`) con el antes/después de cada sector, su origen
+  y su hora, relectura y re-dictamen al cerrar — si la reparación quedó
+  incompleta se declara y se imprime el comando de retroceso — y palabra
+  REPARAR/REPAIR tecleada para ejecutar (`--yes` la reemplaza; `--dry-run`
+  proyecta sin escribir nada). El retroceso `--restore-from <manifiesto>`
+  rearma la corrida desde sus propios registros y devuelve los sectores a su
+  estado anterior, respaldando lo que reemplaza en un sidecar propio
+  (`<dominio>.fix-retroceso-respaldo`): las dos cadenas de auditoría quedan
+  verificables. Ninguna escritura cae fuera del dominio pedido, y el mapa del
+  rescate jamás se modifica: su estado solo anota la vista previa.
+- Puerta de caché de escritura en medios físicos: en ATA gobernable, SET
+  FEATURES (pass-through SG_IO) apaga la caché antes de escribir y el cierre
+  del medio descarga la caché del disco; NVMe, puentes USB y nodos sin
+  pass-through se declaran degradados — vaciados y revalidación compensan y
+  la corrida no se detiene por la declaración, que queda también en el
+  manifiesto. Si regrow apagó la caché, el cierre avisa de que la deja
+  apagada: no la re-activa a espaldas del operario.
+- Menú EXPERT: grupo «Estructuras de arranque» (tecla 8) con Reparar GPT y
+  Reparar sector de arranque. El panel de lanzamiento declara desde dónde se
+  copia, qué respaldo y qué manifiesto quedan, el alcance del MBR protector
+  (`m`) y la partición (`1..9`); `d` alterna ensayo (proyectar sin escribir)
+  y corrida aplicada, que pide la palabra en el propio panel.
+
+### Notes
+
+- Los sectores reparados quedan anotados solo en el manifiesto de la
+  reparación: el mapfile del rescate se abre de solo lectura siempre.
+- La puerta de caché se aplica al cerrar la corrida; el aviso de caché
+  apagada sale también cuando la corrida se interrumpe: lo hecho al medio se
+  dice siempre.
+
 ## [0.9.0-alpha.1] - 2026-12-06
 
 ### Added
