@@ -212,6 +212,8 @@ pub(crate) enum WriteKind {
     Header,
     Array,
     Mbr,
+    BootPrimary,
+    BootBackup,
 }
 
 /// De dónde sale el contenido propuesto: una copia sana contraria o la
@@ -230,9 +232,12 @@ pub(crate) enum OriginRef {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PlanRefusal {
     /// Ninguna copia pasa su CRC de header: no hay header del que reconstruir.
-    NoHealthyHeader,
+    HeaderSourceLost,
     /// Ninguna copia tiene un array sano que copiar: un array no se inventa.
-    NoHealthyArray,
+    ArrayNotRestorable,
+    /// Ninguna copia del arranque parsea y concuerda con la geometría de la
+    /// partición: no hay contraparte verificada de la que copiar.
+    NoBootCounterpart,
 }
 
 fn put_u16(b: &mut [u8], at: usize, v: u16) {
@@ -274,7 +279,7 @@ fn plan_side(
     let mut dest_array_lba: Option<u64> = None;
     if array_needs {
         if !counterpart.entries_crc_ok || counterpart.entries.is_empty() {
-            return Err(PlanRefusal::NoHealthyArray);
+            return Err(PlanRefusal::ArrayNotRestorable);
         }
         dest_array_lba = Some(if !header_needs {
             // nuestro header está sano (CRC pasó): su entries_lba declarado es digno de fe
@@ -300,7 +305,7 @@ fn plan_side(
     if header_needs {
         let anchor = match counterpart.gpt.as_ref() {
             Some(g) if counterpart.header_crc_ok => g,
-            _ => return Err(PlanRefusal::NoHealthyHeader),
+            _ => return Err(PlanRefusal::HeaderSourceLost),
         };
         let dest_header_lba = anchor.alternate_lba; // el alternate sano dice dónde vive nuestro header
         let array_lba = dest_array_lba.unwrap_or_else(|| {
@@ -348,7 +353,7 @@ fn plan_gpt(
             // solo declarado incoherente: sin tabla alguna no se escribe sector 0 a ciegas
             let incoherent = fsops::Mbr::parse(bytes0).map(|m| !m.is_gpt_protective()).unwrap_or(false);
             if incoherent {
-                let anchor = healthy_anchor(v).ok_or(PlanRefusal::NoHealthyHeader)?;
+                let anchor = healthy_anchor(v).ok_or(PlanRefusal::HeaderSourceLost)?;
                 let total = anchor.my_lba.max(anchor.alternate_lba) + 1;
                 let mut mbr = vec![0u8; sector_size];
                 put_u16(&mut mbr, 510, 0xAA55); // marca al final (little endian: 55 AA)
@@ -358,6 +363,164 @@ fn plan_gpt(
                 plan.insert(0, SectorWrite { lba: 0, bytes: mbr, kind: WriteKind::Mbr, origin: OriginRef::HealthyGeometry });
             }
         }
+    }
+    Ok(plan)
+}
+
+// ---- Dictamen y plan de boot sectors (T5, RF-1/2/10) ----------------------
+// Un sector de arranque no tiene CRC propio: su salud se dictamina por dos
+// hechos comprobables — que el BPB parseé y que lo que declara concuerde con
+// la geometría de la partición (dicha por la tabla de particiones, no por
+// él mismo). Y dos copias que difieren byte a byte son, las dos, una señal:
+// en FAT32 y en NTFS el respaldo es una copia idéntica del arranque.
+
+/// Qué par de copias se dictamina: NTFS (arranque + último sector del
+/// volumen) o FAT32 (arranque + respaldo en el offset declarado, `+6`).
+#[allow(dead_code)] // consumido por run_fix en C4
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BootFixKind {
+    Ntfs,
+    Fat32,
+}
+
+/// La partición dentro de la imagen: primer y último sector (inclusive).
+#[allow(dead_code)] // consumido por run_fix en C4
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct BootGeom {
+    base: u64,
+    end: u64,
+}
+
+/// Veredicto de una copia del arranque: parsea su BPB y concuerda con la
+/// geometría de la partición. `differ` registra que las dos copias no son
+/// idénticas: es un hecho observado, jamás una suposición (RF-5 lo muestra).
+#[allow(dead_code)] // consumido por la vista previa (C3) y run_fix en C4
+#[derive(Debug)]
+pub(crate) struct SideVerdict {
+    parses: bool,
+    consistent: bool,
+    bytes: Vec<u8>,
+}
+
+#[allow(dead_code)] // consumido por plan_boot_fix
+impl SideVerdict {
+    fn healthy(&self) -> bool {
+        self.parses && self.consistent
+    }
+}
+
+/// Dictamen del par de arranque. Función pura sobre los bytes ya leídos.
+#[allow(dead_code)] // consumido por run_fix en C4
+#[derive(Debug)]
+pub(crate) struct BootVerdict {
+    kind: BootFixKind,
+    geom: BootGeom,
+    primary: SideVerdict,
+    backup: SideVerdict,
+    /// Las dos copias difieren byte a byte: el manifiesto y la vista previa
+    /// lo declaran; regrow no decide cuál miente por su cuenta.
+    differ: bool,
+}
+
+/// Concuerda lo declarado con la geometría: NTFS dice que su volumen mide
+/// `sectors_nbr + 1` sectores y su respaldo vive al final; FAT32 declara su
+/// total de sectores y dónde guarda el respaldo.
+fn side_consistent(kind: BootFixKind, geom: &BootGeom, bytes: &[u8]) -> bool {
+    let span = geom.end - geom.base;
+    match kind {
+        BootFixKind::Ntfs => match fsops::parse_ntfs_bpb(bytes) {
+            Some(b) => b.sectors_nbr == span,
+            None => false,
+        },
+        BootFixKind::Fat32 => match fsops::parse_fat32_bpb(bytes) {
+            Some(b) => {
+                b.total_sectors == span + 1
+                    && b.backup_boot_offset > 0
+                    && b.backup_boot_offset as u64 <= span
+            }
+            None => false,
+        },
+    }
+}
+
+#[allow(dead_code)] // consumido por verdict_boot
+fn side_verdict(kind: BootFixKind, geom: &BootGeom, bytes: &[u8]) -> SideVerdict {
+    SideVerdict {
+        parses: match kind {
+            BootFixKind::Ntfs => fsops::parse_ntfs_bpb(bytes).is_some(),
+            BootFixKind::Fat32 => fsops::parse_fat32_bpb(bytes).is_some(),
+        },
+        consistent: side_consistent(kind, geom, bytes),
+        bytes: bytes.to_vec(),
+    }
+}
+
+#[allow(dead_code)] // consumido por run_fix en C4
+fn verdict_boot(kind: BootFixKind, primary: &[u8], backup: &[u8], geom: BootGeom) -> BootVerdict {
+    let primary = side_verdict(kind, &geom, primary);
+    let backup = side_verdict(kind, &geom, backup);
+    let differ = primary.bytes != backup.bytes;
+    BootVerdict { kind, geom, primary, backup, differ }
+}
+
+/// Sector donde vive el respaldo FAT32 según una copia sana: si el arranque
+/// está podrido lo dice el propio respaldo (donde efectivamente lo encontramos).
+#[allow(dead_code)] // consumido por plan_boot_fix
+fn fat32_backup_lba(v: &BootVerdict) -> Option<u64> {
+    let offset = fsops::parse_fat32_bpb(&v.primary.bytes)
+        .or_else(|| fsops::parse_fat32_bpb(&v.backup.bytes))
+        .map(|b| b.backup_boot_offset as u64)?;
+    if offset == 0 || v.geom.base + offset > v.geom.end {
+        return None; // declarado fuera de la partición: no se escribe a ciegas
+    }
+    Some(v.geom.base + offset)
+}
+
+/// Plan del par de arranque (RF-10: cada copia es una reparación independiente;
+/// RF-2: solo los dos sectores del par; RF-11: si ya son idénticos y sanos,
+/// cero escrituras). El FSInfo FAT32 no entra: no es una copia de nadie.
+#[allow(dead_code)] // consumido por run_fix en C4
+fn plan_boot_fix(
+    kind: BootFixKind,
+    primary: &[u8],
+    backup: &[u8],
+    geom: &BootGeom,
+) -> Result<Vec<SectorWrite>, PlanRefusal> {
+    let v = verdict_boot(kind, primary, backup, *geom);
+    // Par sano e idéntico: nada que escribir (RF-11).
+    if !v.differ && v.primary.healthy() && v.backup.healthy() {
+        return Ok(Vec::new());
+    }
+    // Dónde vive cada copia. El arranque siempre en `base`; el respaldo lo
+    // declara una copia sana (FAT32) o lo dice la geometría (NTFS: último
+    // sector del volumen).
+    let backup_lba = match kind {
+        BootFixKind::Ntfs => geom.end,
+        BootFixKind::Fat32 => fat32_backup_lba(&v).ok_or(PlanRefusal::NoBootCounterpart)?,
+    };
+    let mut plan = Vec::new();
+    // Fuente digna de fe: la copia que parsea y concuerda con la geometría.
+    // Si ambas concuerdan pero difieren, se prefiere el arranque como fuente
+    // del respaldo — el respaldo es por definición su copia — y la divergencia
+    // se declara en la vista previa y el manifiesto (RF-5), con los bytes
+    // previos guardados para el retroceso (T12).
+    let from_backup = v.backup.healthy() && !v.primary.healthy();
+    let (source, origin) = if from_backup {
+        (&v.backup.bytes, OriginRef::BackupCopy)
+    } else if v.primary.healthy() {
+        (&v.primary.bytes, OriginRef::PrimaryCopy)
+    } else {
+        return Err(PlanRefusal::NoBootCounterpart); // ninguna contraparte verificada
+    };
+    let primary_needs = !v.primary.healthy();
+    // El respaldo se reescribe si está caído, o si el par difiere y el
+    // arranque es la copia digna de fe: el respaldo es por definición su copia.
+    let backup_needs = !v.backup.healthy() || (v.differ && !primary_needs);
+    if primary_needs {
+        plan.push(SectorWrite { lba: geom.base, bytes: source.clone(), kind: WriteKind::BootPrimary, origin });
+    }
+    if backup_needs {
+        plan.push(SectorWrite { lba: backup_lba, bytes: source.clone(), kind: WriteKind::BootBackup, origin });
     }
     Ok(plan)
 }
@@ -629,7 +792,7 @@ mod tests {
         corromper(&mut disk, SS + 24);
         corromper(&mut disk, (n - 1) * SS + 24);
         let r = plan_del(&disk, false);
-        assert!(matches!(r, Err(PlanRefusal::NoHealthyHeader)), "sin contraparte no hay reparación (RF-1)");
+        assert!(matches!(r, Err(PlanRefusal::HeaderSourceLost)), "sin contraparte no hay reparación (RF-1)");
     }
 
     #[test]
@@ -639,7 +802,7 @@ mod tests {
         corromper(&mut disk, 2 * SS + 32);
         corromper(&mut disk, (n - 33) * SS + 32);
         let r = plan_del(&disk, false);
-        assert!(matches!(r, Err(PlanRefusal::NoHealthyArray)), "no se inventa un array: refusal");
+        assert!(matches!(r, Err(PlanRefusal::ArrayNotRestorable)), "no se inventa un array: refusal");
     }
 
     #[test]
@@ -684,5 +847,94 @@ mod tests {
         assert!(mbr.is_gpt_protective(), "entrada 0xEE cubriendo el disco");
         assert_eq!(mbr.entries[0].start_lba, 1);
         assert_eq!(mbr.entries[0].sectors, DISK_SECTORS - 1);
+    }
+
+    // ---- dictamen y plan de boot sectors (T5, RF-1/2/10) ------------------
+
+    fn geom_ntfs() -> BootGeom {
+        BootGeom { base: NTFS_BASE, end: NTFS_LAST }
+    }
+    fn geom_fat() -> BootGeom {
+        BootGeom { base: FAT_BASE, end: 3583 }
+    }
+    fn sector(disk: &[u8], lba: u64) -> Vec<u8> {
+        disk[lba as usize * SS..(lba as usize + 1) * SS].to_vec()
+    }
+
+    #[test]
+    fn plan_boot_ntfs_diff_vacio_si_ambos_sanos() {
+        let disk = disco_gpt_ntfs_fat();
+        let plan = plan_boot_fix(BootFixKind::Ntfs, &sector(&disk, NTFS_BASE), &sector(&disk, NTFS_LAST), &geom_ntfs()).unwrap();
+        assert!(plan.is_empty(), "boot y backup sanos: cero escrituras");
+    }
+
+    #[test]
+    fn plan_boot_ntfs_repara_boot_desde_backup() {
+        let mut disk = disco_gpt_ntfs_fat();
+        corromper(&mut disk, NTFS_BASE as usize * SS + 0x28); // sectors_nbr podrido
+        let plan = plan_boot_fix(BootFixKind::Ntfs, &sector(&disk, NTFS_BASE), &sector(&disk, NTFS_LAST), &geom_ntfs()).unwrap();
+        assert_eq!(plan.len(), 1);
+        assert_eq!(plan[0].lba, NTFS_BASE);
+        assert!(matches!(plan[0].kind, WriteKind::BootPrimary));
+        assert!(matches!(plan[0].origin, OriginRef::BackupCopy));
+        assert_eq!(&plan[0].bytes[..], &sector(&disk, NTFS_LAST)[..]);
+    }
+
+    #[test]
+    fn plan_boot_ntfs_repara_backup_desde_boot() {
+        let mut disk = disco_gpt_ntfs_fat();
+        corromper(&mut disk, NTFS_LAST as usize * SS + 13); // un byte del backup boot
+        let plan = plan_boot_fix(BootFixKind::Ntfs, &sector(&disk, NTFS_BASE), &sector(&disk, NTFS_LAST), &geom_ntfs()).unwrap();
+        assert_eq!(plan.len(), 1);
+        assert_eq!(plan[0].lba, NTFS_LAST, "el backup NTFS vive en el último sector de la partición");
+        assert!(matches!(plan[0].kind, WriteKind::BootBackup));
+        assert!(matches!(plan[0].origin, OriginRef::PrimaryCopy));
+    }
+
+    #[test]
+    fn plan_fat32_repara_respaldo_seis_desde_cero() {
+        let mut disk = disco_gpt_ntfs_fat();
+        corromper(&mut disk, (FAT_BASE as usize + 6) * SS + 0x24); // el respaldo +6 podrido
+        let plan = plan_boot_fix(BootFixKind::Fat32, &sector(&disk, FAT_BASE), &sector(&disk, FAT_BASE + 6), &geom_fat()).unwrap();
+        assert_eq!(plan.len(), 1);
+        assert_eq!(plan[0].lba, FAT_BASE + 6, "el respaldo FAT32 vive en el +6 declarado");
+        assert!(matches!(plan[0].kind, WriteKind::BootBackup));
+        assert!(matches!(plan[0].origin, OriginRef::PrimaryCopy));
+    }
+
+    #[test]
+    fn plan_fat32_repara_cero_desde_respaldo_seis() {
+        let mut disk = disco_gpt_ntfs_fat();
+        corromper(&mut disk, FAT_BASE as usize * SS + 13); // el boot podrido
+        let plan = plan_boot_fix(BootFixKind::Fat32, &sector(&disk, FAT_BASE), &sector(&disk, FAT_BASE + 6), &geom_fat()).unwrap();
+        assert_eq!(plan.len(), 1);
+        assert_eq!(plan[0].lba, FAT_BASE);
+        assert!(matches!(plan[0].kind, WriteKind::BootPrimary));
+        assert!(matches!(plan[0].origin, OriginRef::BackupCopy));
+    }
+
+    #[test]
+    fn plan_boot_rechaza_bpb_incoherente_con_geometría() {
+        // un BPB que parsea pero miente sobre el tamaño del volumen no es
+        // contraparte: se repara DESDE el sano; si ambos mienten, refusal.
+        let disk = disco_gpt_ntfs_fat();
+        let mut boot = sector(&disk, NTFS_BASE);
+        boot[0x2B] = 0x7F; // sectors_nbr enorme: parsea pero miente sobre el volumen
+        let plan = plan_boot_fix(BootFixKind::Ntfs, &boot, &sector(&disk, NTFS_LAST), &geom_ntfs()).unwrap();
+        assert_eq!(plan.len(), 1, "el mentiroso se repara desde el coherente");
+        assert_eq!(plan[0].lba, NTFS_BASE);
+        assert!(matches!(plan[0].origin, OriginRef::BackupCopy));
+        // ambos mentirosos ⇒ refusal sin reparación
+        let r = plan_boot_fix(BootFixKind::Ntfs, &boot, &boot, &geom_ntfs());
+        assert!(matches!(r, Err(PlanRefusal::NoBootCounterpart)), "ninguna contraparte coherente");
+    }
+
+    #[test]
+    fn plan_boot_refusa_cuando_ambos_cayeron() {
+        let mut disk = disco_gpt_ntfs_fat();
+        corromper(&mut disk, FAT_BASE as usize * SS + 13);
+        corromper(&mut disk, (FAT_BASE as usize + 6) * SS + 13);
+        let r = plan_boot_fix(BootFixKind::Fat32, &sector(&disk, FAT_BASE), &sector(&disk, FAT_BASE + 6), &geom_fat());
+        assert!(matches!(r, Err(PlanRefusal::NoBootCounterpart)));
     }
 }
