@@ -31,6 +31,7 @@ pub(crate) mod carve;
 pub(crate) mod config;
 pub(crate) mod engine;
 pub(crate) mod fill;
+pub(crate) mod fix;
 pub(crate) mod fsops;
 pub(crate) mod log;
 pub mod mapfile;
@@ -691,6 +692,7 @@ pub fn run_cli() -> ExitCode {
         "maps" => mapops::cli_maps(&args[1..]),
         "fs" => fsops::cli_fs(&args[1..]),
         "recover" => recover::cli_recover(&args[1..]),
+        "fix" => fix::cli_fix(&args[1..]),
         "prescan" => cli_prescan(&parse_common(&args[1..])),
         "speedtest" => cli_speedtest(&parse_common(&args[1..])),
         "scan" => cli_pass(&parse_common(&args[1..]), RunMode::Scan),

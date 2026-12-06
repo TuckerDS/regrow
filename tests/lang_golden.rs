@@ -166,3 +166,41 @@ fn la_ayuda_del_binario_sale_en_el_idioma_detectado() {
 
     fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn el_verbo_fix_describe_en_el_idioma_detectado() {
+    // T1 (spec 008): `fix` describe en el idioma detectado; la ayuda general
+    // anuncia el verbo; un pedido válido refus honesto sin tocar nada.
+    let dir = dir_de("fix_ayuda");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    let en = regrow(&dir, &["fix"], None);
+    let t_en = texto(&en);
+    assert!(t_en.contains("usage: regrow fix"), "sin LANG: describe en inglés: {t_en}");
+    assert!(t_en.contains("fix gpt") && t_en.contains("bootsector"), "describe ambos objetivos");
+    assert_eq!(en.status.code(), Some(2));
+
+    let es = regrow(&dir, &["fix"], Some("es_MX.UTF-8"));
+    let t_es = texto(&es);
+    assert!(t_es.contains("uso: regrow fix"), "con locale es: describe en español: {t_es}");
+    assert!(t_es.contains("reparación") && t_es.contains("REPARAR"), "la palabra y el verbo en español");
+    assert_eq!(es.status.code(), Some(2));
+
+    // La ayuda general anuncia el verbo nuevo sin tocar las líneas existentes.
+    let ay = regrow(&dir, &["noexiste"], None);
+    assert!(texto(&ay).contains("regrow fix"), "la ayuda general incluye fix");
+
+    // Pedido válido pero aún en construcción (C0): refus 1, cero artefactos.
+    fs::write(dir.join("img.raw"), vec![0u8; 1024]).unwrap();
+    let wip = regrow(&dir, &["fix", "gpt", "img.raw"], None);
+    assert_eq!(wip.status.code(), Some(1), "C0 refus honesto: {:?}", texto(&wip));
+    assert!(texto(&wip).contains("under construction"), "aviso en inglés sin LANG");
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 1, "describe y refus no escriben artefactos");
+
+    let wip_es = regrow(&dir, &["fix", "bootsector", "img.raw", "--partition", "1"], Some("es_MX.UTF-8"));
+    assert_eq!(wip_es.status.code(), Some(1));
+    assert!(texto(&wip_es).contains("construcción"), "aviso en español con locale es");
+
+    fs::remove_dir_all(&dir).ok();
+}
