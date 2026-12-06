@@ -124,6 +124,10 @@ pub struct Gpt {
     pub entries_crc_ok: bool,
     /// Nº de entradas declarado vs. usable según `entry_size`.
     pub entries_declared: u32,
+    /// Tamaño de entrada declarado (≥128): dice cuántos bytes — y por tanto
+    /// cuántos sectores — ocupa el array en este dominio.
+    #[allow(dead_code)] // consumido por array_sectors; la localización lo ejercita en C4 (spec 008)
+    pub entry_size: u32,
 }
 
 fn guid_string(b: &[u8]) -> String {
@@ -213,7 +217,193 @@ pub fn parse_gpt(header: &[u8], entries: &[u8]) -> Option<Gpt> {
         header_crc_ok,
         entries_crc_ok,
         entries_declared: num_entries,
+        entry_size,
     })
+}
+
+// ---- Localización de estructuras (T6, spec 008) ---------------------------
+// Saber DÓNDE vive cada estructura reparable antes de leerla o escribirla.
+// Todo lo que sale de aquí está dicho por el medio: la cabecera GPT parseada
+// (su `my_lba`, su `alternate_lba`, dónde colocó su array y cuántos bytes
+// declaró), la entrada de partición y el offset que el propio BPB sano
+// declara para su respaldo. Lo que el dominio no alcanza o nadie declaró se
+// devuelve `None` y se nombra en `beyond_domain`: sobre eso no se escribe.
+
+/// Cómo se localiza el respaldo del arranque dentro del volumen.
+#[allow(dead_code)] // consumido por structure_lbas, que run_fix usará en C4 (spec 008)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BootBackupRule {
+    /// NTFS: último sector del volumen, o sea el último sector de la partición.
+    LastSectorOfVolume,
+    /// FAT32: offset declarado por un BPB sano (el habitual `+6`).
+    DeclaredOffset(u64),
+}
+
+/// Los LBAs de cada estructura, en LBAs absolutos del dominio. Un `None` es
+/// un hecho declarado («este dominio no llega» / «nadie lo declaró»), jamás
+/// una posición supuesta.
+#[allow(dead_code)] // consumido por run_fix en C4 (spec 008); hasta entonces solo lo ejercitan los tests
+#[derive(Debug, Clone, Default)]
+pub struct StructureLbas {
+    pub protective_mbr: Option<u64>,
+    pub gpt_primary_header: Option<u64>,
+    /// Primer y último sector del array primario (inclusive).
+    pub gpt_primary_array: Option<(u64, u64)>,
+    pub gpt_backup_header: Option<u64>,
+    pub gpt_backup_array: Option<(u64, u64)>,
+    /// Arranque de la partición = LBA 0 de su volumen.
+    pub boot: Option<u64>,
+    pub boot_backup: Option<u64>,
+    /// Qué piezas quedaron fuera del dominio computado (o no están declaradas).
+    pub beyond_domain: Vec<String>,
+}
+
+#[allow(dead_code)] // consumido por structure_lbas, que run_fix usará en C4
+impl StructureLbas {
+    /// Un LBA solo es localizable si el dominio lo alcanza.
+    fn within_domain(&mut self, name: &str, lba: u64, domain_sectors: u64) -> Option<u64> {
+        if lba < domain_sectors {
+            Some(lba)
+        } else {
+            self.beyond_domain.push(name.to_string());
+            None
+        }
+    }
+
+    fn within_domain_span(&mut self, name: &str, span: (u64, u64), domain_sectors: u64) -> Option<(u64, u64)> {
+        if span.1 < domain_sectors {
+            Some(span)
+        } else {
+            self.beyond_domain.push(name.to_string());
+            None
+        }
+    }
+}
+
+/// Sectores que ocupa un array de entradas declarado: `declared × entry_size`
+/// bytes, redondeado hacia arriba al tamaño de sector del dominio.
+#[allow(dead_code)] // consumido por structure_lbas, que run_fix usará en C4
+fn array_sectors(g: &Gpt, sector_size: usize) -> Option<u64> {
+    if sector_size == 0 {
+        return None;
+    }
+    let bytes = g.entries_declared as u64 * g.entry_size as u64;
+    Some(bytes.div_ceil(sector_size as u64).max(1))
+}
+
+/// Localiza las estructuras reparable: protective MBR, las dos cabeceras GPT
+/// con sus arrays, y el par arranque↔respaldo de la partición.
+///
+/// `primary`/`backup` son las cabeceras ya parseadas de cada copia (la que
+/// falló se pasa `None`); cuando falta una, su posición la dice la contraparte
+/// sana por el `alternate_lba` que ella misma declaró, y la colocación de su
+/// array es la canónica respecto a ese header. `part` es la entrada de
+/// partición cuya geometría se respeta; `boot_rule` es la regla del sistema de
+/// archivos detectado, no una suposición.
+#[allow(dead_code)] // consumido por run_fix en C4 (spec 008)
+pub fn structure_lbas(
+    domain_sectors: u64,
+    sector_size: usize,
+    primary: Option<&Gpt>,
+    backup: Option<&Gpt>,
+    part: Option<&GptPartition>,
+    boot_rule: BootBackupRule,
+) -> StructureLbas {
+    let mut out = StructureLbas::default();
+    if sector_size == 0 {
+        // Sin tamaño de sector declarado no se puede saber cuántos sectores
+        // ocupa un array: se declara y se deja de localizar, nada se supone.
+        out.beyond_domain.push("sector_size".to_string());
+    }
+    let mbr = out.within_domain("protective_mbr", 0, domain_sectors);
+    out.protective_mbr = mbr;
+
+    // Cabeceras: lo que cada copia declara; la que falta la ubica su
+    // contraparte sana (el `alternate_lba` que ella declaró es un hecho).
+    let ph_raw = primary.map(|g| g.my_lba).or_else(|| backup.map(|g| g.alternate_lba));
+    let bh_raw = backup.map(|g| g.my_lba).or_else(|| primary.map(|g| g.alternate_lba));
+    let ph = match ph_raw {
+        Some(l) => out.within_domain("gpt_primary_header", l, domain_sectors),
+        None => None,
+    };
+    let bh = match bh_raw {
+        Some(l) => out.within_domain("gpt_backup_header", l, domain_sectors),
+        None => None,
+    };
+    out.gpt_primary_header = ph;
+    out.gpt_backup_header = bh;
+
+    // Arrays: la longitud en bytes la declaró una copia sana (ambas copias
+    // prometen el mismo array). Si la copia está caída, colocación canónica
+    // respecto al header: el primario tras su header; el backup termina justo
+    // antes del suyo.
+    let secs = primary.or(backup).and_then(|g| array_sectors(g, sector_size));
+    if let Some(g) = primary {
+        let kept = secs.map(|s| (g.entries_lba, g.entries_lba + s - 1));
+        match kept {
+            Some(span) => {
+                let kept = out.within_domain_span("gpt_primary_array", span, domain_sectors);
+                out.gpt_primary_array = kept;
+            }
+            None => out.beyond_domain.push("gpt_primary_array".to_string()),
+        }
+    } else if let (Some(h), Some(s)) = (ph_raw, secs) {
+        let span = (h + 1, h + s);
+        let kept = out.within_domain_span("gpt_primary_array", span, domain_sectors);
+        out.gpt_primary_array = kept;
+    } else if ph_raw.is_some() {
+        out.beyond_domain.push("gpt_primary_array".to_string());
+    }
+
+    if let Some(g) = backup {
+        let declared = secs.map(|s| (g.entries_lba, g.entries_lba + s - 1));
+        match declared {
+            Some(span) => {
+                let kept = out.within_domain_span("gpt_backup_array", span, domain_sectors);
+                out.gpt_backup_array = kept;
+            }
+            None => out.beyond_domain.push("gpt_backup_array".to_string()),
+        }
+    } else if let (Some(h), Some(s)) = (bh_raw, secs) {
+        if h >= s {
+            let span = (h - s, h - 1);
+            let kept = out.within_domain_span("gpt_backup_array", span, domain_sectors);
+            out.gpt_backup_array = kept;
+        } else {
+            out.beyond_domain.push("gpt_backup_array".to_string());
+        }
+    } else if bh_raw.is_some() {
+        out.beyond_domain.push("gpt_backup_array".to_string());
+    }
+
+    // El par de arranque de la partición.
+    if let Some(p) = part {
+        if p.start_lba <= p.end_lba {
+            let base = out.within_domain("boot", p.start_lba, domain_sectors);
+            out.boot = base;
+            let at = match boot_rule {
+                BootBackupRule::LastSectorOfVolume => Some(p.end_lba),
+                BootBackupRule::DeclaredOffset(o) => {
+                    if o == 0 || p.start_lba.saturating_add(o) > p.end_lba {
+                        None // declarado fuera del volumen: no se escribe a ciegas
+                    } else {
+                        Some(p.start_lba + o)
+                    }
+                }
+            };
+            match at {
+                Some(l) => {
+                    let kept = out.within_domain("boot_backup", l, domain_sectors);
+                    out.boot_backup = kept;
+                }
+                None => out.beyond_domain.push("boot_backup".to_string()),
+            }
+        } else {
+            out.beyond_domain.push("boot".to_string());
+            out.beyond_domain.push("boot_backup".to_string());
+        }
+    }
+    out
 }
 
 // ------------------------------------------------------------- BPB NTFS ------
@@ -4152,6 +4342,141 @@ pub(crate) mod tests {
         ]);
         // registros 100..103 fusionados; runs lcn*8; el hueco sparse no reclama.
         assert_eq!(claimed_runs(&w, &layout), vec![(64, 8), (100, 3), (160, 24), (240, 8)]);
+    }
+
+    // ---- localización de LBAs de estructura (T6, spec 008) ----------------
+
+    /// Cabecera GPT declarada a voluntad, con sus CRC reales, y su array de
+    /// entradas (todo vacío = sin particiones: la localización no las necesita).
+    fn gpt_declarada(my_lba: u64, alternate_lba: u64, entries_lba: u64, n: u32, entry_size: u32) -> (Vec<u8>, Vec<u8>) {
+        let mut h = vec![0u8; 512];
+        h[0..8].copy_from_slice(b"EFI PART");
+        h[8..12].copy_from_slice(&0x0001_0000u32.to_le_bytes());
+        h[12..16].copy_from_slice(&92u32.to_le_bytes());
+        h[24..32].copy_from_slice(&my_lba.to_le_bytes());
+        h[32..40].copy_from_slice(&alternate_lba.to_le_bytes());
+        h[40..48].copy_from_slice(&(entries_lba + 1).to_le_bytes());
+        h[48..56].copy_from_slice(&(alternate_lba.saturating_sub(1)).to_le_bytes());
+        h[56..72].copy_from_slice(&[0xAAu8; 16]);
+        h[72..80].copy_from_slice(&entries_lba.to_le_bytes());
+        h[80..84].copy_from_slice(&n.to_le_bytes());
+        h[84..88].copy_from_slice(&entry_size.to_le_bytes());
+        let e = vec![0u8; (n * entry_size) as usize];
+        let arr_crc = crc32(&e);
+        h[88..92].copy_from_slice(&arr_crc.to_le_bytes());
+        let hdr_crc = crc32(&h[..92]);
+        h[16..20].copy_from_slice(&hdr_crc.to_le_bytes());
+        (h, e)
+    }
+
+    fn particion(start_lba: u64, end_lba: u64) -> GptPartition {
+        GptPartition {
+            type_guid: "ebd0a0a2-b9e5-4433-87c0-68b6b72699c7".to_string(),
+            unique_guid: "11111111-1111-1111-1111-111111111111".to_string(),
+            name: String::new(),
+            start_lba,
+            end_lba,
+            attrs: 0,
+        }
+    }
+
+    #[test]
+    fn structure_lbas_localizan_el_layout_canonico_de_512() {
+        let (hp, ep) = gpt_declarada(1, 4095, 2, 128, 128);
+        let (hb, eb) = gpt_declarada(4095, 1, 4063, 128, 128);
+        let p = parse_gpt(&hp, &ep).expect("cabecera primaria debe parsear");
+        let b = parse_gpt(&hb, &eb).expect("cabecera backup debe parsear");
+        let part = particion(2048, 3071);
+        let s = structure_lbas(4096, 512, Some(&p), Some(&b), Some(&part), BootBackupRule::LastSectorOfVolume);
+        assert_eq!(s.protective_mbr, Some(0));
+        assert_eq!(s.gpt_primary_header, Some(1));
+        assert_eq!(s.gpt_primary_array, Some((2, 33)), "128×128 = 32 sectores de 512");
+        assert_eq!(s.gpt_backup_header, Some(4095));
+        assert_eq!(s.gpt_backup_array, Some((4063, 4094)), "el array backup termina justo antes de su header");
+        assert_eq!(s.boot, Some(2048), "el arranque es el LBA 0 del volumen");
+        assert_eq!(s.boot_backup, Some(3071), "NTFS: último sector del volumen");
+        assert!(s.beyond_domain.is_empty(), "nada declarado fuera del dominio");
+    }
+
+    #[test]
+    fn structure_lbas_localizan_el_layout_canonico_de_4kn() {
+        // Mismo disco declarado con sectores de 4096: los 16 KiB del array son
+        // 4 sectores, no 32. La localización respeta el tamaño del dominio.
+        let (hp, ep) = gpt_declarada(1, 4095, 2, 128, 128);
+        let (hb, eb) = gpt_declarada(4095, 1, 4091, 128, 128);
+        let p = parse_gpt(&hp, &ep).unwrap();
+        let b = parse_gpt(&hb, &eb).unwrap();
+        let part = particion(2048, 3071);
+        let s = structure_lbas(4096, 4096, Some(&p), Some(&b), Some(&part), BootBackupRule::LastSectorOfVolume);
+        assert_eq!(s.gpt_primary_array, Some((2, 5)));
+        assert_eq!(s.gpt_backup_array, Some((4091, 4094)));
+        assert_eq!(s.boot, Some(2048));
+        assert_eq!(s.boot_backup, Some(3071));
+        assert!(s.beyond_domain.is_empty());
+    }
+
+    #[test]
+    fn structure_lbas_lee_el_offset_de_respaldo_que_declara_el_bpb() {
+        // FAT32: el respaldo no está al final del volumen sino donde el propio
+        // BPB sano lo declara (`+6`).
+        let (hp, ep) = gpt_declarada(1, 4095, 2, 128, 128);
+        let g = parse_gpt(&hp, &ep).unwrap();
+        let part = particion(3072, 3583);
+        let s = structure_lbas(4096, 512, Some(&g), None, Some(&part), BootBackupRule::DeclaredOffset(6));
+        assert_eq!(s.boot, Some(3072));
+        assert_eq!(s.boot_backup, Some(3078), "base + 6, dicho por el BPB");
+    }
+
+    #[test]
+    fn structure_lbas_espejan_la_copia_sana_cuando_falta_la_otra() {
+        // Solo la copia primaria declara: el par backup se localiza donde la
+        // primaria dice que vive su contraparte (alternate_lba) y con la
+        // colocación canónica respecto a ese header.
+        let (hp, ep) = gpt_declarada(1, 4095, 2, 128, 128);
+        let p = parse_gpt(&hp, &ep).unwrap();
+        let s = structure_lbas(4096, 512, Some(&p), None, None, BootBackupRule::LastSectorOfVolume);
+        assert_eq!(s.gpt_backup_header, Some(4095));
+        assert_eq!(s.gpt_backup_array, Some((4063, 4094)));
+        assert_eq!(s.boot, None, "sin partición declarada no se localiza arranque alguno");
+        assert_eq!(s.boot_backup, None);
+
+        // Y al revés: solo la copia backup declara.
+        let (hb, eb) = gpt_declarada(4095, 1, 4063, 128, 128);
+        let b = parse_gpt(&hb, &eb).unwrap();
+        let s = structure_lbas(4096, 512, None, Some(&b), None, BootBackupRule::LastSectorOfVolume);
+        assert_eq!(s.gpt_primary_header, Some(1));
+        assert_eq!(s.gpt_primary_array, Some((2, 33)));
+    }
+
+    #[test]
+    fn structure_lbas_declaran_lo_que_el_dominio_no_alcanza() {
+        // Dominio de 1000 sectores con una tabla que habla de un disco de 4096
+        // y una partición que empieza más allá: lo inalcanzable se declara,
+        // jamás se inventa ni se recorta a un valor plausible.
+        let (hp, ep) = gpt_declarada(1, 4095, 2, 128, 128);
+        let p = parse_gpt(&hp, &ep).unwrap();
+        let part = particion(2048, 3071);
+        let s = structure_lbas(1000, 512, Some(&p), None, Some(&part), BootBackupRule::LastSectorOfVolume);
+        assert_eq!(s.protective_mbr, Some(0));
+        assert_eq!(s.gpt_primary_header, Some(1));
+        assert_eq!(s.gpt_primary_array, Some((2, 33)), "dentro del dominio: alcanzable");
+        assert_eq!(s.gpt_backup_header, None);
+        assert_eq!(s.gpt_backup_array, None);
+        assert_eq!(s.boot, None);
+        assert_eq!(s.boot_backup, None);
+        assert!(s.beyond_domain.contains(&"gpt_backup_header".to_string()));
+        assert!(s.beyond_domain.contains(&"boot".to_string()));
+        assert!(s.beyond_domain.contains(&"boot_backup".to_string()));
+    }
+
+    #[test]
+    fn structure_lbas_sin_tamaño_de_sector_no_inventan_posiciones() {
+        let (hp, ep) = gpt_declarada(1, 4095, 2, 128, 128);
+        let p = parse_gpt(&hp, &ep).unwrap();
+        let s = structure_lbas(4096, 0, Some(&p), None, None, BootBackupRule::LastSectorOfVolume);
+        assert_eq!(s.gpt_primary_header, Some(1), "el header lo declara la propia cabecera");
+        assert_eq!(s.gpt_primary_array, None, "sin tamaño de sector no se sabe cuántos sectores ocupa el array");
+        assert!(s.beyond_domain.contains(&"sector_size".to_string()));
     }
 }
 
