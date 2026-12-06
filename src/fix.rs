@@ -1948,6 +1948,109 @@ mod tests {
         }
     }
 
+    // ---- end-to-end e idempotencia (T11, RF-2, RF-3, RF-8, RF-11) --------
+
+    /// Sector n-éssimo de un archivo-imagen.
+    fn sector_de_bytes(v: &[u8], lba: usize) -> &[u8] {
+        &v[lba * SS..(lba + 1) * SS]
+    }
+
+    /// El `sector` declarado en una línea de escrituras del manifiesto.
+    fn sector_de_la_línea(linea: &str) -> u64 {
+        let resto = linea.split("\"sector\":").nth(1).unwrap();
+        resto.chars().take_while(|c| c.is_ascii_digit()).collect::<String>().parse().unwrap()
+    }
+
+    #[test]
+    fn fix_gpt_deja_el_destino_idéntico_a_la_copia_sana() {
+        let sano = disco_gpt_ntfs_fat();
+        // header Y array primarios podridos: la reparación debe dejar el
+        // destino byte a byte como el disco sano de nacimiento
+        let img = img_corrupta("t11_ident", &[SS + 24, 3 * SS + 7]);
+        let code = cli_fix_with(&[arg("gpt"), img.to_string_lossy().into_owned(), arg("--yes")], &|| None);
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert_eq!(std::fs::read(&img).unwrap(), sano, "el destino quedó idéntico a la copia sana");
+        limpiar(&img);
+    }
+
+    #[test]
+    fn fix_manifiesto_verifica_posterior_en_el_destino_y_anterior_en_el_respaldo() {
+        let img = img_corrupta("t11_man", &[SS + 24]);
+        let code = cli_fix_with(&[arg("gpt"), img.to_string_lossy().into_owned(), arg("--yes")], &|| None);
+        assert_eq!(code, ExitCode::SUCCESS);
+        let dir = img.parent().unwrap();
+        let destino = std::fs::read(&img).unwrap();
+        let respaldo = std::fs::read(dir.join("disco.raw.fix-respaldo")).unwrap();
+        let man = std::fs::read_to_string(dir.join("disco.raw.fix-manifiesto")).unwrap();
+        let lineas: Vec<&str> = man.lines().filter(|l| l.contains("\"registro\":\"escritura\"")).collect();
+        assert!(!lineas.is_empty(), "hay escrituras que verificar");
+        for linea in lineas {
+            let lba = sector_de_la_línea(linea) as usize;
+            let anterior = valor(linea, "anterior");
+            let posterior = valor(linea, "posterior");
+            assert_eq!(posterior, hash_hex(crc32(sector_de_bytes(&destino, lba))), "posterior = lo que quedó escrito en el sector {lba}");
+            assert_eq!(anterior, hash_hex(crc32(sector_de_bytes(&respaldo, lba))), "anterior = lo que guarda el respaldo en el sector {lba}");
+        }
+        limpiar(&img);
+    }
+
+    #[test]
+    fn fix_segunda_pasada_tras_reparar_declara_estructura_sana_sin_reescribir() {
+        let img = img_corrupta("t11_idem2", &[SS + 24]);
+        let code = cli_fix_with(&[arg("gpt"), img.to_string_lossy().into_owned(), arg("--yes")], &|| None);
+        assert_eq!(code, ExitCode::SUCCESS);
+        let dir = img.parent().unwrap();
+        let bytes1 = std::fs::read(&img).unwrap();
+        let man1 = std::fs::read_to_string(dir.join("disco.raw.fix-manifiesto")).unwrap();
+        // segunda pasada sobre el destino ya reparado
+        let code = cli_fix_with(&[arg("gpt"), img.to_string_lossy().into_owned(), arg("--yes")], &|| None);
+        assert_eq!(code, ExitCode::SUCCESS, "RF-11: estructura sana");
+        assert_eq!(std::fs::read(&img).unwrap(), bytes1, "la segunda pasada no escribe");
+        assert_eq!(std::fs::read_to_string(dir.join("disco.raw.fix-manifiesto")).unwrap(), man1, "el manifiesto de la corrida real no se toca");
+        assert_eq!(std::fs::read_dir(dir).unwrap().count(), 3, "imagen + sidecar + manifiesto, nada más");
+        limpiar(&img);
+    }
+
+    #[test]
+    fn fix_bootsector_ntfs_repara_el_respaldo_desde_el_arranque_sano() {
+        // dirección contraria: el arranque primario está sano, el respaldo del
+        // volumen está podrido ⇒ se repara EL RESPALDO desde el primario
+        let sano = disco_gpt_ntfs_fat();
+        let img = img_corrupta("t11_ntfs_rev", &[NTFS_LAST as usize * SS + 40]);
+        let code = cli_fix_with(
+            &[
+                arg("bootsector"),
+                img.to_string_lossy().into_owned(),
+                arg("--partition"),
+                arg("1"),
+                arg("--yes"),
+            ],
+            &|| None,
+        );
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert_eq!(std::fs::read(&img).unwrap(), sano, "el respaldo quedó idéntico al arranque sano");
+        limpiar(&img);
+    }
+
+    #[test]
+    fn fix_bootsector_fat32_repara_el_respaldo_mas_seis_desde_el_arranque() {
+        let sano = disco_gpt_ntfs_fat();
+        let img = img_corrupta("t11_fat_rev", &[(FAT_BASE as usize + 6) * SS + 40]);
+        let code = cli_fix_with(
+            &[
+                arg("bootsector"),
+                img.to_string_lossy().into_owned(),
+                arg("--partition"),
+                arg("2"),
+                arg("--yes"),
+            ],
+            &|| None,
+        );
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert_eq!(std::fs::read(&img).unwrap(), sano, "el +6 quedó idéntico al sector 0 sano");
+        limpiar(&img);
+    }
+
     // ---- ejecución real (T10, RF-2..7, RF-11, D1, D2, D6) ----------------
 
     /// Imagen del banco en archivo, con los bytes indicados podridos.
