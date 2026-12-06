@@ -1208,7 +1208,7 @@ fn run_fix_with(a: &FixArgs, ask: &dyn Fn() -> Option<String>) -> ExitCode {
         eprintln_safe!("{}", catalog::t("fix_boot_differ"));
     }
     // 5. Puerta de caché (RF-6, D5): gobernarla o declararla — jamás refus.
-    let degraded = cache_step(&mut dom, a.dry_run);
+    let cache = cache_step(&mut dom, a.dry_run);
     execute_plan(
         a,
         &mut dom,
@@ -1216,7 +1216,8 @@ fn run_fix_with(a: &FixArgs, ask: &dyn Fn() -> Option<String>) -> ExitCode {
         RunPlan {
             dominio: &dominio,
             plan: &plan,
-            degraded,
+            degraded: cache.degraded,
+            disabled: cache.disabled,
             target_token: match a.target {
                 Target::Gpt => "gpt",
                 Target::Bootsector => "bootsector",
@@ -1230,41 +1231,69 @@ fn run_fix_with(a: &FixArgs, ask: &dyn Fn() -> Option<String>) -> ExitCode {
 /// Puerta de caché: gobernar la caché del disco o declarar la degradación
 /// (jamás refus, D5). Devuelve la clave del catálogo de la degradación
 /// declarada, si la hubo — el manifiesto la registra antes de escribir.
-fn cache_step(dom: &mut FixDomain, dry: bool) -> Option<&'static str> {
-    let gate = cache_gate(&dom.kind);
-    match &gate {
+/// Qué resultó de la puerta de caché: la degradación declarada (un hecho del
+/// medio, dicho también en ensayo) y si regrow logró apagar la caché — el cierre
+/// tiene que anunciar que quedó apagada (RF-6).
+struct CacheRun {
+    degraded: Option<&'static str>,
+    disabled: bool,
+}
+
+fn cache_step(dom: &mut FixDomain, dry: bool) -> CacheRun {
+    match cache_gate(&dom.kind) {
         CacheDecision::Disabled => {
             // Un ensayo no empuja una orden SET FEATURES: la puerta se declara.
             if dry {
                 println_safe!("{}", catalog::t("fix_cache_dry"));
-                return None;
+                return CacheRun { degraded: None, disabled: false };
             }
             println_safe!("{}", catalog::t("fix_cache_disabled"));
             match dom.src.disable_write_cache(Duration::from_secs(30)) {
-                Ok(()) => None,
+                Ok(()) => CacheRun { degraded: None, disabled: true },
                 Err(_) => {
                     eprintln_safe!("{}", catalog::t("fix_cache_set_failed"));
-                    Some("fix_cache_set_failed")
+                    CacheRun {
+                        degraded: Some("fix_cache_set_failed"),
+                        disabled: false,
+                    }
                 }
             }
         }
-        // El medio degradado se declara también en ensayo (es un hecho del
-        // medio), pero solo la corrida real tiene manifiesto donde registrarlo.
+        // D5: el medio que no deja gobernar su caché se DECLARA degradado y la
+        // corrida sigue; jamás es refus. Es un hecho del medio, así que se dice
+        // también en el ensayo.
         CacheDecision::Degraded(k) => {
             eprintln_safe!("{}", catalog::t(k));
-            cache_record(&gate, dry)
+            CacheRun { degraded: Some(k), disabled: false }
         }
-        CacheDecision::NotApplicable => None,
+        CacheDecision::NotApplicable => CacheRun { degraded: None, disabled: false },
     }
 }
 
-/// Qué degradación debe anotar el manifiesto. En ensayo no hay manifiesto: la
-/// degradación se declara por pantalla y no se registra en ninguna parte.
-fn cache_record(gate: &CacheDecision, dry: bool) -> Option<&'static str> {
-    match gate {
-        CacheDecision::Degraded(k) if !dry => Some(k),
-        _ => None,
+/// Decisión de cierre (RF-6): si regrow apagó la caché del medio, la deja
+/// apagada y lo dice. No existe camino que la re-active a escondidas — el
+/// operario decide. Si no se tocó nada, no se anuncia nada.
+fn cache_close(disabled: bool) -> Option<&'static str> {
+    if disabled {
+        Some("fix_cache_left_off")
+    } else {
+        None
     }
+}
+
+/// La vista previa con la degradación de caché pegada a la cabecera: la
+/// proyección y su degradación se leen juntas (RF-6). Sin degradación no se
+/// inventa ninguna fila.
+fn preview_block(
+    plan: &[SectorWrite],
+    map_state: &dyn Fn(u64) -> Option<char>,
+    degraded: Option<&'static str>,
+) -> Vec<String> {
+    let mut v = render_preview(plan, SECTOR_SIZE, map_state);
+    if let Some(k) = degraded {
+        v.insert(1, catalog::tf("fix_preview_degraded", &[&catalog::t(k)]));
+    }
+    v
 }
 
 /// Ruta del respaldo por sector. Por defecto un sidecar junto al dominio;
@@ -1289,6 +1318,9 @@ struct RunPlan<'a> {
     plan: &'a [SectorWrite],
     /// Degradación de caché declarada (RF-6), si la hubo.
     degraded: Option<&'static str>,
+    /// La puerta logró apagar la caché del medio: el cierre debe decir que
+    /// quedó apagada (RF-6).
+    disabled: bool,
     /// Token del objetivo para la cabecera del manifiesto (`retroceso` en el
     /// retroceso).
     target_token: &'static str,
@@ -1308,7 +1340,7 @@ fn execute_plan(
     ask: &dyn Fn() -> Option<String>,
     run: RunPlan<'_>,
 ) -> ExitCode {
-    let RunPlan { dominio, plan, degraded, target_token, manifest_path, revalidate } = run;
+    let RunPlan { dominio, plan, degraded, disabled, target_token, manifest_path, revalidate } = run;
     // 6. Vista previa sector a sector, anotada con el mapa si se dio (RF-5).
     let map = match &a.map {
         Some(p) => match MapFile::load(p) {
@@ -1322,7 +1354,7 @@ fn execute_plan(
             .and_then(|m| m.entries().iter().find(|e| e.start <= lba && lba < e.start + e.len))
             .map(|e| e.status.char())
     };
-    for line in render_preview(plan, SECTOR_SIZE, &map_state) {
+    for line in preview_block(plan, &map_state, degraded) {
         println_safe!("{}", line);
     }
     // 7. Ensayo: cero escrituras, cero respaldos, cero manifiestos.
@@ -1364,6 +1396,11 @@ fn execute_plan(
             // lo ya ejecutado queda declarado aunque la corrida se corte
             let _ = finish_manifest(&manifest_path, &session, records);
         }
+        // RF-6: aunque la corrida se corte, lo que la puerta hizo al medio se
+        // dice: una caché apagada queda apagada también en el abort.
+        if let Some(k) = cache_close(disabled) {
+            eprintln_safe!("{}", catalog::t(k));
+        }
         fix_refusal(msg)
     };
     for w in plan {
@@ -1401,7 +1438,15 @@ fn execute_plan(
     // regrow no la re-activa: RF-6).
     let _ = dom.src.sync_to_media(true);
     if let Err(e) = finish_manifest(&manifest_path, &session, &records) {
+        if let Some(k) = cache_close(disabled) {
+            eprintln_safe!("{}", catalog::t(k));
+        }
         return fix_refusal(catalog::tf("write_err", &[&manifest_path.display(), &e]));
+    }
+    // RF-6: lo que la puerta hizo al medio se dice al cerrar, antes de cualquier
+    // otra conclusión. regrow no re-activa la caché: el operario decide.
+    if let Some(k) = cache_close(disabled) {
+        println_safe!("{}", catalog::t(k));
     }
     // 11. Relectura + re-dictamen completo (T12, RF-7): la reparación queda
     // confirmada cuando el nuevo dictamen no proyecta ninguna escritura. Si
@@ -1525,7 +1570,7 @@ fn run_restore(
     if ya_restaurados > 0 {
         eprintln_safe!("{}", catalog::tf("fix_restore_skipped", &[&ya_restaurados, &declaradas]));
     }
-    let degraded = cache_step(dom, a.dry_run);
+    let cache = cache_step(dom, a.dry_run);
     execute_plan(
         a,
         dom,
@@ -1533,7 +1578,8 @@ fn run_restore(
         RunPlan {
             dominio,
             plan: &plan,
-            degraded,
+            degraded: cache.degraded,
+            disabled: cache.disabled,
             target_token: "retroceso",
             manifest_path: PathBuf::from(format!("{dominio}.fix-retroceso-manifiesto")),
             revalidate: false,
@@ -2160,12 +2206,89 @@ mod tests {
     }
 
     #[test]
-    fn la_degradación_de_caché_solo_se_registra_cuando_hay_escrituras() {
-        let nvme = cache_gate(&DevKind::Nvme);
-        assert_eq!(cache_record(&nvme, false), Some("fix_cache_nvme"), "la corrida real la anota");
-        assert_eq!(cache_record(&nvme, true), None, "el ensayo la declara pero no la registra");
-        assert_eq!(cache_record(&cache_gate(&DevKind::Ata), true), None);
-        assert_eq!(cache_record(&cache_gate(&DevKind::Image), false), None);
+    fn la_decisión_de_cierre_deja_la_caché_apagada_y_lo_declara() {
+        // RF-6: si regrow apagó la caché, la deja apagada y lo dice. No existe
+        // camino alguno que la re-active: el operario decide.
+        assert_eq!(cache_close(true), Some("fix_cache_left_off"), "apagada: aviso explícito");
+        assert_eq!(cache_close(false), None, "si no se tocó, no se anuncia nada");
+        // el aviso existe en los dos idiomas del catálogo
+        assert!(catalog::text_for(catalog::Lang::En, "fix_cache_left_off").contains("does not re-enable"));
+        assert!(catalog::text_for(catalog::Lang::Es, "fix_cache_left_off").contains("no la re-activa"));
+    }
+
+    #[test]
+    fn la_vista_previa_lleva_la_degradación_de_caché_en_el_mismo_bloque() {
+        let plan = vec![SectorWrite {
+            lba: 1,
+            bytes: vec![0u8; SS],
+            kind: WriteKind::Header,
+            origin: OriginRef::BackupCopy,
+            current_hash: 0,
+        }];
+        let sin = |_: u64| None;
+        let v = preview_block(&plan, &sin, Some("fix_cache_nvme"));
+        assert!(v[0].contains("planned writes"), "la cabecera primero: {v:#?}");
+        assert!(v[1].contains("nvme") || v[1].contains("cache"), "la degradación pegada a la proyección: {v:#?}");
+        assert!(v.iter().any(|l| l.contains("sector 1")), "la fila sector a sector sigue: {v:#?}");
+        // sin degradación, el bloque no inventa ninguna fila
+        let limpio = preview_block(&plan, &sin, None);
+        assert_eq!(limpio.len(), v.len() - 1, "{limpio:#?} vs {v:#?}");
+        assert!(!limpio.iter().any(|l| l.contains("cache") || l.contains("caché")), "{limpio:#?}");
+    }
+
+    #[test]
+    fn el_nodo_crudo_sin_control_de_caché_se_declara_y_aún_así_repara() {
+        // D5 / RF-6 sobre un nodo crudo sintético (archivo, sin SG_IO): la puerta
+        // DECLARA su degradación y la corrida sigue; jamás es refus.
+        let dir = std::env::temp_dir().join(format!("regrow_fix_lab_t14_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let nodo = dir.join("nodo-sintetico.raw");
+        std::fs::write(&nodo, disco_gpt_ntfs_fat()).unwrap();
+        // podrir el header primario: hay contraparte sana
+        {
+            let mut v = std::fs::read(&nodo).unwrap();
+            corromper(&mut v, SS + 24);
+            std::fs::write(&nodo, &v).unwrap();
+        }
+        let corruptos = std::fs::read(&nodo).unwrap();
+        let dev = nodo.to_string_lossy().into_owned();
+        let code = cli_fix_with(&[arg("gpt"), arg("--dev"), dev.clone(), arg("--yes")], &|| None);
+        assert_eq!(code, ExitCode::SUCCESS, "la degradación no puede ser un refus: {dev}");
+        let man = std::fs::read_to_string(format!("{dev}.fix-manifiesto")).unwrap();
+        assert!(man.contains("\"degradacion\":\"fix_cache_unknown\""), "la degradación queda en el manifiesto: {man}");
+        let sesion = man.lines().next().unwrap();
+        assert!(sesion.contains("\"registro\":\"sesion\""), "{sesion}");
+        // y cada escritura la carga también
+        let linea = man.lines().find(|l| l.contains("\"registro\":\"escritura\"")).unwrap();
+        assert!(linea.contains("\"degradacion\":\"fix_cache_unknown\""), "{linea}");
+        // el destino quedó reparado pese a la degradación declarada
+        assert_ne!(std::fs::read(&nodo).unwrap(), corruptos);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn el_ensayo_sobre_nodo_crudo_declara_la_degradación_sin_tocar_nada() {
+        let dir = std::env::temp_dir().join(format!("regrow_fix_lab_t14_dry_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let nodo = dir.join("nodo-sintetico.raw");
+        std::fs::write(&nodo, disco_gpt_ntfs_fat()).unwrap();
+        {
+            let mut v = std::fs::read(&nodo).unwrap();
+            corromper(&mut v, SS + 24);
+            std::fs::write(&nodo, &v).unwrap();
+        }
+        let antes = std::fs::read(&nodo).unwrap();
+        let dev = nodo.to_string_lossy().into_owned();
+        let code = cli_fix_with(
+            &[arg("gpt"), arg("--dev"), dev.clone(), arg("--dry-run")],
+            &ask_reparar,
+        );
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert_eq!(std::fs::read(&nodo).unwrap(), antes, "el ensayo no escribe");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "ensayo: cero sidecars ni manifiestos");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -2550,6 +2673,7 @@ mod tests {
                 dominio: &dominio,
                 plan: &solo_header,
                 degraded: None,
+                disabled: false,
                 target_token: "gpt",
                 manifest_path: ruta_manifiesto(&img, "fix-manifiesto"),
                 revalidate: true,
