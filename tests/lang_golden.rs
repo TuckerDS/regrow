@@ -170,7 +170,7 @@ fn la_ayuda_del_binario_sale_en_el_idioma_detectado() {
 #[test]
 fn el_verbo_fix_describe_en_el_idioma_detectado() {
     // T1 (spec 008): `fix` describe en el idioma detectado; la ayuda general
-    // anuncia el verbo; un pedido válido refus honesto sin tocar nada.
+    // anuncia el verbo; un pedido válido sin contraparte sana refus honesto.
     let dir = dir_de("fix_ayuda");
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
@@ -179,6 +179,7 @@ fn el_verbo_fix_describe_en_el_idioma_detectado() {
     let t_en = texto(&en);
     assert!(t_en.contains("usage: regrow fix"), "sin LANG: describe en inglés: {t_en}");
     assert!(t_en.contains("fix gpt") && t_en.contains("bootsector"), "describe ambos objetivos");
+    assert!(t_en.contains("--dry-run") && t_en.contains("--backup"), "describe las banderas que existen");
     assert_eq!(en.status.code(), Some(2));
 
     let es = regrow(&dir, &["fix"], Some("es_MX.UTF-8"));
@@ -191,16 +192,78 @@ fn el_verbo_fix_describe_en_el_idioma_detectado() {
     let ay = regrow(&dir, &["noexiste"], None);
     assert!(texto(&ay).contains("regrow fix"), "la ayuda general incluye fix");
 
-    // Pedido válido pero aún en construcción (C0): refus 1, cero artefactos.
+    // Pedido válido sobre un disco sin ninguna copia sana (T10): refus 1 con
+    // el diagnóstico, cero artefactos.
     fs::write(dir.join("img.raw"), vec![0u8; 1024]).unwrap();
-    let wip = regrow(&dir, &["fix", "gpt", "img.raw"], None);
-    assert_eq!(wip.status.code(), Some(1), "C0 refus honesto: {:?}", texto(&wip));
-    assert!(texto(&wip).contains("under construction"), "aviso en inglés sin LANG");
-    assert_eq!(fs::read_dir(&dir).unwrap().count(), 1, "describe y refus no escriben artefactos");
+    let neg = regrow(&dir, &["fix", "gpt", "img.raw"], None);
+    assert_eq!(neg.status.code(), Some(1), "sin contraparte sana: refus honesto: {:?}", texto(&neg));
+    assert!(texto(&neg).contains("no healthy GPT copy"), "diagnóstico en inglés sin LANG");
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 1, "el refus no escribe artefactos");
 
-    let wip_es = regrow(&dir, &["fix", "bootsector", "img.raw", "--partition", "1"], Some("es_MX.UTF-8"));
-    assert_eq!(wip_es.status.code(), Some(1));
-    assert!(texto(&wip_es).contains("construcción"), "aviso en español con locale es");
+    let neg_es = regrow(&dir, &["fix", "bootsector", "img.raw", "--partition", "1"], Some("es_MX.UTF-8"));
+    assert_eq!(neg_es.status.code(), Some(1));
+    assert!(texto(&neg_es).contains("partición"), "diagnóstico en español con locale es");
+
+    fs::remove_dir_all(&dir).ok();
+}
+
+/// Disco GPT mínimo y sano, construido con el propio crc32 de regrow:
+/// protective MBR, header primario en LBA 1 con su array (2..33) y la copia
+/// backup con el suyo (n-33..n-2 y header en n-1).
+fn disco_gpt(sectors: u64) -> Vec<u8> {
+    let mut d = vec![0u8; (sectors as usize) * 512];
+    d[510] = 0x55;
+    d[511] = 0xAA;
+    d[446 + 4] = 0xEE; // entrada protectora
+    let mk = |d: &mut Vec<u8>, my: u64, alt: u64, elba: u64| {
+        let o = (my as usize) * 512;
+        d[o..o + 8].copy_from_slice(b"EFI PART");
+        d[o + 8..o + 12].copy_from_slice(&0x0001_0000u32.to_le_bytes());
+        d[o + 12..o + 16].copy_from_slice(&92u32.to_le_bytes());
+        d[o + 24..o + 32].copy_from_slice(&my.to_le_bytes());
+        d[o + 32..o + 40].copy_from_slice(&alt.to_le_bytes());
+        d[o + 40..o + 48].copy_from_slice(&(elba + 1).to_le_bytes());
+        d[o + 48..o + 56].copy_from_slice(&alt.saturating_sub(1).to_le_bytes());
+        d[o + 56..o + 72].copy_from_slice(&[0xAAu8; 16]);
+        d[o + 72..o + 80].copy_from_slice(&elba.to_le_bytes());
+        d[o + 80..o + 84].copy_from_slice(&128u32.to_le_bytes());
+        d[o + 84..o + 88].copy_from_slice(&128u32.to_le_bytes());
+        let arr = regrow::mapfile::crc32(&d[(elba as usize) * 512..(elba as usize) * 512 + 16384]);
+        d[o + 88..o + 92].copy_from_slice(&arr.to_le_bytes());
+        let hc = regrow::mapfile::crc32(&d[o..o + 92]);
+        d[o + 16..o + 20].copy_from_slice(&hc.to_le_bytes());
+    };
+    mk(&mut d, 1, sectors - 1, 2);
+    mk(&mut d, sectors - 1, 1, sectors - 33);
+    d
+}
+
+#[test]
+fn la_vista_previa_de_fix_sale_por_la_cli_en_ambos_idiomas() {
+    // T7+T10 (spec 008): `fix gpt --dry-run` proyecta sector a sector en el
+    // idioma activo, sin escribir nada. Header primario podrido; backup sano.
+    let dir = dir_de("fix_preview");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let mut d = disco_gpt(4096);
+    d[512 + 24] ^= 0xFF; // podrir el header primario (su CRC propio)
+    fs::write(dir.join("disco.raw"), &d).unwrap();
+
+    let en = regrow(&dir, &["fix", "gpt", "disco.raw", "--dry-run"], None);
+    assert_eq!(en.status.code(), Some(0), "ensayo exitoso: {:?}", texto(&en));
+    let t = texto(&en);
+    assert!(t.contains("planned writes: 1"), "cabecera contadora en inglés: {t}");
+    assert!(t.contains("sector 1") && t.contains("GPT header"), "fila sector a sector: {t}");
+    assert!(t.contains("backup copy"), "origen declarado: {t}");
+
+    let es = regrow(&dir, &["fix", "gpt", "disco.raw", "--dry-run"], Some("es_MX.UTF-8"));
+    assert_eq!(es.status.code(), Some(0));
+    let t = texto(&es);
+    assert!(t.contains("sector 1") && t.contains("cabecera"), "fila en español: {t}");
+    assert!(t.contains("backup sana"), "origen declarado en español: {t}");
+
+    // El ensayo no dejó NI un artefacto (solo la imagen sigue ahí).
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 1, "dry-run: cero sidecars, cero manifiesto");
 
     fs::remove_dir_all(&dir).ok();
 }

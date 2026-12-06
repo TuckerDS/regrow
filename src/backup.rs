@@ -32,8 +32,34 @@ impl FileBackup {
             fs::create_dir_all(backup_dir)?;
         }
         let path = backup_dir.join(format!("DISK{unit}.bak.raw"));
-        let file = std::fs::OpenOptions::new().read(true).write(true).create(true).open(&path)?;
+        // truncate(false): el sidecar es acumulativo entre pasadas (RF-3);
+        // abrirlo jamás borra respaldos de corridas anteriores.
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)?;
         Ok(Self { file, path })
+    }
+
+    /// Respaldo disperso en una ruta exacta (spec 008: el sidecar
+    /// `<dominio>.fix-respaldo` de la reparación, o el `--backup-file` dado).
+    /// Misma gramática: sector LBA en el offset LBA×512.
+    pub fn open_at(path: &Path) -> io::Result<Self> {
+        if let Some(dir) = path.parent() {
+            if !dir.as_os_str().is_empty() {
+                fs::create_dir_all(dir)?;
+            }
+        }
+        // Mismo contrato que `open`: sidecar acumulativo, nunca truncado.
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)?;
+        Ok(Self { file, path: path.to_path_buf() })
     }
 }
 

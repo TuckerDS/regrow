@@ -1498,11 +1498,16 @@ pub const TEXTOS: &[(&str, &str, &str)] = &[
          \x20 Every repair will be projected (sector-by-sector preview), backed up\n\
          \x20 sector by sector, confirmed by typing REPAIR, re-read for verification,\n\
          \x20 and reversible from its manifest. Never writes on a mounted target.\n\
-         \x20 (this build already parses and validates the request; the writing\n\
-         \x20 flow arrives with the next milestones of this line.)\n\
          \n\
          options:\n\
-         \x20 --partition N    partition whose boot structure is repaired (required here)\n",
+         \x20 --partition N    partition whose boot structure is repaired (required here)\n\
+         \x20 --dry-run        show the projection; write nothing (no backup, no manifest)\n\
+         \x20 --fix-mbr        also repair the protective MBR (off by default)\n\
+         \x20 --backup DIR     sector backup into DIR/DISK0.bak.raw\n\
+         \x20 --backup-file R  sector backup into the exact sidecar R\n\
+         \x20 --map M          read-only: annotate the preview with the rescue map's state\n\
+         \x20 --sync L         durability: off|checkpoint|every|all (default: every)\n\
+         \x20 --yes            replace typing the word (projection and backup still apply)\n",
      "uso: regrow fix gpt <imagen|--raw N|--dev RUTA>\n\
          \x20 regrow fix bootsector <imagen|--raw N|--dev RUTA> --partition N\n\
          \x20 capa lógica de escritura que repara estructuras de arranque desde sus\n\
@@ -1513,15 +1518,56 @@ pub const TEXTOS: &[(&str, &str, &str)] = &[
          \x20 Toda reparación se proyectará (vista previa sector a sector), se\n\
          \x20 respaldará sector a sector, se confirmará escribiendo REPARAR, se\n\
          \x20 revalidará releyendo y podrá revertirse desde su manifiesto. Jamás\n\
-         \x20 escribe sobre un destino montado. (esta compilación ya parsea y\n\
-         \x20 valida el pedido; el flujo de escritura llega con los siguientes\n\
-         \x20 hitos de esta línea.)\n\
+         \x20 escribe sobre un destino montado.\n\
          \n\
          opciones:\n\
-         \x20 --partition N    partición cuyo arranque se repara (requerida aquí)\n"),
-    ("fix_wip",
-     "regrow fix ({0}): the boot-structure repair layer is under construction in this line — the request parsed and validated, but preview, backup and writes are not enabled yet. Zero sectors read, zero written.",
-     "regrow fix ({0}): la capa de reparación de estructuras de arranque está en construcción en esta línea — pedido parseado y validado, pero la vista previa, el respaldo y las escrituras aún no están habilitados. Cero sectores leídos, cero escritos."),
+         \x20 --partition N    partición cuyo arranque se repara (requerida aquí)\n\
+         \x20 --dry-run        ver la proyección; no escribir nada (sin respaldo ni manifiesto)\n\
+         \x20 --fix-mbr        reparar también el MBR protector (desactivado por defecto)\n\
+         \x20 --backup DIR     respaldo por sector en DIR/DISK0.bak.raw\n\
+         \x20 --backup-file R  respaldo por sector en el sidecar exacto R\n\
+         \x20 --map M          solo lectura: anota la vista previa con el estado del mapa\n\
+         \x20 --sync L         durabilidad: off|checkpoint|every|all (defecto: every)\n\
+         \x20 --yes            reemplaza teclear la palabra (proyección y respaldo siguen valiendo)\n"),
+    ("fix_no_healthy_copy",
+     "no healthy GPT copy to repair from: primary and backup each failed their own CRC — regrow repairs from a verified counterpart, it never invents",
+     "no hay copia GPT sana desde la que reparar: la primaria y la backup fallaron cada una su propio CRC — regrow repara desde una contraparte verificada, jamás inventa"),
+    ("fix_refusal_header_lost",
+     "the healthy header that would source this repair is lost (its own CRC failed too)",
+     "el header sano que daría origen a esta reparación está perdido (su propio CRC también falló)"),
+    ("fix_refusal_array_lost",
+     "the entries array cannot be restored: the counterpart's array does not pass its CRC",
+     "el array de entradas no puede restaurarse: el array de la contraparte no pasa su CRC"),
+    ("fix_refusal_no_boot_counterpart",
+     "both copies of the boot structure are unusable: nothing healthy to repair from",
+     "ambas copias de la estructura de arranque son inservibles: no hay nada sano desde lo que reparar"),
+    ("fix_boot_fs_unsupported",
+     "this partition's boot is not NTFS nor FAT32: this layer repairs only those two, from their declared copies",
+     "el arranque de esta partición no es NTFS ni FAT32: esta capa repara solo esos dos, desde sus copias declaradas"),
+    ("fix_no_partition_found",
+     "the disk has no partition {0} in a readable partition table",
+     "el disco no tiene partición {0} en una tabla de particiones legible"),
+    ("fix_boot_differ",
+     "declared: the two copies of the boot structure differ byte-for-byte — they were not identical copies; the healthy one is the source",
+     "declarado: las dos copias de la estructura de arranque difieren byte a byte — no eran copias idénticas; la sana es el origen"),
+    ("fix_healthy",
+     "structure healthy: nothing to repair, zero writes",
+     "estructura sana: nada que reparar, cero escrituras"),
+    ("fix_ask_prompt",
+     "type REPAIR to apply the projected writes (any other line aborts with zero writes)",
+     "escribe REPARAR para aplicar las escrituras proyectadas (cualquier otra línea aborta con cero escrituras)"),
+    ("fix_ask_aborted",
+     "the word did not match: zero writes, the target is untouched",
+     "la palabra no coincide: cero escrituras, el destino queda intacto"),
+    ("fix_drift",
+     "the target changed since the projection (its current hash is not the projected one): aborted before this write",
+     "el destino cambió desde la proyección (su hash actual no es el proyectado): abortado antes de esta escritura"),
+    ("fix_beyond_domain",
+     "declared outside the computed domain (not located, never invented): {0}",
+     "declarado fuera del dominio computado (no localizado, jamás supuesto): {0}"),
+    ("fix_done",
+     "repair applied: {0} writes; backup at {1}; manifest at {2}",
+     "reparación aplicada: {0} escrituras; respaldo en {1}; manifiesto en {2}"),
     ("fix_two_sources",
      "fix accepts exactly one origin: an image path or --raw/--dev",
      "fix acepta un solo origen: una ruta de imagen o --raw/--dev"),

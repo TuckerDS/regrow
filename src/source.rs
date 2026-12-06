@@ -91,6 +91,24 @@ pub trait SectorSource: Send {
         Ok(())
     }
 
+    /// ¿Este backend puede gobernar la caché de escritura del medio con una
+    /// orden propia (spec 008, RF-6)? Default: no. `RawDisk` responde true
+    /// cuando el nodo le validó el camino SG_IO al abrirse.
+    fn governs_write_cache(&self) -> bool {
+        false
+    }
+
+    /// Apaga la caché de escritura del medio (spec 008, RF-6). Default:
+    /// `Unsupported` honesto — ningún otro backend finge control. `RawDisk`
+    /// lo implementa con SET FEATURES cuando el nodo expone SG_IO. regrow
+    /// jamás re-activa la caché después: el operario decide.
+    fn disable_write_cache(&mut self, _timeout: Duration) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            catalog::t("ata_no_sg_runtime"),
+        ))
+    }
+
     /// Garantía de durabilidad REALMENTE aplicada en este destino (panel
     /// honesto, RF-6).
     fn durability_note(&self) -> String {
@@ -1011,6 +1029,37 @@ impl SectorSource for RawDisk {
             self.file.read_exact(&mut self.bulk.0[..self.phys])?;
             buf.copy_from_slice(&self.bulk.0[off..off + SECTOR_SIZE]);
             Ok(())
+        }
+    }
+
+    /// La caché del medio es gobernable solo donde el nodo validó SG_IO.
+    fn governs_write_cache(&self) -> bool {
+        self.sg_ok
+    }
+
+    /// SET FEATURES al medio para apagar su caché de escritura (spec 008,
+    /// RF-6). Sin camino SG_IO: `Unsupported` honesto — la capa de reparación
+    /// degrada y declara, jamás finge que la caché quedó apagada. regrow no
+    /// re-activa la caché al cerrar: el operario decide.
+    fn disable_write_cache(&mut self, timeout: Duration) -> io::Result<()> {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::io::AsRawFd;
+            if !self.sg_ok {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    catalog::t("ata_no_sg_runtime"),
+                ));
+            }
+            crate::ata::set_write_cache(self.file.as_raw_fd(), false, timeout)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = timeout;
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                catalog::t("ata_no_sg_runtime"),
+            ))
         }
     }
 

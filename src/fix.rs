@@ -1,15 +1,23 @@
 //! Capa lógica de escritura (spec 008): reparación de estructuras de arranque
-//! desde sus contrapartes sanas. El flujo completo es dictamen → plan → vista
-//! previa → palabra → respaldo → escritura → manifiesto → revalidación →
-//! retroceso. En C0 (T1) el verbo existe, parsea y describe; mientras el
-//! dictamen y el plan no llegan (C1–C2) y las escrituras no se habilitan (C4),
-//! un pedido válido recibe un refus honesto: cero lecturas, cero escrituras.
+//! desde sus contrapartes sanas. El flujo de `run_fix` es: abrir dominio (con
+//! puerta de montaje) → localizar y dictaminar contrapartes → plan → puerta de
+//! caché → vista previa → ensayo (`--dry-run`) → palabra REPARAR → respaldo
+//! sector a sector → escrituras con flush → manifiesto JSONL. La revalidación
+//! con relectura y el retroceso `--restore-from` llegan en T12; las acciones
+//! de menú en T13. Ninguna escritura ocurre fuera del plan proyectado, y
+//! ninguna sin respaldo previo.
 
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::backup::{FileBackup, SectorBackup};
 use crate::catalog;
+use crate::engine::SyncLevel;
 use crate::fsops;
-use crate::mapfile::crc32;
+use crate::mapfile::{crc32, MapFile};
+use crate::source::{FileImage, RawDisk, SectorSource, SECTOR_SIZE};
 
 /// Banco de pruebas sintético (T2): solo existe para los tests.
 #[cfg(test)]
@@ -21,18 +29,36 @@ enum Target {
     Bootsector,
 }
 
-/// Pedido de reparación parseado. C0 valida objetivo, dominio y partición;
-/// las banderas del flujo completo (--dry-run, --fix-mbr, --restore-from,
-/// respaldos, --map, --sync, --yes) llegan con sus consumidores (T7–T12).
+/// Pedido de reparación parseado. El dominio es exactamente uno (imagen,
+/// --raw o --dev). `--restore-from` no se acepta todavía: llega con su
+/// consumidor en T12, y la interfaz jamás describe lo que no existe.
 struct FixArgs {
     target: Target,
     image: Option<String>,
-    raw: Option<usize>,
+    raw: Option<u32>,
     dev: Option<String>,
     partition: Option<usize>,
+    /// Ensayo (RF-5): proyectar y mostrar; cero escrituras, cero sidecars.
+    dry_run: bool,
+    /// D4: el protective MBR solo bajo petición explícita.
+    fix_mbr: bool,
+    backup_dir: Option<PathBuf>,
+    backup_file: Option<PathBuf>,
+    /// Solo lectura: el mapa del rescate anota la vista previa (D3).
+    map: Option<PathBuf>,
+    /// Durabilidad; el default de este verbo es Every (RF-6).
+    sync: Option<SyncLevel>,
+    /// Reemplaza teclear la palabra; no salta el resto del flujo (D2).
+    yes: bool,
 }
 
 pub(crate) fn cli_fix(args: &[String]) -> ExitCode {
+    cli_fix_with(args, &read_stdin_line)
+}
+
+/// El lector de la palabra es inyectable para que el flujo completo sea
+/// ensayable sin terminal (T10–T12).
+fn cli_fix_with(args: &[String], ask: &dyn Fn() -> Option<String>) -> ExitCode {
     if args.is_empty() || matches!(args[0].as_str(), "help" | "--help" | "-h") {
         return usage_fix();
     }
@@ -45,11 +71,24 @@ pub(crate) fn cli_fix(args: &[String]) -> ExitCode {
         Ok(a) => a,
         Err(e) => return fix_err(format!("error: {e}")),
     };
-    run_fix(&a)
+    run_fix_with(&a, ask)
 }
 
 fn parse_fix_args(target: Target, rest: &[String]) -> Result<FixArgs, String> {
-    let mut a = FixArgs { target, image: None, raw: None, dev: None, partition: None };
+    let mut a = FixArgs {
+        target,
+        image: None,
+        raw: None,
+        dev: None,
+        partition: None,
+        dry_run: false,
+        fix_mbr: false,
+        backup_dir: None,
+        backup_file: None,
+        map: None,
+        sync: None,
+        yes: false,
+    };
     let mut i = 0usize;
     while i < rest.len() {
         let flag = rest[i].as_str();
@@ -64,7 +103,7 @@ fn parse_fix_args(target: Target, rest: &[String]) -> Result<FixArgs, String> {
         };
         match flag {
             "--dev" => a.dev = Some(next("--dev")?),
-            "--raw" => a.raw = Some(next("--raw")?.parse().map_err(|_| catalog::t("fs_raw_bad"))?),
+            "--raw" => a.raw = Some(next("--raw")?.parse::<u32>().map_err(|_| catalog::t("fs_raw_bad"))?),
             "--partition" => {
                 let n: usize =
                     next("--partition")?.parse().map_err(|_| catalog::t("rec_need_partition"))?;
@@ -72,6 +111,18 @@ fn parse_fix_args(target: Target, rest: &[String]) -> Result<FixArgs, String> {
                     return Err(catalog::t("fix_partition_one"));
                 }
                 a.partition = Some(n);
+            }
+            "--dry-run" => a.dry_run = true,
+            "--fix-mbr" => a.fix_mbr = true,
+            "--yes" => a.yes = true,
+            "--backup" => a.backup_dir = Some(PathBuf::from(next("--backup")?)),
+            "--backup-file" => a.backup_file = Some(PathBuf::from(next("--backup-file")?)),
+            "--map" => a.map = Some(PathBuf::from(next("--map")?)),
+            "--sync" => {
+                let raw = next("--sync")?;
+                a.sync = Some(
+                    SyncLevel::parse(&raw).ok_or_else(|| catalog::tf("sync_invalid", &[&raw]))?,
+                );
             }
             _ if flag.starts_with('-') => return Err(catalog::tf("rec_bad_flag", &[&(flag)])),
             _ => {
@@ -825,15 +876,423 @@ fn fix_manifest_text(s: &FixSession, records: &[FixRecord]) -> String {
     out
 }
 
-/// C0 (T1): el pedido válido se acepta y refus honesto — el dictamen, el plan
-/// y las escrituras llegan en C1–C4. Cero sectores leídos, cero escritos.
-fn run_fix(a: &FixArgs) -> ExitCode {
-    let target = match a.target {
-        Target::Gpt => "gpt",
-        Target::Bootsector => "bootsector",
+// ---- Ejecución (T10, RF-2..7, RF-11, D1, D2, D6) -------------------------
+// Ninguna escritura ocurre fuera del plan proyectado; ninguna sin respaldo
+// previo; ninguna sin la palabra (o --yes). El reloj entra como parámetro
+// capturado una sola vez por corrida.
+
+/// Dominio abierto para escribir. La puerta de montaje ya pasó en la apertura
+/// (RF-4): ninguna reparación escribe sobre un destino vivo.
+struct FixDomain {
+    src: Box<dyn SectorSource>,
+    kind: DevKind,
+}
+
+fn open_fix(a: &FixArgs) -> Result<(String, FixDomain), String> {
+    if let Some(p) = &a.image {
+        let path = PathBuf::from(p);
+        // Imagen bajo un montaje vivo (p. ej. montada por loop): el mismo
+        // gate que los nodos crudos (RF-4).
+        if let Some(mp) = crate::source::mounted_overlap(&path) {
+            return Err(catalog::tf("src_mounted", &[&path.display(), &mp]));
+        }
+        return match FileImage::open_rw(&path) {
+            Ok(s) => Ok((p.clone(), FixDomain { src: Box::new(s), kind: DevKind::Image })),
+            Err(e) => Err(catalog::tf("rec_open_err", &[&p, &e])),
+        };
+    }
+    let name = match (&a.raw, &a.dev) {
+        (Some(n), _) => RawDisk::native_name(*n),
+        (None, Some(d)) => d.clone(),
+        _ => return Err(catalog::t("fs_need_source")),
     };
-    eprintln_safe!("{}", catalog::tf("fix_wip", &[&(target.to_string())]));
-    ExitCode::from(1)
+    // RawDisk::open(write=true) trae su propia puerta de montaje (RF-4).
+    match RawDisk::open(Path::new(&name), true) {
+        Ok(d) => {
+            let governs = d.governs_write_cache();
+            let kind = dev_kind_for(&name, governs);
+            Ok((name, FixDomain { src: Box::new(d), kind }))
+        }
+        Err(e) => Err(catalog::tf("rec_open_err", &[&name, &e])),
+    }
+}
+
+fn read_stdin_line() -> Option<String> {
+    let mut line = String::new();
+    match std::io::stdin().read_line(&mut line) {
+        Ok(0) | Err(_) => None,
+        Ok(_) => Some(line),
+    }
+}
+
+/// Clase del camino, dicha por lo que el nodo reporta en su nombre y por el
+/// passthrough que él mismo validó al abrirse — jamás supuesta (D5).
+fn dev_kind_for(name: &str, governs: bool) -> DevKind {
+    let n = name.to_lowercase();
+    if n.contains("usb") {
+        DevKind::UsbBridge
+    } else if n.contains("nvme") {
+        DevKind::Nvme
+    } else if governs {
+        DevKind::Ata
+    } else {
+        DevKind::Unknown
+    }
+}
+
+/// Las cuatro piezas GPT, leídas en sus posiciones candidatas: las canónicas
+/// de la UEFI (header primario en LBA 1, su array detrás; la copia backup al
+/// final del dominio). La posición definitiva la declara el plan.
+struct GptCopies {
+    mbr0: [u8; SECTOR_SIZE],
+    primary_header: Vec<u8>,
+    primary_entries: Vec<u8>,
+    backup_header: Vec<u8>,
+    backup_entries: Vec<u8>,
+}
+
+fn read_sector_of(src: &mut dyn SectorSource, lba: u64) -> Option<[u8; SECTOR_SIZE]> {
+    let mut b = [0u8; SECTOR_SIZE];
+    src.read_sector(lba, &mut b).ok().map(|_| b)
+}
+
+fn read_span(src: &mut dyn SectorSource, lba: u64, sectors: usize) -> Option<Vec<u8>> {
+    if sectors == 0 {
+        return Some(Vec::new());
+    }
+    let mut v = vec![0u8; sectors * SECTOR_SIZE];
+    src.read_chunk(lba, sectors, &mut v).ok().map(|_| v)
+}
+
+/// Dónde y cuánto array leer: lo declarado por el propio header si es
+/// plausible y el dominio lo alcanza; si no, la colocación canónica.
+fn array_layout(header: &[u8], domain: u64, fallback_lba: u64, fallback_sectors: u64) -> (u64, usize) {
+    if header.len() >= 92 && header[0..8] == *b"EFI PART" {
+        let num = u32::from_le_bytes(header[80..84].try_into().unwrap()) as u64;
+        let esz = u32::from_le_bytes(header[84..88].try_into().unwrap()) as u64;
+        let elba = u64::from_le_bytes(header[72..80].try_into().unwrap());
+        let sectors = (num * esz).div_ceil(SECTOR_SIZE as u64);
+        if elba < domain && sectors > 0 && elba + sectors <= domain {
+            return (elba, sectors as usize);
+        }
+    }
+    let sectors = fallback_sectors.min(domain.saturating_sub(fallback_lba)) as usize;
+    (fallback_lba, sectors)
+}
+
+fn read_gpt_copies(src: &mut dyn SectorSource) -> GptCopies {
+    let n = src.sector_count();
+    let mbr0 = read_sector_of(src, 0).unwrap_or([0u8; SECTOR_SIZE]);
+    let primary_header = if n >= 2 {
+        read_sector_of(src, 1).map(|b| b.to_vec()).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let (pe_lba, pe_secs) = array_layout(&primary_header, n, 2, 32);
+    let primary_entries = read_span(src, pe_lba, pe_secs).unwrap_or_default();
+    // La cabecera backup es la primera firma «EFI PART» buscando desde el
+    // final hacia atrás, en la ventana canónica de 33 sectores finales.
+    let mut backup_header = Vec::new();
+    let mut bh_lba: Option<u64> = None;
+    let floor = n.saturating_sub(34);
+    let mut l = n;
+    while l > floor {
+        l -= 1;
+        if let Some(b) = read_sector_of(src, l) {
+            if b[0..8] == *b"EFI PART" {
+                backup_header = b.to_vec();
+                bh_lba = Some(l);
+                break;
+            }
+        }
+    }
+    let backup_entries = match bh_lba {
+        Some(h) => {
+            let (be_lba, be_secs) = array_layout(&backup_header, n, h.saturating_sub(32), 32);
+            read_span(src, be_lba, be_secs).unwrap_or_default()
+        }
+        None => Vec::new(),
+    };
+    GptCopies { mbr0, primary_header, primary_entries, backup_header, backup_entries }
+}
+
+fn refusal_text(r: PlanRefusal) -> String {
+    match r {
+        PlanRefusal::HeaderSourceLost => catalog::t("fix_refusal_header_lost"),
+        PlanRefusal::ArrayNotRestorable => catalog::t("fix_refusal_array_lost"),
+        PlanRefusal::NoBootCounterpart => catalog::t("fix_refusal_no_boot_counterpart"),
+    }
+}
+
+/// Anuncia (sin clamps) lo que el dominio no alcanza, dicho por T6.
+fn announce_beyond(lb: &fsops::StructureLbas) {
+    if !lb.beyond_domain.is_empty() {
+        eprintln_safe!("{}", catalog::tf("fix_beyond_domain", &[&lb.beyond_domain.join(", ")]));
+    }
+}
+
+fn fix_plan_gpt(a: &FixArgs, dom: &mut FixDomain) -> Result<Vec<SectorWrite>, String> {
+    let c = read_gpt_copies(&mut *dom.src);
+    let v = verdict_gpt(&c.primary_header, &c.primary_entries, &c.backup_header, &c.backup_entries);
+    if v.no_healthy_copy() {
+        return Err(catalog::t("fix_no_healthy_copy"));
+    }
+    let lb = fsops::structure_lbas(
+        dom.src.sector_count(),
+        SECTOR_SIZE,
+        v.primary.gpt.as_ref(),
+        v.backup.gpt.as_ref(),
+        None,
+        // Sin partición declarada para este objetivo: la regla no se consulta.
+        fsops::BootBackupRule::LastSectorOfVolume,
+    );
+    announce_beyond(&lb);
+    plan_gpt(&v, a.fix_mbr, SECTOR_SIZE, Some(&c.mbr0[..])).map_err(refusal_text)
+}
+
+/// Geometría de la partición, dicha por una tabla legible: la GPT manda
+/// cuando vive (misma numeración que muestra `fs`); el MBR solo cuando no
+/// hay tabla GPT parseada alguna.
+fn partition_geometry(v: &GptVerdict, mbr0: &[u8; SECTOR_SIZE], n: usize) -> Option<(u64, u64)> {
+    let gpts: Vec<&fsops::Gpt> = [v.primary.gpt.as_ref(), v.backup.gpt.as_ref()]
+        .into_iter()
+        .flatten()
+        .collect();
+    if !gpts.is_empty() {
+        for g in &gpts {
+            if let Some(p) = g.partitions.get(n.wrapping_sub(1)) {
+                if p.start_lba > 0 || p.end_lba > 0 {
+                    return if p.start_lba <= p.end_lba { Some((p.start_lba, p.end_lba)) } else { None };
+                }
+            }
+        }
+        return None; // la tabla GPT vive pero esa entrada está vacía
+    }
+    if let Some(m) = fsops::Mbr::parse(mbr0) {
+        if let Some(e) = m.entries.get(n.wrapping_sub(1)).filter(|e| e.sectors > 0) {
+            return Some((e.start_lba, e.start_lba + e.sectors - 1));
+        }
+    }
+    None
+}
+
+fn fix_plan_boot(a: &FixArgs, dom: &mut FixDomain) -> Result<Vec<SectorWrite>, String> {
+    let n = dom.src.sector_count();
+    let part_n = a.partition.expect("parse lo exige");
+    let c = read_gpt_copies(&mut *dom.src);
+    let v = verdict_gpt(&c.primary_header, &c.primary_entries, &c.backup_header, &c.backup_entries);
+    let (base, end) = partition_geometry(&v, &c.mbr0, part_n)
+        .ok_or_else(|| catalog::tf("fix_no_partition_found", &[&part_n]))?;
+    let geom = BootGeom { base, end };
+    let boot0 = read_sector_of(&mut *dom.src, base).ok_or_else(|| catalog::t("fs_sector0_read_err"))?;
+    let backup_lba = match fsops::detect_boot(&boot0) {
+        // El respaldo NTFS vive en el último sector del volumen; el de FAT32
+        // lo declara un BPB sano (o, si ninguna copia parsea aún, el canónico
+        // +6 de la especificación pública FAT32).
+        fsops::BootKind::Ntfs => Some(end),
+        fsops::BootKind::Fat32 => match fsops::parse_fat32_bpb(&boot0) {
+            Some(l) => Some(base + l.backup_boot_offset as u64),
+            None => Some(base + 6),
+        },
+        _ => {
+            // El arranque primario no se reconoce: la contraparte puede ser
+            // la sana; se detecta desde ella antes de refusar.
+            let cand = base + 6;
+            match read_sector_of(&mut *dom.src, cand) {
+                Some(b) if fsops::detect_boot(&b) == fsops::BootKind::Fat32 => match fsops::parse_fat32_bpb(&b) {
+                    Some(l) => Some(base + l.backup_boot_offset as u64),
+                    None => Some(cand),
+                },
+                Some(b) if fsops::detect_boot(&b) == fsops::BootKind::Ntfs => Some(end),
+                _ => None,
+            }
+        }
+    };
+    let backup_lba = match backup_lba {
+        Some(l) if l < n && l > base => Some(l),
+        Some(_) => return Err(catalog::tf("fix_beyond_domain", &[&"boot_backup".to_string()])),
+        None => return Err(catalog::t("fix_boot_fs_unsupported")),
+    }.expect("filtrado arriba");
+    let boot_b = read_sector_of(&mut *dom.src, backup_lba).ok_or_else(|| catalog::t("fs_sector0_read_err"))?;
+    let kind = match (fsops::detect_boot(&boot0), fsops::detect_boot(&boot_b)) {
+        (fsops::BootKind::Ntfs, _) | (_, fsops::BootKind::Ntfs) => BootFixKind::Ntfs,
+        (fsops::BootKind::Fat32, _) | (_, fsops::BootKind::Fat32) => BootFixKind::Fat32,
+        _ => return Err(catalog::t("fix_boot_fs_unsupported")),
+    };
+    if verdict_boot(kind, &boot0, &boot_b, geom).differ {
+        eprintln_safe!("{}", catalog::t("fix_boot_differ"));
+    }
+    plan_boot_fix(kind, &boot0, &boot_b, &geom).map_err(refusal_text)
+}
+
+/// Puerta de la palabra (RF-5, D2): REPARAR o REPAIR, en cualquier caso y con
+/// espacios de sobra. `--yes` la reemplaza pero no salta el resto del flujo.
+fn word_ok(w: &str) -> bool {
+    let up = w.trim().to_uppercase();
+    up == "REPARAR" || up == "REPAIR"
+}
+
+fn ask_repair(a: &FixArgs, ask: &dyn Fn() -> Option<String>) -> bool {
+    if a.yes {
+        return true;
+    }
+    println_safe!("{}", catalog::t("fix_ask_prompt"));
+    ask().map(|w| word_ok(&w)).unwrap_or(false)
+}
+
+/// Manifiesto atómico: tmp + fsync + rename. Mismas entradas, mismos bytes.
+fn finish_manifest(path: &Path, session: &FixSession, records: &[FixRecord]) -> std::io::Result<()> {
+    let mut tmp = path.to_string_lossy().into_owned();
+    tmp.push_str(".tmp");
+    let tmp = PathBuf::from(tmp);
+    {
+        let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).open(&tmp)?;
+        f.write_all(fix_manifest_text(session, records).as_bytes())?;
+        f.sync_all()?;
+    }
+    std::fs::rename(&tmp, path)
+}
+
+fn run_fix_with(a: &FixArgs, ask: &dyn Fn() -> Option<String>) -> ExitCode {
+    // 1. Dominio abierto para escribir, con la puerta de montaje (RF-4).
+    let (dominio, mut dom) = match open_fix(a) {
+        Ok(x) => x,
+        Err(e) => return fix_refusal(e),
+    };
+    // 2–4. Localizar, dictaminar y proyectar; plan vacío ⇒ estructura sana.
+    let plan = match a.target {
+        Target::Gpt => fix_plan_gpt(a, &mut dom),
+        Target::Bootsector => fix_plan_boot(a, &mut dom),
+    };
+    let plan = match plan {
+        Ok(p) => p,
+        Err(e) => return fix_refusal(e),
+    };
+    if plan.is_empty() {
+        println_safe!("{}", catalog::t("fix_healthy"));
+        return ExitCode::SUCCESS; // RF-11: cero escrituras, cero artefactos
+    }
+    // 5. Puerta de caché (RF-6, D5): gobernarla o declararla — jamás refus.
+    let mut degraded: Option<&'static str> = None;
+    match cache_gate(&dom.kind) {
+        CacheDecision::Disabled => {
+            println_safe!("{}", catalog::t("fix_cache_disabled"));
+            if let Err(e) = dom.src.disable_write_cache(Duration::from_secs(30)) {
+                eprintln_safe!("{}", catalog::t("fix_cache_set_failed"));
+                let _ = e;
+                degraded = Some("fix_cache_set_failed");
+            }
+        }
+        CacheDecision::Degraded(k) => {
+            eprintln_safe!("{}", catalog::t(k));
+            degraded = Some(k);
+        }
+        CacheDecision::NotApplicable => {}
+    }
+    // 6. Vista previa sector a sector, anotada con el mapa si se dio (RF-5).
+    let map = match &a.map {
+        Some(p) => match MapFile::load(p) {
+            Ok(m) => Some(m),
+            Err(e) => return fix_refusal(e),
+        },
+        None => None,
+    };
+    let map_state = |lba: u64| -> Option<char> {
+        map.as_ref()
+            .and_then(|m| m.entries().iter().find(|e| e.start <= lba && lba < e.start + e.len))
+            .map(|e| e.status.char())
+    };
+    for line in render_preview(&plan, SECTOR_SIZE, &map_state) {
+        println_safe!("{}", line);
+    }
+    // 7. Ensayo: cero escrituras, cero respaldos, cero manifiestos.
+    if a.dry_run {
+        return ExitCode::SUCCESS;
+    }
+    // 8. La palabra (RF-5, D2).
+    if !ask_repair(a, ask) {
+        eprintln_safe!("{}", catalog::t("fix_ask_aborted"));
+        return ExitCode::from(1);
+    }
+    // 9. Reloj de la corrida (una captura, viaje explícito al manifiesto) y
+    //    ruta de respaldo/manifiesto.
+    let at = crate::log::format_asctime_utc(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0),
+    );
+    let session = FixSession {
+        target: match a.target {
+            Target::Gpt => "gpt",
+            Target::Bootsector => "bootsector",
+        },
+        domain: dominio.clone(),
+        at,
+        planned: plan.len(),
+        degraded,
+    };
+    let backup_path = match (&a.backup_file, &a.backup_dir) {
+        (Some(f), _) => f.clone(),
+        (None, Some(d)) => d.join("DISK0.bak.raw"),
+        (None, None) => PathBuf::from(format!("{dominio}.fix-respaldo")),
+    };
+    let manifest_path = PathBuf::from(format!("{dominio}.fix-manifiesto"));
+    // 10. Respaldo antes de cada escritura; escrituras solo del plan.
+    let mut backup = match FileBackup::open_at(&backup_path) {
+        Ok(b) => b,
+        Err(e) => return fix_refusal(catalog::tf("backup_open_err", &[&backup_path.display(), &e])),
+    };
+    let sync = a.sync.unwrap_or(SyncLevel::Every);
+    let flush_unit = matches!(sync, SyncLevel::Checkpoint | SyncLevel::Every | SyncLevel::Sector);
+    let flush_sector = matches!(sync, SyncLevel::Sector);
+    let mut records: Vec<FixRecord> = Vec::new();
+    let abort = |records: &[FixRecord], msg: String| -> ExitCode {
+        if !records.is_empty() {
+            // lo ya ejecutado queda declarado aunque la corrida se corte
+            let _ = finish_manifest(&manifest_path, &session, records);
+        }
+        fix_refusal(msg)
+    };
+    for w in &plan {
+        let sectors = w.bytes.len().div_ceil(SECTOR_SIZE);
+        let cur = match read_span(&mut *dom.src, w.lba, sectors) {
+            Some(c) => c,
+            None => return abort(&records, catalog::t("fix_drift")),
+        };
+        if crc32(&cur[..cur.len().min(w.bytes.len())]) != w.current_hash {
+            return abort(&records, catalog::t("fix_drift"));
+        }
+        for (i, chunk) in w.bytes.chunks(SECTOR_SIZE).enumerate() {
+            let lba = w.lba + i as u64;
+            let mut sec_cur = [0u8; SECTOR_SIZE];
+            sec_cur.copy_from_slice(&cur[i * SECTOR_SIZE..(i + 1) * SECTOR_SIZE]);
+            // RF-3: si el respaldo falla, NO se escribe.
+            if let Err(e) = backup.put(lba, &sec_cur) {
+                return abort(&records, catalog::tf("backup_open_err", &[&backup_path.display(), &e]));
+            }
+            let mut sec_new = [0u8; SECTOR_SIZE];
+            sec_new.copy_from_slice(chunk);
+            if let Err(e) = dom.src.write_sector(lba, &sec_new) {
+                return abort(&records, catalog::tf("write_err", &[&dominio, &e]));
+            }
+            if flush_sector && dom.src.sync_to_media(false).is_err() {
+                return abort(&records, catalog::tf("write_err", &[&dominio, &"flush falló"]));
+            }
+        }
+        if flush_unit && dom.src.sync_to_media(false).is_err() {
+            return abort(&records, catalog::tf("write_err", &[&dominio, &"flush falló"]));
+        }
+        records.push(FixRecord::of(w, &dominio, &session.at, degraded));
+    }
+    // Descarga final del medio (la caché del disco ya quedó apagada arriba;
+    // regrow no la re-activa: RF-6).
+    let _ = dom.src.sync_to_media(true);
+    if let Err(e) = finish_manifest(&manifest_path, &session, &records) {
+        return fix_refusal(catalog::tf("write_err", &[&manifest_path.display(), &e]));
+    }
+    println_safe!("{}", catalog::tf("fix_done", &[&records.len(), &backup_path.display(), &manifest_path.display()]));
+    ExitCode::SUCCESS
 }
 
 fn usage_fix() -> ExitCode {
@@ -844,6 +1303,13 @@ fn usage_fix() -> ExitCode {
 fn fix_err(msg: String) -> ExitCode {
     eprintln_safe!("{msg}");
     ExitCode::from(2)
+}
+
+/// Refus de ejecución (no de parseo): el pedido era válido y se niega con el
+/// motivo; código 1, como los refus del resto de la casa.
+fn fix_refusal(msg: String) -> ExitCode {
+    eprintln_safe!("error: {msg}");
+    ExitCode::from(1)
 }
 
 #[cfg(test)]
@@ -912,8 +1378,9 @@ mod tests {
 
     #[test]
     fn fix_gpt_valido_refusa_honesto_sin_tocar_nada() {
-        // C0: el pedido válido se acepta pero refus (aún sin escrituras
-        // habilitadas) y no toca NADA: ni el dominio ni su alrededor.
+        // T10: el pedido válido ya se ejecuta, y sobre un disco sin ninguna
+        // copia sana recibe refus honesto con código 1 sin tocar NADA: ni el
+        // dominio ni su alrededor (ni respaldo ni manifiesto).
         let dir = std::env::temp_dir().join(format!("regrow_fix_t1_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -1479,6 +1946,246 @@ mod tests {
             assert!(en.contains("flush") || en.contains("SG_IO"), "{k} debe decir qué compensa o por qué: {en}");
             assert!(es.contains("vaci") || es.contains("SG_IO"), "{k} debe decir qué compensa o por qué: {es}");
         }
+    }
+
+    // ---- ejecución real (T10, RF-2..7, RF-11, D1, D2, D6) ----------------
+
+    /// Imagen del banco en archivo, con los bytes indicados podridos.
+    fn img_corrupta(tag: &str, offsets: &[usize]) -> std::path::PathBuf {
+        let img = lab::imagen_temporal(tag);
+        let mut v = std::fs::read(&img).unwrap();
+        for at in offsets {
+            corromper(&mut v, *at);
+        }
+        std::fs::write(&img, &v).unwrap();
+        img
+    }
+
+    fn limpiar(img: &std::path::Path) {
+        if let Some(d) = img.parent() {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+
+    fn ask_reparar() -> Option<String> {
+        Some("REPARAR".to_string())
+    }
+
+    fn ask_negada() -> Option<String> {
+        Some("sí, claro".to_string())
+    }
+
+    #[test]
+    fn fix_dry_run_ensaya_sin_escribir_ni_respaladar() {
+        let img = img_corrupta("t10_dry", &[SS + 24]);
+        let antes = std::fs::read(&img).unwrap();
+        let code = cli_fix_with(
+            &[arg("gpt"), img.to_string_lossy().into_owned(), arg("--dry-run")],
+            &ask_reparar,
+        );
+        assert_eq!(code, ExitCode::SUCCESS, "el ensayo termina bien");
+        assert_eq!(std::fs::read(&img).unwrap(), antes, "el ensayo no toca el dominio");
+        let dir = img.parent().unwrap();
+        let nombres: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(nombres.len(), 1, "ensayo: sin respaldo ni manifiesto: {nombres:?}");
+        limpiar(&img);
+    }
+
+    #[test]
+    fn fix_repara_el_gpt_con_la_palabra_y_deja_respaldo_y_manifiesto() {
+        let img = img_corrupta("t10_fix", &[SS + 24]);
+        let corruptos = std::fs::read(&img).unwrap();
+        let code = cli_fix_with(&[arg("gpt"), img.to_string_lossy().into_owned()], &ask_reparar);
+        assert_eq!(code, ExitCode::SUCCESS);
+        let despues = std::fs::read(&img).unwrap();
+        assert_ne!(despues, corruptos, "la reparación tocó el dominio");
+        // dictamen completo sobre el archivo ya reparado: ambas copias sanas
+        let mut src = FileImage::open_ro(&img).unwrap();
+        let c = read_gpt_copies(&mut src);
+        let v = verdict_gpt(&c.primary_header, &c.primary_entries, &c.backup_header, &c.backup_entries);
+        assert!(v.primary.healthy() && v.backup.healthy(), "el GPT quedó sano");
+        // el sidecar guarda el contenido anterior exacto del sector tocado
+        let dir = img.parent().unwrap();
+        let respaldo = std::fs::read(dir.join("disco.raw.fix-respaldo")).unwrap();
+        assert_eq!(&respaldo[SS..2 * SS], &corruptos[SS..2 * SS], "el sidecar guarda lo que había");
+        // manifiesto verificable: cabecera + una escritura, anterior real
+        let man = std::fs::read_to_string(dir.join("disco.raw.fix-manifiesto")).unwrap();
+        let lineas: Vec<&str> = man.lines().collect();
+        assert_eq!(lineas.len(), 2, "cabecera + la escritura: {man}");
+        let anterior = format!("{:08x}", crc32(&corruptos[SS..2 * SS]));
+        assert!(lineas[1].contains(&format!("\"anterior\":\"{anterior}\"")), "{}", lineas[1]);
+        assert!(lineas[1].contains("\"sector\":1"), "{}", lineas[1]);
+        limpiar(&img);
+    }
+
+    #[test]
+    fn fix_palabra_errónea_aborta_sin_escribir_nada() {
+        let img = img_corrupta("t10_palabra", &[SS + 24]);
+        let antes = std::fs::read(&img).unwrap();
+        let code = cli_fix_with(&[arg("gpt"), img.to_string_lossy().into_owned()], &ask_negada);
+        assert_eq!(code, ExitCode::from(1));
+        assert_eq!(std::fs::read(&img).unwrap(), antes, "sin la palabra, el dominio queda intacto");
+        assert_eq!(std::fs::read_dir(img.parent().unwrap()).unwrap().count(), 1, "cero artefactos");
+        limpiar(&img);
+    }
+
+    #[test]
+    fn fix_acepta_la_palabra_en_ingles_y_con_espacios() {
+        let img = img_corrupta("t10_palabra_en", &[SS + 24]);
+        let code = cli_fix_with(&[arg("gpt"), img.to_string_lossy().into_owned()], &|| {
+            Some(" repair \n".to_string())
+        });
+        assert_eq!(code, ExitCode::SUCCESS);
+        limpiar(&img);
+    }
+
+    #[test]
+    fn word_ok_solo_acepta_las_dos_palabras() {
+        assert!(word_ok("reparar"));
+        assert!(word_ok(" REPARAR\n"));
+        assert!(word_ok("repair"));
+        assert!(!word_ok("sí"));
+        assert!(!word_ok(""));
+        assert!(!word_ok("REPARAR TODO"));
+        assert!(!word_ok("BORRAR"));
+    }
+
+    #[test]
+    fn fix_yes_reemplaza_la_palabra_sin_terminal() {
+        let img = img_corrupta("t10_yes", &[SS + 24]);
+        let code = cli_fix_with(
+            &[arg("gpt"), img.to_string_lossy().into_owned(), arg("--yes")],
+            &|| None,
+        );
+        assert_eq!(code, ExitCode::SUCCESS, "--yes: el lector jamás se llama");
+        limpiar(&img);
+    }
+
+    #[test]
+    fn fix_segunda_pasada_estructura_sana_cero_escrituras() {
+        let img = lab::imagen_temporal("t10_idem"); // sano de nacimiento
+        let antes = std::fs::read(&img).unwrap();
+        let code = cli_fix_with(
+            &[arg("gpt"), img.to_string_lossy().into_owned(), arg("--yes")],
+            &|| None,
+        );
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert_eq!(std::fs::read(&img).unwrap(), antes, "RF-11: estructura sana no escribe");
+        assert_eq!(std::fs::read_dir(img.parent().unwrap()).unwrap().count(), 1, "ni sidecars ni manifiestos");
+        limpiar(&img);
+    }
+
+    #[test]
+    fn fix_bootsector_ntfs_repara_desde_el_respaldo_del_volumen() {
+        // partición 1 del banco = NTFS 2048..=3071; podrir el arranque primario
+        let img = img_corrupta("t10_ntfs", &[NTFS_BASE as usize * SS + 40]);
+        let code = cli_fix_with(
+            &[
+                arg("bootsector"),
+                img.to_string_lossy().into_owned(),
+                arg("--partition"),
+                arg("1"),
+                arg("--yes"),
+            ],
+            &|| None,
+        );
+        assert_eq!(code, ExitCode::SUCCESS);
+        let v = std::fs::read(&img).unwrap();
+        assert_eq!(
+            &v[NTFS_BASE as usize * SS..(NTFS_BASE as usize + 1) * SS],
+            &v[NTFS_LAST as usize * SS..(NTFS_LAST as usize + 1) * SS],
+            "el arranque quedó idéntico a su respaldo sano",
+        );
+        assert!(std::path::Path::new(&format!("{}.fix-manifiesto", img.to_string_lossy())).exists());
+        limpiar(&img);
+    }
+
+    #[test]
+    fn fix_bootsector_fat32_repara_desde_el_respaldo_declarado() {
+        // partición 2 del banco = FAT32 3072..=3583 con respaldo en +6
+        let img = img_corrupta("t10_fat32", &[FAT_BASE as usize * SS + 40]);
+        let code = cli_fix_with(
+            &[
+                arg("bootsector"),
+                img.to_string_lossy().into_owned(),
+                arg("--partition"),
+                arg("2"),
+                arg("--yes"),
+            ],
+            &|| None,
+        );
+        assert_eq!(code, ExitCode::SUCCESS);
+        let v = std::fs::read(&img).unwrap();
+        assert_eq!(
+            &v[FAT_BASE as usize * SS..(FAT_BASE as usize + 1) * SS],
+            &v[(FAT_BASE as usize + 6) * SS..(FAT_BASE as usize + 7) * SS],
+            "el sector 0 quedó idéntico a su respaldo +6",
+        );
+        limpiar(&img);
+    }
+
+    #[test]
+    fn fix_reusa_la_puerta_de_montaje_con_tabla_inyectada() {
+        let img = lab::imagen_temporal("t10_gate");
+        let real = std::fs::canonicalize(&img).unwrap();
+        let tabla = vec![(real.to_string_lossy().into_owned(), "/mnt/loop".to_string())];
+        assert_eq!(
+            crate::source::mounted_overlap_with(&real.to_string_lossy(), &tabla).as_deref(),
+            Some("/mnt/loop"),
+            "una imagen declarada montada queda fuera del alcance de fix",
+        );
+        // y la puerta real no inventa nada: el banco del test no está montado
+        assert!(crate::source::mounted_overlap(&img).is_none());
+        limpiar(&img);
+    }
+
+    #[test]
+    fn fix_sync_bad_refusa_y_off_ensaya() {
+        let img = img_corrupta("t10_sync", &[SS + 24]);
+        let code = cli_fix_with(
+            &[arg("gpt"), img.to_string_lossy().into_owned(), arg("--sync"), arg("nada")],
+            &ask_reparar,
+        );
+        assert_ne!(code, ExitCode::SUCCESS, "un --sync imposible se declara, no se ignora");
+        assert_eq!(std::fs::read_dir(img.parent().unwrap()).unwrap().count(), 1, "cero artefactos");
+        let code = cli_fix_with(
+            &[arg("gpt"), img.to_string_lossy().into_owned(), arg("--sync"), arg("off"), arg("--dry-run")],
+            &ask_reparar,
+        );
+        assert_eq!(code, ExitCode::SUCCESS);
+        limpiar(&img);
+    }
+
+    #[test]
+    fn fix_map_anota_la_vista_previa_y_no_toca_el_mapa() {
+        let img = img_corrupta("t10_map", &[SS + 24]);
+        let dir = img.parent().unwrap().to_path_buf();
+        let mapa = dir.join("fase.map");
+        let mut mf = MapFile::new(DISK_SECTORS);
+        mf.set(1, 1, crate::mapfile::MapStatus::Failed, 0);
+        mf.save(&mapa).unwrap();
+        let antes_mapa = std::fs::read(&mapa).unwrap();
+        let code = cli_fix_with(
+            &[
+                arg("gpt"),
+                img.to_string_lossy().into_owned(),
+                arg("--map"),
+                mapa.to_string_lossy().into_owned(),
+                arg("--dry-run"),
+            ],
+            &ask_reparar,
+        );
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert_eq!(std::fs::read(&mapa).unwrap(), antes_mapa, "el mapa es solo lectura (D3)");
+        let nombres: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(nombres.len(), 2, "solo imagen y mapa: {nombres:?}");
+        limpiar(&img);
     }
 
     #[test]
