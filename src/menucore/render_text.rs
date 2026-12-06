@@ -419,6 +419,8 @@ pub fn action_label(a: Action) -> String {
         Action::Surfmap => catalog::t("rt_act_surfmap"),
         Action::Resume => catalog::t("rt_act_resume"),
         Action::Selftest(_) => catalog::t("rt_act_selftest"),
+        Action::FixGpt => catalog::t("rt_act_fixgpt"),
+        Action::FixBootsector => catalog::t("rt_act_fixboot"),
     }
 }
 
@@ -556,6 +558,21 @@ pub fn launch_lines(
             v.push(catalog::t("rt_battery_4"));
             v.push(catalog::t("rt_battery_5"));
         }
+        Action::FixGpt | Action::FixBootsector => {
+            // T13 (spec 008): el panel dice la verdad del trámite — desde dónde
+            // se copia, qué respaldo y qué manifiesto deja, qué hay dentro del
+            // alcance y si es ensayo o corrida aplicada.
+            v.push(String::new());
+            v.push(catalog::t(if a == Action::FixGpt { "rt_fix_gpt_1" } else { "rt_fix_boot_1" }));
+            v.push(catalog::t("rt_fix_backups"));
+            if a == Action::FixBootsector {
+                v.push(catalog::tf("rt_fix_part", &[&state.fix_partition]));
+            } else {
+                v.push(catalog::t(if state.fix_mbr { "rt_fix_mbr_on" } else { "rt_fix_mbr_off" }));
+            }
+            v.push(catalog::t(if state.fix_dry { "rt_fix_dry_on" } else { "rt_fix_dry_off" }));
+            v.push(catalog::t(if a == Action::FixGpt { "rt_fix_keys_gpt" } else { "rt_fix_keys_boot" }));
+        }
         Action::Speedtest => {
             v.push(String::new());
             v.push(catalog::t("rt_speed_1"));
@@ -592,6 +609,7 @@ pub fn launch_lines(
         a,
         &model::ConfirmCtx {
             dest_exists: state.rescue_dest_exists,
+            fix_dry: state.fix_dry,
         },
     ) {
         model::Confirmation::Word { es, en } => {
@@ -1507,6 +1525,7 @@ pub fn home_expert_lines() -> Vec<String> {
         catalog::t("menu_e5"),
         catalog::t("menu_e6"),
         catalog::t("menu_e7"),
+        catalog::t("menu_e8"),
         catalog::t("menu_e9"),
         catalog::t("menu_0quit"),
     ]
@@ -1545,6 +1564,12 @@ pub fn group_lines(g: Group) -> Vec<String> {
             catalog::t("grp_m4"),
             catalog::t("grp_m5"),
             catalog::t("grp_m6"),
+            catalog::t("esc_back"),
+        ],
+        Group::Structures => vec![
+            catalog::t("grp_estructuras"),
+            catalog::t("grp_x1"),
+            catalog::t("grp_x2"),
             catalog::t("esc_back"),
         ],
         Group::Media => vec![
@@ -2845,6 +2870,50 @@ pub fn run_with(io: &mut dyn KeyIO, view: &mut dyn View, o0: &CommonOpts) -> Exi
 
 /// Executes the Execute(action) decision: forensics apart and runs through the
 /// pipeline identical to the 0.7.0 one.
+/// Reparación de estructuras desde el menú (T13, spec 008): el mismo `fix` de la
+/// CLI con el dominio que el menú ya eligió. El menú NO inventa puertas: la
+/// palabra se pidió en el panel (AskWord) y aquí viaja como `--yes`; el ensayo
+/// viaja como `--dry-run`. `--backup` respeta el directorio que el operario dio
+/// al lanzar el menú.
+fn run_fix_view(o: &CommonOpts, ctx: &Ctx, state: &AppState, a: Action) {
+    let mut args: Vec<String> = vec![match a {
+        Action::FixGpt => "gpt".to_string(),
+        _ => "bootsector".to_string(),
+    }];
+    match &ctx.target {
+        Objective::Image(p) => args.push(p.to_string_lossy().into_owned()),
+        // el nodo crudo del menú viaja como ruta explícita: la capa fix decide
+        // ahí su puerta de montaje y su clase de medio, nunca se lo supone
+        Objective::Raw(p) => {
+            args.push("--dev".to_string());
+            args.push(p.to_string_lossy().into_owned());
+        }
+    }
+    if a == Action::FixBootsector {
+        args.push("--partition".to_string());
+        args.push(state.fix_partition.to_string());
+    }
+    if a == Action::FixGpt && state.fix_mbr {
+        args.push("--fix-mbr".to_string());
+    }
+    args.push(if state.fix_dry { "--dry-run".to_string() } else { "--yes".to_string() });
+    if let Some(bd) = &o.backup_dir {
+        args.push("--backup".to_string());
+        args.push(bd.to_string_lossy().into_owned());
+    }
+    // Falla cerrado: la puerta de la palabra YA se dio en el panel (AskWord) y
+    // el pedido llega con --yes o --dry-run, así que la capa fix no tiene por qué
+    // preguntar. Si alguna vez preguntara, la respuesta es «ninguna palabra»,
+    // que en `fix` significa refus con cero escrituras.
+    let sin_palabra = || None;
+    let code = crate::fix::cli_fix_with(&args, &sin_palabra);
+    if code != ExitCode::SUCCESS {
+        // el dictamen y el refus ya los dijo la capa fix; aquí solo queda que el
+        // cierre del menú no los presente como un éxito
+        println_safe!("{}", catalog::t("rt_fix_refused"));
+    }
+}
+
 fn launch_action(
     io: &mut dyn KeyIO,
     view: &mut dyn View,
@@ -2857,6 +2926,17 @@ fn launch_action(
     match a {
         Action::Recover => {
             run_recover_view(io, o, state.recover_mode);
+            state.next(Key::Esc);
+        }
+        Action::FixGpt | Action::FixBootsector => {
+            // T13 (spec 008): la reparación corre por el mismo `fix` de la CLI —
+            // mismos gates, misma disciplina. La palabra ya se dio en el panel
+            // (AskWord REPARAR/REPAIR), así que la capa fix recibe --yes y no
+            // pregunta dos veces; el ensayo llega con --dry-run.
+            view.with_plain(&mut |_v| {
+                run_fix_view(o, ctx, state, a);
+                pause_view(io);
+            });
             state.next(Key::Esc);
         }
         Action::Speedtest => {
@@ -4801,6 +4881,55 @@ mod tests {
         assert!(out.join("MANIFIESTO.xml").exists());
         assert_eq!(fs::read(out.join("hola.txt")).unwrap().len(), 2048);
         assert_eq!(fs::read(&img).unwrap(), antes, "la imagen queda intacta");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn el_grupo_de_estructuras_llega_al_menu_expert_en_ambos_idiomas() {
+        // T13 (spec 008): el grupo propio, sus dos objetivos y la † palabra
+        // anunciada; el menú EXPERT lo enseña sin mover los demás grupos.
+        let g = group_lines(Group::Structures);
+        assert_eq!(g.len(), 4, "título + los dos objetivos + volver: {g:#?}");
+        assert!(g[0].contains("STRUCTURES") || g[0].contains("ESTRUCTURAS"), "{g:#?}");
+        assert!(g[1].contains("REPARAR") && g[2].contains("REPARAR"), "la † palabra anunciada: {g:#?}");
+        // las mismas filas, traducidas de verdad en los dos idiomas
+        assert!(catalog::text_for(catalog::Lang::En, "grp_x1").contains("backup copy"));
+        assert!(catalog::text_for(catalog::Lang::Es, "grp_x1").contains("copia backup"));
+        assert!(catalog::text_for(catalog::Lang::En, "grp_x2").contains("last sector of the volume"));
+        assert!(catalog::text_for(catalog::Lang::Es, "grp_x2").contains("último sector del volumen"));
+        let e = home_expert_lines();
+        assert!(e.iter().any(|l| l.trim_start().starts_with("8.")), "el grupo llega al menú: {e:#?}");
+        assert!(e.iter().any(|l| l.trim_start().starts_with("1.")), "los grupos de antes siguen: {e:#?}");
+    }
+
+    #[test]
+    fn el_panel_de_fix_declara_respaldo_manifiesto_alcance_y_teclas() {
+        let dir = temp_dir("panel_fix");
+        let (_, ctx) = ctx_imagen(&dir, "img.raw", 8);
+        let o = opts(dir.join("img.raw"), &dir, 77);
+        let mut state = AppState::new(vec![], vec![]);
+        state.screen = Screen::Launch(Action::FixGpt);
+        let v = launch_lines(&state, &ctx, &o, Action::FixGpt, None);
+        assert!(v.iter().any(|l| l.contains("healthy counterpart")), "de dónde se copia: {v:#?}");
+        assert!(v.iter().any(|l| l.contains("sidecar") && l.contains("JSONL")), "respaldo y manifiesto anunciados: {v:#?}");
+        assert!(v.iter().any(|l| l.contains("out of scope") && l.contains("MBR")), "D4 anunciado: {v:#?}");
+        assert!(v.iter().any(|l| l.contains("APPLIED RUN")), "la corrida pide su palabra: {v:#?}");
+        assert!(v.iter().any(|l| l.contains("d dry run")), "las teclas del panel: {v:#?}");
+        // `m` y `d` cambian lo que el panel dice (no ejecutan nada)
+        state.next(Key::Char('m'));
+        state.next(Key::Char('d'));
+        let v = launch_lines(&state, &ctx, &o, Action::FixGpt, None);
+        assert!(v.iter().any(|l| l.contains("IN SCOPE")), "el MBR dentro del alcance: {v:#?}");
+        assert!(v.iter().any(|l| l.contains("DRY RUN")), "ensayo anunciado: {v:#?}");
+        // arranque: la partición se DECLARA y se cambia con un número
+        state.screen = Screen::Launch(Action::FixBootsector);
+        let v = launch_lines(&state, &ctx, &o, Action::FixBootsector, None);
+        assert!(v.iter().any(|l| l.contains("Partition 1")), "la partición declarada: {v:#?}");
+        assert!(v.iter().any(|l| l.contains("1..9 partition")), "cómo cambiarla: {v:#?}");
+        state.next(Key::Num(3));
+        let v = launch_lines(&state, &ctx, &o, Action::FixBootsector, None);
+        assert!(v.iter().any(|l| l.contains("Partition 3")), "{v:#?}");
+        assert!(v.iter().any(|l| l.contains("NTFS") && l.contains("FAT32")), "el par que se repara: {v:#?}");
         let _ = fs::remove_dir_all(&dir);
     }
 

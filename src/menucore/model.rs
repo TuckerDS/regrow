@@ -380,6 +380,9 @@ pub fn effective_options(
 pub struct ConfirmCtx {
     /// The rescue destination image already exists ⇒ the overwrite question
     pub dest_exists: bool,
+    /// The fix launch was set to a dry run (spec 008): it writes nothing, so it
+    /// needs no word — the projection is what the operator reads
+    pub fix_dry: bool,
 }
 
 /// What must be settled BEFORE an action may execute (flow §2). No destructive
@@ -416,7 +419,7 @@ pub enum Confirmation {
 /// // rescue asks the overwrite question ONLY when the destination is already there
 /// assert_eq!(confirmation_required(Action::Rescue, &ConfirmCtx::default()),
 ///            Confirmation::Warnings);
-/// assert_eq!(confirmation_required(Action::Rescue, &ConfirmCtx { dest_exists: true }),
+/// assert_eq!(confirmation_required(Action::Rescue, &ConfirmCtx { dest_exists: true, ..ConfirmCtx::default() }),
 ///            Confirmation::Overwrite);
 ///
 /// // reading needs no gate at all
@@ -441,6 +444,15 @@ pub fn confirmation_required(a: Action, ctx: &ConfirmCtx) -> Confirmation {
         }
         // regen-rango: las advertencias del original se LEEN en el panel; no hay palabra
         Action::Regenerate => Warnings,
+        // † estructuras (spec 008): reparar escribe, así que pide su palabra. El
+        // ensayo (`d`) no escribe nada: se queda en advertencias para leer.
+        Action::FixGpt | Action::FixBootsector => {
+            if ctx.fix_dry {
+                Warnings
+            } else {
+                Word { es: "REPARAR", en: "REPAIR" }
+            }
+        }
         _ => Nothing,
     }
 }

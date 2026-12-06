@@ -62,7 +62,7 @@ pub(crate) fn cli_fix(args: &[String]) -> ExitCode {
 
 /// El lector de la palabra es inyectable para que el flujo completo sea
 /// ensayable sin terminal (T10–T12).
-fn cli_fix_with(args: &[String], ask: &dyn Fn() -> Option<String>) -> ExitCode {
+pub(crate) fn cli_fix_with(args: &[String], ask: &dyn Fn() -> Option<String>) -> ExitCode {
     if args.is_empty() || matches!(args[0].as_str(), "help" | "--help" | "-h") {
         return usage_fix();
     }

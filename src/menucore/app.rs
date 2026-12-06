@@ -57,6 +57,12 @@ pub enum Action {
     Testwrite,
     /// † sanitize the medium: asks the word BORRAR/ERASE
     Sanitize,
+    /// † repair the GPT structures from their healthy counterpart (spec 008):
+    /// asks the word REPARAR/REPAIR
+    FixGpt,
+    /// † repair a volume's boot sector pair from its healthy counterpart
+    /// (spec 008): asks the word REPARAR/REPAIR
+    FixBootsector,
     /// Lightweight launch (never goes through LIVE EXECUTION)
     Surfmap,
     /// Resume an interrupted run found in `DISKn.state`
@@ -101,6 +107,8 @@ pub enum Group {
     Maps,
     /// 5. medium (SMART status and selftest mandates)
     Media,
+    /// 6. boot structures (repaired from their healthy counterpart; † REPARAR)
+    Structures,
 }
 
 /// Items of the MAPS group: operations between mapfiles that never touch a
@@ -446,6 +454,13 @@ pub struct AppState {
     /// asks for the range directly, with the resume cursor as the default of an
     /// empty answer
     pub replan_range: bool,
+    /// FIX panel (spec 008): ensayo — proyectar y no escribir (`--dry-run`).
+    /// El ensayo no pide la palabra porque no escribe nada (RF-5).
+    pub fix_dry: bool,
+    /// FIX · gpt: meter el MBR protector en el alcance (D4: apagado por defecto)
+    pub fix_mbr: bool,
+    /// FIX · arranque: número de partición DECLARADO en el panel (1-based)
+    pub fix_partition: usize,
 }
 
 impl AppState {
@@ -473,6 +488,9 @@ impl AppState {
             recover_mode: RecoverMode::Metadata,
             bad_notice: false,
             replan_range: false,
+            fix_dry: false,
+            fix_mbr: false,
+            fix_partition: 1,
         }
     }
 
@@ -830,6 +848,7 @@ impl AppState {
                 Key::Num(3) => self.go(Screen::Group(Group::Forensics)),
                 Key::Num(4) => self.go(Screen::Group(Group::Maps)),
                 Key::Num(5) => self.go(Screen::Group(Group::Media)),
+                Key::Num(8) => self.go(Screen::Group(Group::Structures)),
                 Key::Num(6) => self.go(Tuning),
                 Key::Num(7) => self.go(Islands),
                 Key::Num(9) => {
@@ -862,6 +881,8 @@ impl AppState {
                     (Group::Media, 2) => self.go(ViewerSmart(SmartItem::Selftest)),
                     (Group::Media, 3) => self.go(Launch(Action::Testwrite)),
                     (Group::Media, 4) => self.go(Launch(Action::Sanitize)),
+                    (Group::Structures, 1) => self.go(Launch(Action::FixGpt)),
+                    (Group::Structures, 2) => self.go(Launch(Action::FixBootsector)),
                     _ => self.invalida(key),
                 },
                 _ => self.invalida(key),
@@ -871,6 +892,7 @@ impl AppState {
                     a,
                     &ConfirmCtx {
                         dest_exists: self.rescue_dest_exists,
+                        fix_dry: self.fix_dry,
                     },
                 ) {
                     Confirmation::Word { es, en } => {
@@ -909,9 +931,26 @@ impl AppState {
                     self.recover_mode = RecoverMode::Both;
                     Transition::NoOp
                 }
+                // fix (spec 008): `d` alterna ensayo↔corrida. El ensayo proyecta
+                // y no escribe nada, así que no pide palabra; la corrida sí.
+                Key::Char('d') if matches!(a, Action::FixGpt | Action::FixBootsector) => {
+                    self.fix_dry = !self.fix_dry;
+                    Transition::NoOp
+                }
+                // fix gpt: `m` mete o saca el MBR protector del alcance (D4)
+                Key::Char('m') if a == Action::FixGpt => {
+                    self.fix_mbr = !self.fix_mbr;
+                    Transition::NoOp
+                }
+                // fix arranque: un número DECLARA qué partición (elige, no
+                // ejecuta: mismo contrato que s/l o m/c/a)
+                Key::Num(n) if a == Action::FixBootsector && n >= 1 => {
+                    self.fix_partition = n;
+                    Transition::NoOp
+                }
                 // T41: en LAUNCH solo tienen papel Enter/Esc/o y las teclas de
-                // elección del propio panel (s/l, m/c/a). Un «y» suelto (el
-                // tropiezo del campo) merece el aviso, no silencio.
+                // elección del propio panel (s/l, m/c/a, d/m/número). Un «y»
+                // suelto (el tropiezo del campo) merece el aviso, no silencio.
                 _ => self.invalida(key),
             },
             Run => match key {
@@ -1359,6 +1398,99 @@ mod tests {
         // forense fs: su pantalla ES el resultado; Enter no lanza nada
         a.screen = Screen::ViewerFs;
         assert_eq!(a.next(Key::Enter), Transition::NoOp);
+    }
+
+    #[test]
+    fn las_estructuras_de_arranque_tienen_grupo_y_lanzamiento_propios() {
+        // T13 (spec 008): `fix` llega al menú EXPERT con grupo propio y sus dos
+        // objetivos; ningún atajo salta el panel de lanzamiento.
+        let mut a = app();
+        a.screen = Screen::HomeExpert;
+        assert_eq!(a.next(Key::Num(8)), Transition::Go(Screen::Group(Group::Structures)));
+        assert_eq!(a.next(Key::Num(1)), Transition::Go(Screen::Launch(Action::FixGpt)));
+        a.next(Key::Esc);
+        a.screen = Screen::Group(Group::Structures);
+        assert_eq!(a.next(Key::Num(2)), Transition::Go(Screen::Launch(Action::FixBootsector)));
+        // la tecla 3 del grupo no existe: se declara, no se inventa nada
+        a.screen = Screen::Group(Group::Structures);
+        assert_eq!(a.next(Key::Num(3)), Transition::NoOp);
+        assert!(a.take_bad_notice(), "la tecla sin papel se avisa");
+    }
+
+    #[test]
+    fn el_panel_de_fix_pide_la_palabra_y_su_palabra_ejecuta() {
+        let mut a = app();
+        a.screen = Screen::Launch(Action::FixGpt);
+        assert_eq!(
+            a.next(Key::Enter),
+            Transition::AskWord {
+                action: Action::FixGpt,
+                es: "REPARAR",
+                en: "REPAIR",
+            },
+            "la reparación de estructuras llega con su palabra (D2)",
+        );
+        // cualquier otra línea aborta con cero ejecuciones
+        assert_eq!(a.confirm("sí, claro"), Transition::NoOp);
+        assert_eq!(a.confirm(""), Transition::NoOp);
+        // la palabra (en cualquier idioma y con espacios) ejecuta
+        assert_eq!(a.confirm(" reparar "), Transition::Execute(Action::FixGpt));
+        a.confirmation = None;
+        a.screen = Screen::Launch(Action::FixBootsector);
+        a.next(Key::Enter);
+        assert_eq!(a.confirm("REPAIR"), Transition::Execute(Action::FixBootsector));
+    }
+
+    #[test]
+    fn el_ensayo_de_fix_no_pide_palabra_porque_no_escribe() {
+        let mut a = app();
+        a.screen = Screen::Launch(Action::FixGpt);
+        assert_eq!(a.next(Key::Char('d')), Transition::NoOp);
+        assert!(a.fix_dry, "el panel quedó en ensayo");
+        assert_eq!(
+            a.next(Key::Enter),
+            Transition::Execute(Action::FixGpt),
+            "RF-5: el ensayo no escribe nada, así que no pide palabra",
+        );
+        // y volver a `d` devuelve el panel a la corrida real
+        a.next(Key::Char('d'));
+        assert!(!a.fix_dry);
+        assert_eq!(a.confirmation, None);
+        assert_eq!(
+            a.next(Key::Enter),
+            Transition::AskWord {
+                action: Action::FixGpt,
+                es: "REPARAR",
+                en: "REPAIR",
+            },
+        );
+    }
+
+    #[test]
+    fn el_panel_de_fix_elige_particion_y_mbr_con_teclas_propias() {
+        let mut a = app();
+        // arranque: la partición se DECLARA en el panel y se cambia con un número
+        a.screen = Screen::Launch(Action::FixBootsector);
+        assert_eq!(a.fix_partition, 1, "el panel arranca declarando la partición 1");
+        assert_eq!(a.next(Key::Num(3)), Transition::NoOp);
+        assert_eq!(a.fix_partition, 3, "la tecla elige, no ejecuta (como s/l o m/c/a)");
+        // el número 0 no es una partición
+        a.next(Key::Num(0));
+        assert_eq!(a.fix_partition, 3, "0 no es una partición: el panel se queda con lo declarado");
+        // GPT: el MBR protector queda fuera por defecto (D4) y `m` lo mete
+        a.screen = Screen::Launch(Action::FixGpt);
+        assert!(!a.fix_mbr, "D4: el MBR protector no se toca por defecto");
+        assert_eq!(a.next(Key::Char('m')), Transition::NoOp);
+        assert!(a.fix_mbr);
+        a.next(Key::Char('m'));
+        assert!(!a.fix_mbr, "`m` es toggle");
+        // una tecla sin papel en el panel se declara
+        assert_eq!(a.next(Key::Char('z')), Transition::NoOp);
+        assert!(a.take_bad_notice());
+        // en el panel del arranque `m` no tiene papel: ahí no hay MBR que reparar
+        a.screen = Screen::Launch(Action::FixBootsector);
+        assert_eq!(a.next(Key::Char('m')), Transition::NoOp);
+        assert!(a.take_bad_notice(), "la puerta del MBR es solo del GPT");
     }
 
     #[test]
@@ -1902,7 +2034,8 @@ mod tests {
         use crate::menucore::model::Confirmation::{Warnings, Nothing, Word, Overwrite};
         use crate::menucore::model::{confirmation_required as cr, ConfirmCtx};
         let sin = ConfirmCtx::default();
-        let con_destino = ConfirmCtx { dest_exists: true };
+        let con_destino = ConfirmCtx { dest_exists: true, ..ConfirmCtx::default() };
+        let ensayo = ConfirmCtx { fix_dry: true, ..ConfirmCtx::default() };
 
         assert_eq!(cr(Action::Clone, &sin), Word { es: "COPIAR", en: "COPY" });
         assert_eq!(cr(Action::Testwrite, &sin), Word { es: "ESCRIBIR", en: "WRITE" });
@@ -1925,6 +2058,12 @@ mod tests {
         ] {
             assert_eq!(cr(a, &sin), Nothing, "{a:?} no debe pedir nada");
         }
+        // † estructuras (spec 008): la corrida pide REPARAR/REPAIR; el ensayo no
+        // escribe nada y se queda en advertencias para leer
+        assert_eq!(cr(Action::FixGpt, &sin), Word { es: "REPARAR", en: "REPAIR" });
+        assert_eq!(cr(Action::FixBootsector, &sin), Word { es: "REPARAR", en: "REPAIR" });
+        assert_eq!(cr(Action::FixGpt, &ensayo), Warnings, "el ensayo no pide palabra: no escribe");
+        assert_eq!(cr(Action::FixBootsector, &ensayo), Warnings);
     }
 
     #[test]

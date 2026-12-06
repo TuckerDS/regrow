@@ -1264,3 +1264,130 @@ fn el_menu_vivo_sale_de_islotes_con_q() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+
+/// GPT mínimo y sano con el header primario podrido (CRC propio roto): hay
+/// contraparte sana y `fix gpt` puede proyectar la reparación sin escribirla.
+/// Construido con el crc32 de la casa para que el dictamen sea real.
+fn disco_gpt_roto(sectores: usize) -> Vec<u8> {
+    let mut d = vec![0u8; sectores * 512];
+    d[510] = 0x55;
+    d[511] = 0xAA;
+    d[446 + 4] = 0xEE;
+    let mk = |d: &mut Vec<u8>, my: u64, alt: u64, elba: u64| {
+        let o = (my as usize) * 512;
+        d[o..o + 8].copy_from_slice(b"EFI PART");
+        d[o + 8..o + 12].copy_from_slice(&0x0001_0000u32.to_le_bytes());
+        d[o + 12..o + 16].copy_from_slice(&92u32.to_le_bytes());
+        d[o + 24..o + 32].copy_from_slice(&my.to_le_bytes());
+        d[o + 32..o + 40].copy_from_slice(&alt.to_le_bytes());
+        d[o + 40..o + 48].copy_from_slice(&(elba + 1).to_le_bytes());
+        d[o + 48..o + 56].copy_from_slice(&alt.saturating_sub(1).to_le_bytes());
+        d[o + 56..o + 72].copy_from_slice(&[0xAAu8; 16]);
+        d[o + 72..o + 80].copy_from_slice(&elba.to_le_bytes());
+        d[o + 80..o + 84].copy_from_slice(&128u32.to_le_bytes());
+        d[o + 84..o + 88].copy_from_slice(&128u32.to_le_bytes());
+        let arr = regrow::mapfile::crc32(&d[(elba as usize) * 512..(elba as usize) * 512 + 16384]);
+        d[o + 88..o + 92].copy_from_slice(&arr.to_le_bytes());
+        let hc = regrow::mapfile::crc32(&d[o..o + 92]);
+        d[o + 16..o + 20].copy_from_slice(&hc.to_le_bytes());
+    };
+    mk(&mut d, 1, sectores as u64 - 1, 2);
+    mk(&mut d, sectores as u64 - 1, 1, sectores as u64 - 33);
+    d[512 + 24] ^= 0xFF; // podrido: el header primario cae por su propio CRC
+    d
+}
+
+#[test]
+#[ignore = "smoke PTY (T13, spec 008): EXPERT → Reparar GPT → ensayo sale limpio"]
+fn el_menu_vivo_ensaya_una_reparacion_de_gpt_sin_escribir() {
+    // El recorrido completo del menú vivo: EXPERT · ESTRUCTURAS · Reparar GPT ·
+    // tecla `d` (ensayo) · Enter. El ensayo proyecta sector a sector y NO escribe
+    // nada: ni toca el dominio ni deja sidecars ni manifiestos.
+    let dir = dir_de("fix-pty");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let sano = disco_gpt_roto(4096);
+    let img = dir.join("disco.raw");
+    std::fs::write(&img, &sano).unwrap();
+    let logs = dir.join("logs");
+
+    unsafe {
+        let (master, slave) = abrir_pty(100, 30);
+        let mut child = lanzar(
+            master,
+            slave,
+            &["menu", img.to_str().unwrap(), "--log-dir", logs.to_str().unwrap()],
+            &[],
+        );
+        let out: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let drainer = {
+            let (out, stop) = (out.clone(), stop.clone());
+            thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    drain(master, &mut out.lock().unwrap());
+                    thread::sleep(Duration::from_millis(30));
+                }
+                drain(master, &mut out.lock().unwrap());
+            })
+        };
+        teclear(master, b"9"); // SIMPLE → EXPERT
+        std::thread::sleep(Duration::from_millis(400));
+        teclear(master, b"8"); // grupo ESTRUCTURAS
+        std::thread::sleep(Duration::from_millis(400));
+        teclear(master, b"1"); // Reparar GPT ⇒ panel de lanzamiento
+        std::thread::sleep(Duration::from_millis(500));
+        let panel = out.lock().unwrap().clone();
+        assert!(
+            encontrar(&panel, b"REPARAR").is_some(),
+            "el panel anuncia su † palabra: {}",
+            String::from_utf8_lossy(&panel)
+        );
+        teclear(master, b"d"); // ensayo: proyectar sin escribir
+        std::thread::sleep(Duration::from_millis(400));
+        teclear(master, b"\r"); // ejecutar el ensayo (sin palabra: no escribe)
+
+        let mut proyectado = false;
+        let t0 = Instant::now();
+        while t0.elapsed() < Duration::from_secs(15) && !proyectado {
+            let v = out.lock().unwrap().clone();
+            proyectado = encontrar(&v, b"planned writes").is_some();
+            thread::sleep(Duration::from_millis(100));
+        }
+        let v = out.lock().unwrap().clone();
+        assert!(
+            proyectado && encontrar(&v, b"sector 1").is_some(),
+            "el ensayo debe mostrar su proyección sector a sector: {}",
+            String::from_utf8_lossy(&v)
+        );
+        // el ensayo jamás pidió la palabra
+        assert!(
+            encontrar(&v, b"type REPAIR").is_none(),
+            "un ensayo no puede pedir REPARAR: {}",
+            String::from_utf8_lossy(&v)
+        );
+        teclear(master, b"\r"); // cerrar la pausa del resultado
+        std::thread::sleep(Duration::from_millis(400));
+        stop.store(true, Ordering::Relaxed);
+        drainer.join().ok();
+        teclear(master, b"q");
+        std::thread::sleep(Duration::from_millis(400));
+        let st = esperar_hijo(&mut child, master, 12);
+        if st.is_none() {
+            let _ = child.kill();
+        }
+        limpiar(master, slave);
+        assert_eq!(st.map(|s| s.code()), Some(Some(0)), "ensayo y salida limpios");
+    }
+    // el ensayo no tocó el dominio ni dejó artefactos a su lado
+    assert_eq!(std::fs::read(&img).unwrap(), sano, "el ensayo no escribió nada");
+    let nombres: Vec<String> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        !nombres.iter().any(|n| n.contains("fix-respaldo") || n.contains("fix-manifiesto")),
+        "un ensayo no crea sidecar ni manifiesto: {nombres:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
