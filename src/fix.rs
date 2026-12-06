@@ -9,6 +9,7 @@ use std::process::ExitCode;
 
 use crate::catalog;
 use crate::fsops;
+use crate::mapfile::crc32;
 
 /// Banco de pruebas sintético (T2): solo existe para los tests.
 #[cfg(test)]
@@ -125,6 +126,9 @@ pub(crate) struct CopyVerdict {
     header_crc_ok: bool,
     entries_crc_ok: bool,
     gpt: Option<fsops::Gpt>,
+    /// Los bytes tal como fueron leídos: el plan copia de aquí sin volver al dominio.
+    header: Vec<u8>,
+    entries: Vec<u8>,
 }
 
 #[allow(dead_code)] // consumido por plan_gpt en C1/C4
@@ -158,8 +162,17 @@ fn verdict_copy(header: &[u8], entries: &[u8]) -> CopyVerdict {
             header_crc_ok: g.header_crc_ok,
             entries_crc_ok: g.entries_crc_ok,
             gpt: Some(g),
+            header: header.to_vec(),
+            entries: entries.to_vec(),
         },
-        None => CopyVerdict { present: false, header_crc_ok: false, entries_crc_ok: false, gpt: None },
+        None => CopyVerdict {
+            present: false,
+            header_crc_ok: false,
+            entries_crc_ok: false,
+            gpt: None,
+            header: header.to_vec(),
+            entries: entries.to_vec(),
+        },
     }
 }
 
@@ -176,6 +189,177 @@ fn verdict_gpt(
         primary: verdict_copy(primary_header, primary_entries),
         backup: verdict_copy(backup_header, backup_entries),
     }
+}
+
+// ---- Plan GPT (T4, RF-2/10/11) --------------------------------------------
+
+/// Una escritura proyectada: sector exacto, contenido exacto, clase y origen.
+/// Nada se ejecuta sin haber aparecido aquí (RF-2: ninguna escritura fuera de
+/// estos rangos; RF-5: todo visible en la vista previa).
+#[allow(dead_code)] // consumido por la ejecución (C4) y la vista previa (C3)
+#[derive(Debug)]
+pub(crate) struct SectorWrite {
+    lba: u64,
+    bytes: Vec<u8>,
+    kind: WriteKind,
+    origin: OriginRef,
+}
+
+/// Clase de la escritura; se corresponde con el `tipo` del manifiesto (T9).
+#[allow(dead_code)] // consumido por el manifiesto en C4
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WriteKind {
+    Header,
+    Array,
+    Mbr,
+}
+
+/// De dónde sale el contenido propuesto: una copia sana contraria o la
+/// geometría de una copia sana. Ningún otro origen existe (sala limpia:
+/// regrow repara desde contrapartes verificadas, no inventa).
+#[allow(dead_code)] // consumido por la vista previa (C3) y el manifiesto (C4)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OriginRef {
+    PrimaryCopy,
+    BackupCopy,
+    HealthyGeometry,
+}
+
+/// Por qué no hay plan: negativa diagnosticada (RF-1).
+#[allow(dead_code)] // consumido por run_fix en C4
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PlanRefusal {
+    /// Ninguna copia pasa su CRC de header: no hay header del que reconstruir.
+    NoHealthyHeader,
+    /// Ninguna copia tiene un array sano que copiar: un array no se inventa.
+    NoHealthyArray,
+}
+
+fn put_u16(b: &mut [u8], at: usize, v: u16) {
+    b[at..at + 2].copy_from_slice(&v.to_le_bytes());
+}
+fn put_u32(b: &mut [u8], at: usize, v: u32) {
+    b[at..at + 4].copy_from_slice(&v.to_le_bytes());
+}
+fn put_u64(b: &mut [u8], at: usize, v: u64) {
+    b[at..at + 8].copy_from_slice(&v.to_le_bytes());
+}
+
+fn healthy_anchor(v: &GptVerdict) -> Option<&fsops::Gpt> {
+    v.primary.gpt.as_ref().filter(|_| v.primary.header_crc_ok).or_else(|| {
+        v.backup.gpt.as_ref().filter(|_| v.backup.header_crc_ok)
+    })
+}
+
+/// Repara un lado del par a partir de su contraparte (RF-10: cada lado es una
+/// reparación independiente). Orden dentro del lado: array primero y header
+/// después — interrumpida entre los dos, el header viejo sigue apuntando a su
+/// propio array intacto en la contraparte sana (plan 008).
+#[allow(dead_code)] // consumido por plan_gpt, que run_fix usará en C4
+fn plan_side(
+    copy: &CopyVerdict,
+    counterpart: &CopyVerdict,
+    origin: OriginRef,
+    is_primary: bool,
+    sector_size: usize,
+) -> Result<Vec<SectorWrite>, PlanRefusal> {
+    let header_needs = !(copy.present && copy.header_crc_ok);
+    let array_needs = !(copy.present && copy.entries_crc_ok);
+    if !header_needs && !array_needs {
+        return Ok(Vec::new()); // RF-11: lado sano, cero escrituras
+    }
+    let mut out = Vec::new();
+
+    // ── array: se copia tal cual el de la contraparte (con su CRC verificado).
+    let mut dest_array_lba: Option<u64> = None;
+    if array_needs {
+        if !counterpart.entries_crc_ok || counterpart.entries.is_empty() {
+            return Err(PlanRefusal::NoHealthyArray);
+        }
+        dest_array_lba = Some(if !header_needs {
+            // nuestro header está sano (CRC pasó): su entries_lba declarado es digno de fe
+            copy.gpt.as_ref().expect("header sano implica parse reciente").entries_lba
+        } else if is_primary {
+            // reconstruiremos el header: colocación canónica — el array primario
+            // ocupa los sectores justo detrás de su header
+            dest_header_lba_of(counterpart, true) + 1
+        } else {
+            // el array backup termina justo antes de su header
+            let array_sectors = counterpart.entries.len().div_ceil(sector_size) as u64;
+            dest_header_lba_of(counterpart, false) - array_sectors
+        });
+        out.push(SectorWrite {
+            lba: dest_array_lba.expect("calculado arriba"),
+            bytes: counterpart.entries.clone(),
+            kind: WriteKind::Array,
+            origin,
+        });
+    }
+
+    // ── header: reconstrucción desde el header sano de la contraparte.
+    if header_needs {
+        let anchor = match counterpart.gpt.as_ref() {
+            Some(g) if counterpart.header_crc_ok => g,
+            _ => return Err(PlanRefusal::NoHealthyHeader),
+        };
+        let dest_header_lba = anchor.alternate_lba; // el alternate sano dice dónde vive nuestro header
+        let array_lba = dest_array_lba.unwrap_or_else(|| {
+            // solo el header se reconstruye: el array sano sigue donde estaba
+            let array_sectors = copy.entries.len().div_ceil(sector_size) as u64;
+            if is_primary {
+                dest_header_lba + 1
+            } else {
+                dest_header_lba - array_sectors
+            }
+        });
+        let mut hdr = counterpart.header.clone();
+        put_u32(&mut hdr, 16, 0); // CRC propio a cero durante el cálculo
+        put_u64(&mut hdr, 24, dest_header_lba); // my_lba
+        put_u64(&mut hdr, 32, anchor.my_lba); // alternate: la copia sana
+        put_u64(&mut hdr, 72, array_lba);
+        // el CRC del array es el que la contraparte declaró para ESAS mismas bytes
+        hdr[88..92].copy_from_slice(&counterpart.header[88..92]);
+        let hdr_size = u32::from_le_bytes(hdr[12..16].try_into().unwrap()).clamp(92, 512) as usize;
+        let hdr_crc = crc32(&hdr[..hdr_size]);
+        put_u32(&mut hdr, 16, hdr_crc);
+        out.push(SectorWrite { lba: dest_header_lba, bytes: hdr, kind: WriteKind::Header, origin });
+    }
+    Ok(out)
+}
+
+/// Posición canónica del header de este lado, dicha por la contraparte sana.
+fn dest_header_lba_of(counterpart: &CopyVerdict, _is_primary: bool) -> u64 {
+    counterpart.gpt.as_ref().map(|g| g.alternate_lba).unwrap_or(0)
+}
+
+/// Plan completo del GPT (y protective MBR solo bajo petición explícita, D4).
+/// Función pura: dictámenes dentro, `SectorWrite`s fuera; cero efectos.
+#[allow(dead_code)] // consumido por run_fix en C4
+fn plan_gpt(
+    v: &GptVerdict,
+    want_mbr: bool,
+    sector_size: usize,
+    mbr0: Option<&[u8]>,
+) -> Result<Vec<SectorWrite>, PlanRefusal> {
+    let mut plan = plan_side(&v.primary, &v.backup, OriginRef::BackupCopy, true, sector_size)?;
+    plan.extend(plan_side(&v.backup, &v.primary, OriginRef::PrimaryCopy, false, sector_size)?);
+    if want_mbr {
+        if let Some(bytes0) = mbr0 {
+            // solo declarado incoherente: sin tabla alguna no se escribe sector 0 a ciegas
+            let incoherent = fsops::Mbr::parse(bytes0).map(|m| !m.is_gpt_protective()).unwrap_or(false);
+            if incoherent {
+                let anchor = healthy_anchor(v).ok_or(PlanRefusal::NoHealthyHeader)?;
+                let total = anchor.my_lba.max(anchor.alternate_lba) + 1;
+                let mut mbr = vec![0u8; sector_size];
+                put_u16(&mut mbr, 510, 0xAA55); // marca al final (little endian: 55 AA)
+                mbr[446 + 4] = 0xEE; // entrada 0: protector GPT
+                put_u32(&mut mbr, 446 + 8, 1);
+                put_u32(&mut mbr, 446 + 12, (total - 1) as u32);
+                plan.insert(0, SectorWrite { lba: 0, bytes: mbr, kind: WriteKind::Mbr, origin: OriginRef::HealthyGeometry });
+            }
+        }
+    }
+    Ok(plan)
 }
 
 /// C0 (T1): el pedido válido se acepta y refus honesto — el dictamen, el plan
@@ -360,5 +544,145 @@ mod tests {
         let v = verdict_gpt(&hdr, &entries, &cero_vec(), &cero_vec());
         assert!(v.primary.healthy());
         assert_eq!(v.primary.gpt.as_ref().unwrap().entries_declared, 200);
+    }
+
+    // ---- plan GPT (T4, RF-2/10/11) ----------------------------------------
+
+    fn plan_del(disk: &[u8], want_mbr: bool) -> Result<Vec<SectorWrite>, PlanRefusal> {
+        let v = verdict_del(disk);
+        plan_gpt(&v, want_mbr, SS, Some(&disk[..SS]))
+    }
+
+    #[test]
+    fn plan_gpt_diff_vacio_si_ambas_copias_sanas() {
+        let plan = plan_del(&disco_gpt_ntfs_fat(), false).expect("estructura sana: plan vacío");
+        assert!(plan.is_empty(), "idempotencia RF-11: estructura sana no escribe nada");
+    }
+
+    #[test]
+    fn plan_gpt_repara_solo_el_header_cuando_el_array_pasa_crc() {
+        let mut disk = disco_gpt_ntfs_fat();
+        corromper(&mut disk, SS + 24); // header primario podrido; array intacto
+        let plan = plan_del(&disk, false).expect("hay contraparte sana");
+        assert_eq!(plan.len(), 1, "solo el header primario");
+        let w = &plan[0];
+        assert_eq!(w.lba, 1);
+        assert!(matches!(w.kind, WriteKind::Header));
+        assert!(matches!(w.origin, OriginRef::BackupCopy));
+        // lo propuesto debe parsear sano y con la geometría del disco
+        let g = fsops::parse_gpt(&w.bytes, &disk[2 * SS..2 * SS + 128 * 128]).unwrap();
+        assert!(g.header_crc_ok && g.entries_crc_ok);
+        assert_eq!(g.my_lba, 1);
+        assert_eq!(g.alternate_lba, DISK_SECTORS - 1);
+    }
+
+    #[test]
+    fn plan_gpt_repara_solo_el_array_cuando_el_header_pasa_crc() {
+        let mut disk = disco_gpt_ntfs_fat();
+        corromper(&mut disk, 2 * SS + 32); // un byte del array primario
+        let plan = plan_del(&disk, false).expect("hay contraparte sana");
+        assert_eq!(plan.len(), 1, "solo el array primario");
+        let w = &plan[0];
+        assert_eq!(w.lba, 2);
+        assert!(matches!(w.kind, WriteKind::Array));
+        assert_eq!(w.bytes.len(), 128 * 128);
+        assert_eq!(&w.bytes[..], &disk[DISK_SECTORS as usize * SS - 33 * SS..DISK_SECTORS as usize * SS - 33 * SS + 128 * 128][..], "copia exacta del array sano");
+    }
+
+    #[test]
+    fn plan_gpt_repara_header_y_array_cuando_mueren_juntos() {
+        let mut disk = disco_gpt_ntfs_fat();
+        corromper(&mut disk, SS + 24); // header primario
+        corromper(&mut disk, 2 * SS + 32); // y su array
+        let plan = plan_del(&disk, false).expect("hay contraparte sana");
+        assert_eq!(plan.len(), 2, "array primero y header después (orden del plan)");
+        assert!(matches!(plan[0].kind, WriteKind::Array));
+        assert!(matches!(plan[1].kind, WriteKind::Header));
+        // el header reconstruido debe parsear sano contra el array propuesto
+        let g = fsops::parse_gpt(&plan[1].bytes, &plan[0].bytes).unwrap();
+        assert!(g.header_crc_ok && g.entries_crc_ok, "header reconstruido con CRC coherente");
+        assert_eq!(g.my_lba, 1);
+        assert_eq!(g.entries_lba, 2);
+    }
+
+    #[test]
+    fn plan_gpt_repara_la_copia_backup_en_espejo() {
+        let mut disk = disco_gpt_ntfs_fat();
+        let n = DISK_SECTORS as usize;
+        corromper(&mut disk, (n - 1) * SS + 24); // header backup
+        corromper(&mut disk, (n - 33) * SS + 32); // y su array
+        let plan = plan_del(&disk, false).expect("hay contraparte sana");
+        assert_eq!(plan.len(), 2);
+        assert_eq!(plan[0].lba, n as u64 - 33, "el array backup termina justo antes de su header");
+        assert_eq!(plan[1].lba, n as u64 - 1);
+        assert!(matches!(plan[1].origin, OriginRef::PrimaryCopy));
+        let g = fsops::parse_gpt(&plan[1].bytes, &plan[0].bytes).unwrap();
+        assert!(g.header_crc_ok && g.entries_crc_ok);
+        assert_eq!(g.my_lba, DISK_SECTORS - 1);
+        assert_eq!(g.alternate_lba, 1);
+    }
+
+    #[test]
+    fn plan_gpt_refusa_cuando_ambas_copias_cayeron() {
+        let mut disk = disco_gpt_ntfs_fat();
+        let n = DISK_SECTORS as usize;
+        corromper(&mut disk, SS + 24);
+        corromper(&mut disk, (n - 1) * SS + 24);
+        let r = plan_del(&disk, false);
+        assert!(matches!(r, Err(PlanRefusal::NoHealthyHeader)), "sin contraparte no hay reparación (RF-1)");
+    }
+
+    #[test]
+    fn plan_gpt_refusa_cuando_ambos_arrays_cayeron() {
+        let mut disk = disco_gpt_ntfs_fat();
+        let n = DISK_SECTORS as usize;
+        corromper(&mut disk, 2 * SS + 32);
+        corromper(&mut disk, (n - 33) * SS + 32);
+        let r = plan_del(&disk, false);
+        assert!(matches!(r, Err(PlanRefusal::NoHealthyArray)), "no se inventa un array: refusal");
+    }
+
+    #[test]
+    fn plan_gpt_respeta_entradas_no_estándar_en_el_copiado() {
+        // par de copias con 200 entradas declaradas: el array propuesto cubre
+        // lo declarado (200×128), no el canónico de 128.
+        let (hdr_p, ent_p) = gpt_copy_with_entries(200);
+        let (mut hdr_b, mut ent_b) = gpt_copy_with_entries(200);
+        hdr_b[24] ^= 0xFF; // header backup caído (CRC propio roto)…
+        ent_b[0] ^= 0xFF; // …y su array caído con el CRC viejo
+        let v = verdict_gpt(&hdr_p, &ent_p, &hdr_b, &ent_b);
+        assert!(!v.backup.healthy() && v.primary.healthy());
+        let plan = plan_gpt(&v, false, SS, None).expect("contraparte primaria sana");
+        assert_eq!(plan.len(), 2, "repara header y array backup");
+        let array_write = plan.iter().find(|w| matches!(w.kind, WriteKind::Array)).unwrap();
+        assert_eq!(array_write.bytes.len(), 200 * 128, "respeta lo declarado");
+        assert!(matches!(array_write.origin, OriginRef::PrimaryCopy));
+    }
+
+    #[test]
+    fn plan_gpt_no_toca_el_protector_sin_petición() {
+        let mut disk = disco_gpt_ntfs_fat();
+        disk[446 + 4] = 0x07; // protective MBR incoherente (GPT declarado, tipo 0x07)
+        let plan = plan_del(&disk, false).expect("GPT sano: no hay nada que reparar");
+        assert!(plan.is_empty(), "D4: sin --fix-mbr el protective MBR se declara pero no se toca");
+        // y con MBR sano ni bajo petición explícita
+        let plan2 = plan_del(&disco_gpt_ntfs_fat(), true).expect("MBR coherente: nada");
+        assert!(plan2.is_empty(), "MBR ya coherente no se reescribe ni pedido");
+    }
+
+    #[test]
+    fn plan_gpt_propone_el_protector_bajo_petición_explícita() {
+        let mut disk = disco_gpt_ntfs_fat();
+        disk[446 + 4] = 0x07; // incoherente con el GPT sano
+        let plan = plan_del(&disk, true).expect("petición explícita atendida");
+        assert_eq!(plan.len(), 1);
+        let w = &plan[0];
+        assert_eq!(w.lba, 0);
+        assert!(matches!(w.kind, WriteKind::Mbr));
+        assert!(matches!(w.origin, OriginRef::HealthyGeometry));
+        let mbr = fsops::Mbr::parse(&w.bytes).unwrap();
+        assert!(mbr.is_gpt_protective(), "entrada 0xEE cubriendo el disco");
+        assert_eq!(mbr.entries[0].start_lba, 1);
+        assert_eq!(mbr.entries[0].sectors, DISK_SECTORS - 1);
     }
 }
