@@ -178,6 +178,40 @@ pub fn limpiar(dir: &std::path::Path) {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// Corrompe un byte: lo bastante lejos de cualquier CRC para que el dictamen
+/// lo note por CRC propio, no por firma.
+pub fn corromper(b: &mut [u8], at: usize) {
+    b[at] ^= 0xFF;
+}
+
+pub fn cero_vec() -> Vec<u8> {
+    vec![0u8; SS]
+}
+
+/// Copia GPT suelta (cabecera + array) con un nº de entradas a voluntad y
+/// sus CRC32 reales: sirve para layouts no estándar sin cambiar el disco base.
+pub fn gpt_copy_with_entries(n: usize) -> (Vec<u8>, Vec<u8>) {
+    let mut entries = vec![0u8; n * 128];
+    let e0 = gpt_entry(NTFS_BASE, NTFS_LAST, [0x11u8; 16]);
+    entries[..128].copy_from_slice(&e0);
+    let mut hdr = vec![0u8; SS];
+    hdr[..8].copy_from_slice(b"EFI PART");
+    put_u32(&mut hdr, 8, 0x0001_0000);
+    put_u32(&mut hdr, 12, 92);
+    put_u64(&mut hdr, 24, 1);
+    put_u64(&mut hdr, 32, DISK_SECTORS - 1);
+    put_u64(&mut hdr, 40, 34);
+    put_u64(&mut hdr, 48, DISK_SECTORS - 34);
+    hdr[56..72].copy_from_slice(&[0xAAu8; 16]);
+    put_u64(&mut hdr, 72, 2);
+    put_u32(&mut hdr, 80, n as u32);
+    put_u32(&mut hdr, 84, 128);
+    put_u32(&mut hdr, 88, crc32(&entries));
+    let hdr_crc = crc32(&hdr[..92]); // el campo de CRC está a cero durante el cálculo
+    put_u32(&mut hdr, 16, hdr_crc);
+    (hdr, entries)
+}
+
 #[cfg(test)]
 mod lab_tests {
     use super::*;

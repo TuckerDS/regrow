@@ -8,6 +8,7 @@
 use std::process::ExitCode;
 
 use crate::catalog;
+use crate::fsops;
 
 /// Banco de pruebas sintético (T2): solo existe para los tests.
 #[cfg(test)]
@@ -106,6 +107,75 @@ fn parse_fix_args(target: Target, rest: &[String]) -> Result<FixArgs, String> {
         }
     }
     Ok(a)
+}
+
+// ---- Dictamen (T3, RF-1) -------------------------------------------------
+// El estado de cada copia GPT, determinado solo por su firma y sus CRC
+// propios (jamás por suposiciones). Consumido por run_fix en C4; hasta
+// entonces solo lo ejercitan los tests — el allow está declarado con
+// justificación, como `resolve_lang` en el bloque 007.
+
+/// Veredicto de una copia GPT: presente (firma `EFI PART`) y salud de cada
+/// CRC por separado. Un header podrido no invalida el array: son hechos
+/// independientes, cada uno con su CRC propio.
+#[allow(dead_code)] // consumido por run_fix en C4 (plan 008)
+#[derive(Debug)]
+pub(crate) struct CopyVerdict {
+    present: bool,
+    header_crc_ok: bool,
+    entries_crc_ok: bool,
+    gpt: Option<fsops::Gpt>,
+}
+
+#[allow(dead_code)] // consumido por plan_gpt en C1/C4
+impl CopyVerdict {
+    fn healthy(&self) -> bool {
+        self.present && self.header_crc_ok && self.entries_crc_ok
+    }
+}
+
+/// Veredicto del par de copias GPT (RF-10: son dos estructuras independientes).
+#[allow(dead_code)] // consumido por plan_gpt en C1/C4
+#[derive(Debug)]
+pub(crate) struct GptVerdict {
+    primary: CopyVerdict,
+    backup: CopyVerdict,
+}
+
+#[allow(dead_code)] // consumido por run_fix en C4
+impl GptVerdict {
+    /// Ninguna copia sirve de contraparte: no hay reparación posible (RF-1).
+    fn no_healthy_copy(&self) -> bool {
+        !self.primary.healthy() && !self.backup.healthy()
+    }
+}
+
+#[allow(dead_code)] // consumido por verdict_gpt, que run_fix usará en C4
+fn verdict_copy(header: &[u8], entries: &[u8]) -> CopyVerdict {
+    match fsops::parse_gpt(header, entries) {
+        Some(g) => CopyVerdict {
+            present: true,
+            header_crc_ok: g.header_crc_ok,
+            entries_crc_ok: g.entries_crc_ok,
+            gpt: Some(g),
+        },
+        None => CopyVerdict { present: false, header_crc_ok: false, entries_crc_ok: false, gpt: None },
+    }
+}
+
+/// Dictamen del GPT completo a partir de los bytes ya leídos de ambas copias.
+/// Función pura: sin reloj, sin dominio, sin efectos.
+#[allow(dead_code)] // consumido por run_fix en C4
+fn verdict_gpt(
+    primary_header: &[u8],
+    primary_entries: &[u8],
+    backup_header: &[u8],
+    backup_entries: &[u8],
+) -> GptVerdict {
+    GptVerdict {
+        primary: verdict_copy(primary_header, primary_entries),
+        backup: verdict_copy(backup_header, backup_entries),
+    }
 }
 
 /// C0 (T1): el pedido válido se acepta y refus honesto — el dictamen, el plan
@@ -217,5 +287,78 @@ mod tests {
         // los dominios crudos también se parsean y refus igual
         assert_eq!(cli_fix(&[arg("gpt"), arg("--raw"), arg("1")]), ExitCode::from(1));
         assert_eq!(cli_fix(&[arg("gpt"), arg("--dev"), arg("/dev/disk9")]), ExitCode::from(1));
+    }
+
+    // ---- dictamen GPT (T3, RF-1) ------------------------------------------
+
+    use super::lab::*;
+
+    /// Veredicto sobre el disco del banco, sin corromper nada.
+    fn verdict_del(disk: &[u8]) -> GptVerdict {
+        let n = DISK_SECTORS as usize; // todo en sectores; los bytes al final
+        verdict_gpt(
+            &disk[SS..2 * SS],
+            &disk[2 * SS..2 * SS + 128 * 128],
+            &disk[(n - 1) * SS..n * SS],
+            &disk[(n - 33) * SS..(n - 33) * SS + 128 * 128],
+        )
+    }
+
+    #[test]
+    fn verdict_gpt_ambas_copias_sanas() {
+        let v = verdict_del(&disco_gpt_ntfs_fat());
+        assert!(v.primary.healthy() && v.backup.healthy(), "el banco nace sano");
+        assert!(!v.no_healthy_copy());
+    }
+
+    #[test]
+    fn verdict_gpt_primario_muerto_backup_sano() {
+        let mut disk = disco_gpt_ntfs_fat();
+        corromper(&mut disk, SS + 24); // un byte del my_lba primario: el CRC propio lo detecta
+        let v = verdict_del(&disk);
+        assert!(v.primary.present, "la firma EFI PART sigue ahí");
+        assert!(!v.primary.header_crc_ok, "el header podrido no pasa su CRC");
+        assert!(v.primary.entries_crc_ok, "el array primario en sí sigue intacto");
+        assert!(v.backup.healthy(), "la copia backup está sana");
+        assert!(!v.no_healthy_copy());
+    }
+
+    #[test]
+    fn verdict_gpt_array_dañado_con_header_ok() {
+        let mut disk = disco_gpt_ntfs_fat();
+        corromper(&mut disk, 2 * SS + 32); // un byte del array primario de entradas
+        let v = verdict_del(&disk);
+        assert!(v.primary.header_crc_ok, "el header primario sigue pasando su CRC");
+        assert!(!v.primary.entries_crc_ok, "el array podrido no pasa su CRC");
+        assert!(v.backup.healthy());
+    }
+
+    #[test]
+    fn verdict_gpt_ambas_copias_caídas() {
+        let mut disk = disco_gpt_ntfs_fat();
+        corromper(&mut disk, SS + 24); // header primario
+        corromper(&mut disk, (DISK_SECTORS as usize - 1) * SS + 24); // header backup
+        let v = verdict_del(&disk);
+        assert!(!v.primary.healthy() && !v.backup.healthy());
+        assert!(v.no_healthy_copy(), "sin contraparte sana no hay reparación posible (RF-1)");
+    }
+
+    #[test]
+    fn verdict_gpt_copias_ausentes() {
+        let cero = vec![0u8; SS];
+        let nada = vec![0u8; 128 * 128];
+        let v = verdict_gpt(&cero, &nada, &cero, &nada);
+        assert!(!v.primary.present && !v.backup.present, "sin firma EFI PART no hay copia");
+        assert!(v.no_healthy_copy());
+    }
+
+    #[test]
+    fn verdict_gpt_respeta_recuento_no_estándar() {
+        // 200 entradas declaradas con su array y sus CRC reales: el dictamen
+        // debe informar lo declarado, no suponer el layout canónico de 128.
+        let (hdr, entries) = gpt_copy_with_entries(200);
+        let v = verdict_gpt(&hdr, &entries, &cero_vec(), &cero_vec());
+        assert!(v.primary.healthy());
+        assert_eq!(v.primary.gpt.as_ref().unwrap().entries_declared, 200);
     }
 }
