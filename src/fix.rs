@@ -634,6 +634,53 @@ fn render_preview(plan: &[SectorWrite], sector_size: usize, map_state: &dyn Fn(u
     out
 }
 
+// ---- Puerta de caché de escritura (T8, RF-6, D5) -------------------------
+
+/// Qué camino hay hasta el medio, según lo que el nodo reportó al abrirse
+/// (jamás supuesto). `Ata` es el único caso cuya caché de escritura regrow
+/// puede gobernar con SET FEATURES.
+#[allow(dead_code)] // consumido por run_fix en C4
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DevKind {
+    /// Imagen o archivo: no hay caché de medio que gobernar.
+    Image,
+    /// ATA alcanzable con SG_IO: la caché del disco se puede desactivar.
+    Ata,
+    /// NVMe u otro controlador sin puente SAT: no hay SET FEATURES que enviar.
+    Nvme,
+    /// ATA tras un puente (USB, RAID): el puente puede retener su propia caché.
+    UsbBridge,
+    /// El nodo no reportó qué hay delante.
+    Unknown,
+}
+
+/// Decisión de la puerta. `Disabled`: apagar la caché del disco antes de
+/// escribir. `Degraded(clave)`: no se puede gobernar la caché y se DECLARA el
+/// motivo (clave del catálogo, con su texto en ambos idiomas) — degradar y
+/// seguir, jamás refusar (D5). `NotApplicable`: destino de archivo.
+#[allow(dead_code)] // consumido por run_fix en C4
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum CacheDecision {
+    Disabled,
+    /// Clave del catálogo que explica la degradación.
+    Degraded(&'static str),
+    NotApplicable,
+}
+
+/// Puerta pura: decide a partir de lo que el nodo reportó. El efecto físico
+/// vive en `ata::set_write_cache`, que run_fix llama después de esta decisión
+/// y cuyo rechazo (`Unsupported`) se registra como `fix_cache_set_failed`.
+#[allow(dead_code)] // consumido por run_fix en C4
+fn cache_gate(kind: &DevKind) -> CacheDecision {
+    match kind {
+        DevKind::Image => CacheDecision::NotApplicable,
+        DevKind::Ata => CacheDecision::Disabled,
+        DevKind::Nvme => CacheDecision::Degraded("fix_cache_nvme"),
+        DevKind::UsbBridge => CacheDecision::Degraded("fix_cache_usb_bridge"),
+        DevKind::Unknown => CacheDecision::Degraded("fix_cache_unknown"),
+    }
+}
+
 /// C0 (T1): el pedido válido se acepta y refus honesto — el dictamen, el plan
 /// y las escrituras llegan en C1–C4. Cero sectores leídos, cero escritos.
 fn run_fix(a: &FixArgs) -> ExitCode {
@@ -1121,6 +1168,49 @@ mod tests {
             .collect();
         v.sort();
         v
+    }
+
+    // ---- puerta de caché de escritura (T8, RF-6, D5) ----------------------
+
+    #[test]
+    fn cache_gate_ata_controlable_desactiva_la_caché() {
+        assert_eq!(cache_gate(&DevKind::Ata), CacheDecision::Disabled);
+    }
+
+    #[test]
+    fn cache_gate_nvme_degrada_con_motivo() {
+        assert_eq!(cache_gate(&DevKind::Nvme), CacheDecision::Degraded("fix_cache_nvme"));
+    }
+
+    #[test]
+    fn cache_gate_puente_usb_degrada_con_motivo() {
+        assert_eq!(cache_gate(&DevKind::UsbBridge), CacheDecision::Degraded("fix_cache_usb_bridge"));
+    }
+
+    #[test]
+    fn cache_gate_sin_reporte_degrada_y_nunca_refusa() {
+        assert_eq!(cache_gate(&DevKind::Unknown), CacheDecision::Degraded("fix_cache_unknown"));
+        assert_eq!(cache_gate(&DevKind::Image), CacheDecision::NotApplicable, "en imagen no hay caché de medio");
+    }
+
+    #[test]
+    fn las_filas_de_caché_degradada_están_en_ambos_idiomas() {
+        use crate::catalog::Lang;
+        for k in [
+            "ata_no_sg_runtime",
+            "fix_cache_disabled",
+            "fix_cache_set_failed",
+            "fix_cache_nvme",
+            "fix_cache_usb_bridge",
+            "fix_cache_unknown",
+        ] {
+            let en = catalog::text_for(Lang::En, k);
+            let es = catalog::text_for(Lang::Es, k);
+            assert_ne!(en, es, "{k} debe estar realmente traducida");
+            assert!(!en.contains('{') && !es.contains('{'), "{k} no debe dejar marcadores sin valor: {en}");
+            assert!(en.contains("flush") || en.contains("SG_IO"), "{k} debe decir qué compensa o por qué: {en}");
+            assert!(es.contains("vaci") || es.contains("SG_IO"), "{k} debe decir qué compensa o por qué: {es}");
+        }
     }
 
     #[test]

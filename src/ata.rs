@@ -39,6 +39,19 @@ pub const ATA_FLUSH_CACHE: u8 = 0xE7;
 pub const ATA_IDENTIFY: u8 = 0xEC;
 #[allow(dead_code)] // ver nota en cdb_read_native_max48
 pub const ATA_READ_NATIVE_MAX48: u8 = 0x27;
+#[allow(dead_code)] // lo consume cdb_set_write_cache; sus tests, todos
+pub const ATA_SET_FEATURES: u8 = 0xEF;
+
+/// Subcomandos de SET FEATURES que tocan la caché de escritura del disco:
+/// 0x02 habilita y 0x82 deshabilita. Verificado 2026-12-06 contra `hdreg.h`
+/// (`SETFEATURES_EN_WCACHE`/`SETFEATURES_DIS_WCACHE`), `ata.h`
+/// (`ATA_SF_ENAB_WCACHE`/`ATA_SF_DIS_WCACHE`) y `sg_sat_set_features(8)`
+/// («2h to enable the write cache and 82h to disable it»). El 0x81 es otro
+/// feature (deshabilitar transferencias de 8 bits) y aquí no se usa.
+#[allow(dead_code)] // lo consume cdb_set_write_cache; sus tests, todos
+pub const SF_ENABLE_WCACHE: u8 = 0x02;
+#[allow(dead_code)] // lo consume cdb_set_write_cache; sus tests, todos
+pub const SF_DISABLE_WCACHE: u8 = 0x82;
 
 /// CDB SAT16 para READ VERIFY SECTORS(48): el firmware comprueba
 /// `count` sectores a partir de `lba` sin transferir su contenido.
@@ -74,6 +87,39 @@ pub fn cdb_flush_cache() -> [u8; 16] {
     c[2] = (1 << 3) | (1 << 2); // t_dir | byte_block (inocuo: sin datos)
     c[14] = ATA_FLUSH_CACHE;
     c
+}
+
+/// CDB SAT16 para SET FEATURES con el subcomando en el registro FEATURES
+/// (bytes 3-4 del CDB), sin transferencia de datos y sin registros de entrada:
+/// la orden cambia un ajuste del medio — no lee ni escribe sectores. La usa la
+/// puerta de caché de la capa de reparación (spec 008, RF-6).
+#[allow(dead_code)] // lo consume set_write_cache; sus tests, todos
+pub fn cdb_set_write_cache(enabled: bool) -> [u8; 16] {
+    let mut c = [0u8; 16];
+    c[0] = SAT16_OPCODE;
+    c[1] = 3 << 1; // protocol no-data, sin EXTEND (SET FEATURES es de 28 bits)
+    c[2] = (1 << 3) | (1 << 2); // t_dir | byte_block (inocuo: sin datos)
+    c[4] = if enabled { SF_ENABLE_WCACHE } else { SF_DISABLE_WCACHE }; // features (7:0)
+    c[14] = ATA_SET_FEATURES;
+    c
+}
+
+/// Orden SET FEATURES al medio: apaga (o enciende) su caché de escritura.
+/// Donde el nodo no expone SG_IO el resultado es `Unsupported` honesto — la
+/// capa llamadora degrada y lo declara, jamás finge que la caché quedó apagada.
+#[cfg(target_os = "linux")]
+#[allow(dead_code)] // consumido por run_fix en C4 (spec 008); aquí solo lo ejercitan los tests
+pub fn set_write_cache(fd: i32, enabled: bool, timeout: Duration) -> std::io::Result<()> {
+    sg_ata_cmd(fd, &cdb_set_write_cache(enabled), timeout)
+}
+
+#[cfg(not(target_os = "linux"))]
+#[allow(dead_code)] // consumido por run_fix en C4 (spec 008); aquí solo lo ejercitan los tests
+pub fn set_write_cache(_fd: i32, _enabled: bool, _timeout: Duration) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        crate::catalog::t("ata_no_sg_runtime"),
+    ))
 }
 
 /// CDB SAT16 para IDENTIFY DEVICE: PIO-in de 1 bloque (512 B) con el
@@ -549,6 +595,40 @@ mod tests {
         for i in [7usize, 9, 11] {
             assert_eq!(z[i], 0);
         }
+    }
+
+    /// T8 (spec 008): SET FEATURES lleva el subcomando en el registro FEATURES
+    /// del CDB (bytes 3-4), no en sector_count ni en lba.
+    #[test]
+    fn cdb_set_write_cache_lleva_el_subcomando_en_features() {
+        let off = cdb_set_write_cache(false);
+        assert_eq!(off[0], 0x85, "ATA PASS-THROUGH(16)");
+        assert_eq!(off[1], 6, "protocol no-data, sin EXTEND");
+        assert_eq!(off[2], (1 << 3) | (1 << 2), "t_dir | byte_block, t_length 0");
+        assert_eq!(off[3], 0, "features (15:8)");
+        assert_eq!(off[4], 0x82, "features (7:0): deshabilitar la caché de escritura");
+        assert_eq!(off[14], 0xEF, "SET FEATURES");
+        let on = cdb_set_write_cache(true);
+        assert_eq!(on[4], 0x02, "features (7:0): habilitar la caché de escritura");
+        assert_eq!(on[14], 0xEF);
+        // la orden no lee ni escribe: ningún otro registro del CDB se mueve
+        for i in [5usize, 6, 7, 8, 9, 10, 11, 12, 13, 15] {
+            assert_eq!(off[i], 0, "registro {i} debe quedar a cero");
+            assert_eq!(on[i], 0, "registro {i} debe quedar a cero");
+        }
+        // apagar y encender difieren solo en el subcomando
+        let solo = (0..16).filter(|&i| off[i] != on[i]).collect::<Vec<_>>();
+        assert_eq!(solo, vec![4], "el único byte que cambia es features (7:0)");
+    }
+
+    /// Donde no existe el camino SG_IO (macOS y compañía) la orden no puede
+    /// inventarse: `Unsupported` honesto, y la capa llamadora lo declara.
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn sin_sg_io_la_orden_de_caché_sale_unsupported() {
+        let e = set_write_cache(0, false, std::time::Duration::from_secs(1))
+            .expect_err("sin SG_IO no puede haber éxito");
+        assert_eq!(e.kind(), std::io::ErrorKind::Unsupported, "degradar y declarar");
     }
 
     #[test]
