@@ -681,6 +681,150 @@ fn cache_gate(kind: &DevKind) -> CacheDecision {
     }
 }
 
+// ---- Manifiesto JSONL de la reparación (T9, RF-3, RF-8, D3) --------------
+// El manifiesto es el único sitio donde una reparación queda anotada (D3: la
+// gramática del mapfile no cambia). Sus claves son literales fijas en español
+// — gramática de datos byte-estable, como la del manifiesto de `recover` — y
+// los valores viajero son tokens ASCII estables. El reloj entra como
+// parámetro explícito: la capa de reloj jamás se cuela en una función pura.
+
+/// Qué clase de estructura se escribió, en token estable para el manifiesto.
+#[allow(dead_code)] // consumido por el manifiesto en C4
+fn kind_token(k: WriteKind) -> &'static str {
+    match k {
+        WriteKind::Header => "gpt-cabecera",
+        WriteKind::Array => "gpt-array",
+        WriteKind::Mbr => "mbr-protector",
+        WriteKind::BootPrimary => "arranque",
+        WriteKind::BootBackup => "arranque-respaldo",
+    }
+}
+
+/// De dónde salió el contenido, en token estable.
+#[allow(dead_code)] // consumido por el manifiesto en C4
+fn origin_token(o: OriginRef) -> &'static str {
+    match o {
+        OriginRef::PrimaryCopy => "copia-primaria",
+        OriginRef::BackupCopy => "copia-backup",
+        OriginRef::HealthyGeometry => "geometria-sana",
+    }
+}
+
+/// Una escritura de reparación registrada: sector exacto, hash del contenido
+/// que había (el que el respaldo guarda), hash de lo escrito, clase, origen,
+/// dominio y hora dicha por el llamador.
+#[allow(dead_code)] // consumido por run_fix en C4
+#[derive(Debug, Clone)]
+pub(crate) struct FixRecord {
+    sector: u64,
+    prev_hash: String,
+    new_hash: String,
+    kind: WriteKind,
+    origin: OriginRef,
+    domain: String,
+    at: String,
+    /// Degradación de caché declarada en esta reparación (RF-6, D5), si la hubo.
+    degraded: Option<&'static str>,
+}
+
+/// Cabecera de sesión del manifiesto: qué se fue a reparar, sobre qué dominio,
+/// cuántas escrituras se proyectaron y con qué degradación de caché.
+#[allow(dead_code)] // consumido por run_fix en C4
+#[derive(Debug, Clone)]
+pub(crate) struct FixSession {
+    target: &'static str,
+    domain: String,
+    at: String,
+    planned: usize,
+    degraded: Option<&'static str>,
+}
+
+#[allow(dead_code)] // consumido por run_fix en C4
+impl FixRecord {
+    /// Registro derivado de una escritura proyectada: `anterior` sale del hash
+    /// del span actual (lo que el respaldo debe conservar) y `posterior` del
+    /// contenido propuesto.
+    fn of(w: &SectorWrite, domain: &str, at: &str, degraded: Option<&'static str>) -> Self {
+        FixRecord {
+            sector: w.lba,
+            prev_hash: hash_hex(w.current_hash),
+            new_hash: hash_hex(crc32(&w.bytes)),
+            kind: w.kind,
+            origin: w.origin,
+            domain: domain.to_string(),
+            at: at.to_string(),
+            degraded,
+        }
+    }
+}
+
+/// Clave con valor literal, escrita como la gramática de datos exige.
+fn json_kv(key: &str, value: &str) -> String {
+    format!("\"{}\":\"{}\"", key, crate::fsops::json_escape(value))
+}
+
+/// Línea de la cabecera de sesión. Sin degradación, el campo `degradacion` se
+/// omite (no se escribe null: el manifiesto dice hechos, nunca huecos).
+#[allow(dead_code)] // consumido por run_fix en C4
+fn fix_session_line(s: &FixSession) -> String {
+    let mut out = String::from("{");
+    out.push_str(&json_kv("registro", "sesion"));
+    out.push(',');
+    out.push_str(&json_kv("objetivo", s.target));
+    out.push(',');
+    out.push_str(&json_kv("dominio", &s.domain));
+    out.push(',');
+    out.push_str(&json_kv("hora", &s.at));
+    out.push_str(&format!(",\"escrituras\":{}", s.planned));
+    if let Some(k) = s.degraded {
+        out.push(',');
+        out.push_str(&json_kv("degradacion", k));
+    }
+    out.push('}');
+    out
+}
+
+/// Línea JSONL de una escritura reparada (RF-3): sector, anterior, posterior,
+/// origen, tipo, dominio, hora y, si la había, la degradación declarada.
+#[allow(dead_code)] // consumido por run_fix en C4
+fn fix_manifest_line(r: &FixRecord) -> String {
+    let mut out = String::from("{");
+    out.push_str(&json_kv("registro", "escritura"));
+    out.push_str(&format!(",\"sector\":{}", r.sector));
+    out.push(',');
+    out.push_str(&json_kv("anterior", &r.prev_hash));
+    out.push(',');
+    out.push_str(&json_kv("posterior", &r.new_hash));
+    out.push(',');
+    out.push_str(&json_kv("origen", origin_token(r.origin)));
+    out.push(',');
+    out.push_str(&json_kv("tipo", kind_token(r.kind)));
+    out.push(',');
+    out.push_str(&json_kv("dominio", &r.domain));
+    out.push(',');
+    out.push_str(&json_kv("hora", &r.at));
+    if let Some(k) = r.degraded {
+        out.push(',');
+        out.push_str(&json_kv("degradacion", k));
+    }
+    out.push('}');
+    out
+}
+
+/// Manifiesto completo: cabecera de sesión + una línea por escritura, en el
+/// orden en que se van a ejecutar. Determinista: mismas entradas ⇒ mismos bytes.
+#[allow(dead_code)] // consumido por run_fix en C4
+fn fix_manifest_text(s: &FixSession, records: &[FixRecord]) -> String {
+    let mut out = String::new();
+    out.push_str(&fix_session_line(s));
+    out.push('\n');
+    for r in records {
+        out.push_str(&fix_manifest_line(r));
+        out.push('\n');
+    }
+    out
+}
+
 /// C0 (T1): el pedido válido se acepta y refus honesto — el dictamen, el plan
 /// y las escrituras llegan en C1–C4. Cero sectores leídos, cero escritos.
 fn run_fix(a: &FixArgs) -> ExitCode {
@@ -1168,6 +1312,130 @@ mod tests {
             .collect();
         v.sort();
         v
+    }
+
+    // ---- manifiesto JSONL de la reparación (T9, RF-3, RF-8, D3) -----------
+
+    /// Plan GPT sobre el banco con el header primario podrido, convertido a
+    /// registros de manifiesto con dominio y hora explícitos (el reloj entra
+    /// como parámetro: la capa pura no lo consulta).
+    fn registros_del_plan_gpt(disk: &mut [u8], dominio: &str, hora: &str) -> (FixSession, Vec<FixRecord>) {
+        corromper(disk, SS + 24); // header primario podrido
+        let plan = plan_del(disk, false).unwrap();
+        let ses = FixSession {
+            target: "gpt",
+            domain: dominio.to_string(),
+            at: hora.to_string(),
+            planned: plan.len(),
+            degraded: None,
+        };
+        (ses, plan.iter().map(|w| FixRecord::of(w, dominio, hora, None)).collect())
+    }
+
+    /// Valor de una clave literal en una línea del manifiesto.
+    fn valor(linea: &str, clave: &str) -> String {
+        let marca = format!("\"{clave}\":\"");
+        let resto = linea.split(&marca).nth(1).unwrap_or_default();
+        resto.split('"').next().unwrap_or_default().to_string()
+    }
+
+    #[test]
+    fn fix_manifest_anota_cada_escritura_con_las_claves_fijas() {
+        let mut disk = disco_gpt_ntfs_fat();
+        let (ses, regs) = registros_del_plan_gpt(&mut disk, "disco.raw", "2026-12-06T12:00:00Z");
+        let linea = fix_manifest_line(&regs[0]);
+        // claves literales en español, gramática byte-estable (D3)
+        for k in ["registro", "sector", "anterior", "posterior", "origen", "tipo", "dominio", "hora"] {
+            assert!(linea.contains(&format!("\"{k}\":")), "clave {k}: {linea}");
+        }
+        assert!(linea.contains("\"registro\":\"escritura\""), "{linea}");
+        assert!(linea.contains("\"sector\":1"), "el sector exacto: {linea}");
+        assert!(linea.contains("\"origen\":\"copia-backup\""), "el origen declarado: {linea}");
+        assert!(linea.contains("\"tipo\":\"gpt-cabecera\""), "la clase: {linea}");
+        assert!(linea.contains("\"dominio\":\"disco.raw\"") && linea.contains("\"hora\":\"2026-12-06T12:00:00Z\""), "{linea}");
+        assert!(!linea.contains("degradacion"), "sin degradación no se escribe el campo: {linea}");
+        // los hashes son hex de 8 y distintos (lo podrido vs lo propuesto)
+        let anterior = valor(&linea, "anterior");
+        let posterior = valor(&linea, "posterior");
+        assert_eq!(anterior.len(), 8);
+        assert_eq!(posterior.len(), 8);
+        assert_ne!(anterior, posterior);
+        assert_eq!(ses.planned, 1);
+    }
+
+    #[test]
+    fn fix_manifest_cabecera_de_sesión_anuncia_el_pedido() {
+        let mut disk = disco_gpt_ntfs_fat();
+        let (ses, regs) = registros_del_plan_gpt(&mut disk, "disco.raw", "2026-12-06T12:00:00Z");
+        let texto = fix_manifest_text(&ses, &regs);
+        let cabecera = texto.lines().next().unwrap();
+        assert!(cabecera.contains("\"registro\":\"sesion\""), "{cabecera}");
+        assert!(cabecera.contains("\"objetivo\":\"gpt\""), "{cabecera}");
+        assert!(cabecera.contains("\"dominio\":\"disco.raw\""), "{cabecera}");
+        assert!(cabecera.contains("\"escrituras\":1"), "{cabecera}");
+        assert_eq!(texto.lines().count(), 2, "cabecera + una escritura");
+        assert!(texto.ends_with('\n'), "cada línea termina en salto: {texto}");
+    }
+
+    #[test]
+    fn fix_manifest_declara_la_degradación_de_caché_cuando_la_hay() {
+        let mut disk = disco_gpt_ntfs_fat();
+        let (mut ses, mut regs) = registros_del_plan_gpt(&mut disk, "/dev/sdb", "2026-12-06T12:00:00Z");
+        ses.degraded = Some("fix_cache_usb_bridge");
+        for r in regs.iter_mut() {
+            r.degraded = Some("fix_cache_usb_bridge");
+        }
+        let texto = fix_manifest_text(&ses, &regs);
+        assert_eq!(
+            texto.matches("\"degradacion\":\"fix_cache_usb_bridge\"").count(),
+            2,
+            "cabecera y escritura la declaran: {texto}"
+        );
+    }
+
+    #[test]
+    fn fix_manifest_es_determinista_y_coherente_con_el_plan() {
+        let mut disk = disco_gpt_ntfs_fat();
+        corromper(&mut disk, SS + 24); // header primario podrido
+        let plan = plan_del(&disk, false).unwrap();
+        let ses = FixSession {
+            target: "gpt",
+            domain: "disco.raw".to_string(),
+            at: "2026-12-06T12:00:00Z".to_string(),
+            planned: plan.len(),
+            degraded: None,
+        };
+        let regs: Vec<FixRecord> = plan.iter().map(|w| FixRecord::of(w, "disco.raw", "2026-12-06T12:00:00Z", None)).collect();
+        // mismas entradas ⇒ mismos bytes
+        assert_eq!(fix_manifest_text(&ses, &regs), fix_manifest_text(&ses, &regs));
+        // `anterior` es el hash del contenido actual del span (lo que el
+        // respaldo debe conservar)
+        assert_eq!(regs[0].prev_hash, hash_hex(crc32(&disk[SS..2 * SS])), "anterior = lo que había");
+        // `posterior` es el hash de lo que quedará en el sector tras aplicar el plan
+        let mut aplicado = disk.clone();
+        aplicado[SS..SS + plan[0].bytes.len()].copy_from_slice(&plan[0].bytes);
+        assert_eq!(regs[0].new_hash, hash_hex(crc32(&aplicado[SS..2 * SS])), "posterior = lo que quedará escrito");
+    }
+
+    #[test]
+    fn fix_manifest_golden_de_forma() {
+        let mut disk = disco_gpt_ntfs_fat();
+        corromper(&mut disk, SS + 24);
+        let plan = plan_del(&disk, false).unwrap();
+        let ses = FixSession {
+            target: "gpt",
+            domain: "disco.raw".to_string(),
+            at: "2026-12-06T12:00:00Z".to_string(),
+            planned: plan.len(),
+            degraded: None,
+        };
+        let regs: Vec<FixRecord> = plan.iter().map(|w| FixRecord::of(w, "disco.raw", "2026-12-06T12:00:00Z", None)).collect();
+        let texto = fix_manifest_text(&ses, &regs);
+        // golden verbatim: cabecera de sesión + una escritura, claves literales
+        // en español, hashes hex de 8, hora dicha por el llamador
+        let esperado = "{\"registro\":\"sesion\",\"objetivo\":\"gpt\",\"dominio\":\"disco.raw\",\"hora\":\"2026-12-06T12:00:00Z\",\"escrituras\":1}\n\
+                        {\"registro\":\"escritura\",\"sector\":1,\"anterior\":\"a4d754db\",\"posterior\":\"2dd3f3a3\",\"origen\":\"copia-backup\",\"tipo\":\"gpt-cabecera\",\"dominio\":\"disco.raw\",\"hora\":\"2026-12-06T12:00:00Z\"}\n";
+        assert_eq!(texto, esperado);
     }
 
     // ---- puerta de caché de escritura (T8, RF-6, D5) ----------------------
