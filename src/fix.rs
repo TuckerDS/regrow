@@ -1690,8 +1690,11 @@ mod tests {
             cli_fix(&[arg("bootsector"), arg("img.raw"), arg("--partition"), arg("1")]),
             ExitCode::from(1)
         );
-        // los dominios crudos también se parsean y refus igual
-        assert_eq!(cli_fix(&[arg("gpt"), arg("--raw"), arg("1")]), ExitCode::from(1));
+        // los dominios crudos también se parsean y refus igual. La unidad 99
+        // se elige a propósito: ningún SO de CI tiene una unidad 99 (la 1 SÍ
+        // existe en los runners Windows — PhysicalDrive1 — y un test jamás
+        // debe dictaminar ni rozar un disco real de la máquina que lo ejecuta).
+        assert_eq!(cli_fix(&[arg("gpt"), arg("--raw"), arg("99")]), ExitCode::from(1));
         assert_eq!(cli_fix(&[arg("gpt"), arg("--dev"), arg("/dev/disk9")]), ExitCode::from(1));
     }
 

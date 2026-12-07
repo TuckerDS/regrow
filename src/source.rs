@@ -1904,6 +1904,18 @@ fn device_size(file: &File, path: &Path) -> io::Result<u64> {
     if ok != 0 && written == 8 {
         return Ok(length);
     }
+    // Regresión CI Windows 2026-12-07: sobre el handle de un ARCHIVO regular
+    // el IOCTL de longitud de disco responde ERROR_INVALID_PARAMETER (87) —
+    // un nodo crudo sintetizado como archivo (los loops de test y `--dev` con
+    // un archivo) quedó inhabilitado en Windows. La longitud del archivo es
+    // un hecho del sistema de archivos, no una suposición: se acepta solo si
+    // la ruta es un archivo regular con tamaño; un handle de dispositivo o
+    // directorio que no responde al IOCTL sigue refusando honesto.
+    if let Ok(md) = std::fs::metadata(path) {
+        if md.is_file() && md.len() > 0 {
+            return Ok(md.len());
+        }
+    }
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         catalog::tf("src_size_unknown2", &[&(path.display()), &(io::Error::last_os_error())]),
