@@ -33,7 +33,7 @@ jobs:
             label: build de campo (sin interfaz)
             extra: '--no-default-features'
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       - name: Compilar (debug, con tests)
         run: cargo check --tests ${{ matrix.extra }}
@@ -65,7 +65,7 @@ jobs:
     env:
       RUSTDOCFLAGS: --deny rustdoc::broken_intra_doc_links
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       - name: Libro de docs sin enlaces rotos
         run: cargo doc --no-deps ${{ matrix.extra }}
