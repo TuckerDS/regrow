@@ -6,6 +6,8 @@ y el versionado sigue [Semantic Versioning](https://semver.org/lang/es/).
 
 ## [Unreleased]
 
+## [0.9.0-alpha.2] - 2026-12-07
+
 ### Añadido
 
 - `regrow fix gpt` y `regrow fix bootsector`: reparación de estructuras de
@@ -49,6 +51,8 @@ y el versionado sigue [Semantic Versioning](https://semver.org/lang/es/).
 - La puerta de caché se aplica al cerrar la corrida; el aviso de caché
   apagada sale también cuando la corrida se interrumpe: lo hecho al medio se
   dice siempre.
+- Escalón alfa de la capa de escritura: la gradación alfa→beta→final la
+  marca el trabajo de campo.
 
 ## [0.9.0-alpha.1] - 2026-12-06
 
