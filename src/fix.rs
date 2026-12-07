@@ -1040,8 +1040,12 @@ fn fix_plan_gpt(a: &FixArgs, dom: &mut FixDomain, announce: bool) -> Result<Vec<
 
 /// Geometría de la partición, dicha por una tabla legible: la GPT manda
 /// cuando vive (misma numeración que muestra `fs`); el MBR solo cuando no
-/// hay tabla GPT parseada alguna.
-fn partition_geometry(v: &GptVerdict, mbr0: &[u8; SECTOR_SIZE], n: usize) -> Option<(u64, u64)> {
+/// hay tabla GPT parseada alguna. Las entradas solo valen si caben dentro
+/// del medio y declaran al menos dos sectores: el ensayo sobre la imagen
+/// del caso (2026-12-07) mostró que, en una copia de partición sin tabla,
+/// las cuatro «entradas» MBR no eran tabla sino el bootstrap del propio
+/// sector de arranque NTFS, y su geometría apuntaba a sectores inexistentes.
+fn partition_geometry(v: &GptVerdict, mbr0: &[u8; SECTOR_SIZE], n: usize, domain_sectors: u64) -> Option<(u64, u64)> {
     let gpts: Vec<&fsops::Gpt> = [v.primary.gpt.as_ref(), v.backup.gpt.as_ref()]
         .into_iter()
         .flatten()
@@ -1050,7 +1054,10 @@ fn partition_geometry(v: &GptVerdict, mbr0: &[u8; SECTOR_SIZE], n: usize) -> Opt
         for g in &gpts {
             if let Some(p) = g.partitions.get(n.wrapping_sub(1)) {
                 if p.start_lba > 0 || p.end_lba > 0 {
-                    return if p.start_lba <= p.end_lba { Some((p.start_lba, p.end_lba)) } else { None };
+                    if p.start_lba < p.end_lba && p.end_lba < domain_sectors {
+                        return Some((p.start_lba, p.end_lba));
+                    }
+                    return None; // la tabla vive pero declara fuera de este medio
                 }
             }
         }
@@ -1058,23 +1065,58 @@ fn partition_geometry(v: &GptVerdict, mbr0: &[u8; SECTOR_SIZE], n: usize) -> Opt
     }
     if let Some(m) = fsops::Mbr::parse(mbr0) {
         if let Some(e) = m.entries.get(n.wrapping_sub(1)).filter(|e| e.sectors > 0) {
-            return Some((e.start_lba, e.start_lba + e.sectors - 1));
+            if let Some(end) = e.start_lba.checked_add(e.sectors - 1) {
+                if e.start_lba < end && end < domain_sectors {
+                    return Some((e.start_lba, end));
+                }
+            }
+            return None; // entradas fuera del medio: bootstrap, no tabla
         }
     }
     None
 }
 
+/// Sin tabla legible, el dominio puede ser él mismo el volumen: la copia de
+/// una partición rescatada o un volumen sin tabla. No es una suposición de
+/// geometría sino una lectura declarada, y solo cuando una copia de arranque
+/// parsea de verdad en sus colocaciones canónicas: el sector 0, el último
+/// sector (copia NTFS del volumen) o el +6 (reserva FAT32). Otra partición
+/// que no sea la 1: refus — ningún número obliga al medio a ser un volumen.
+fn whole_volume_geometry(dom: &mut FixDomain, mbr0: &[u8; SECTOR_SIZE], part_n: usize, n: u64, announce: bool) -> Option<(u64, u64)> {
+    if part_n != 1 || n < 2 {
+        return None;
+    }
+    let ntfs = |b: &[u8]| fsops::parse_ntfs_bpb(b).is_some();
+    let fat32 = |b: &[u8]| fsops::parse_fat32_bpb(b).is_some();
+    let at_0 = ntfs(mbr0) || fat32(mbr0);
+    let at_end = read_sector_of(&mut *dom.src, n - 1).map(|b| ntfs(&b[..])).unwrap_or(false);
+    let at_6 = read_sector_of(&mut *dom.src, 6).map(|b| fat32(&b[..])).unwrap_or(false);
+    if !(at_0 || at_end || at_6) {
+        return None;
+    }
+    if announce {
+        eprintln_safe!("{}", catalog::t("fix_geom_whole_volume"));
+    }
+    Some((0, n - 1))
+}
+
 /// Dictamen y plan del par de arranque. El booleano que devuelve declara que
 /// las dos copias difieren byte a byte — `run_fix` lo muestra solo la primera
-/// pasada. Acá lo que el dominio no alcanza es refus, no declaración, así que
-/// no hay nada que silenciar en la revalidación.
-fn fix_plan_boot(a: &FixArgs, dom: &mut FixDomain) -> Result<(Vec<SectorWrite>, bool), String> {
+/// pasada. `announce` sigue la regla del GPT: lo declarado (leer el medio
+/// como volumen único cuando no hay tabla) se dice al proyectar, no en la
+/// revalidación; lo que el dominio no alcanza sigue siendo refus, no declaración.
+fn fix_plan_boot(a: &FixArgs, dom: &mut FixDomain, announce: bool) -> Result<(Vec<SectorWrite>, bool), String> {
     let n = dom.src.sector_count();
     let part_n = a.partition.expect("parse lo exige");
     let c = read_gpt_copies(&mut *dom.src);
     let v = verdict_gpt(&c.primary_header, &c.primary_entries, &c.backup_header, &c.backup_entries);
-    let (base, end) = partition_geometry(&v, &c.mbr0, part_n)
-        .ok_or_else(|| catalog::tf("fix_no_partition_found", &[&part_n]))?;
+    let (base, end) = match partition_geometry(&v, &c.mbr0, part_n, n) {
+        Some(g) => g,
+        None => match whole_volume_geometry(dom, &c.mbr0, part_n, n, announce) {
+            Some(g) => g,
+            None => return Err(catalog::tf("fix_no_partition_found", &[&part_n])),
+        },
+    };
     let geom = BootGeom { base, end };
     let boot0 = read_sector_of(&mut *dom.src, base).ok_or_else(|| catalog::t("fs_sector0_read_err"))?;
     let backup_lba = match fsops::detect_boot(&boot0) {
@@ -1096,7 +1138,12 @@ fn fix_plan_boot(a: &FixArgs, dom: &mut FixDomain) -> Result<(Vec<SectorWrite>, 
                     None => Some(cand),
                 },
                 Some(b) if fsops::detect_boot(&b) == fsops::BootKind::Ntfs => Some(end),
-                _ => None,
+                // Ni el +6 ni el primario parsean: la copia NTFS del volumen
+                // puede ser la única sana — se comprueba en su sitio canónico,
+                // el último sector del dominio, antes de refusar.
+                _ => read_sector_of(&mut *dom.src, end)
+                    .filter(|b| fsops::detect_boot(b) == fsops::BootKind::Ntfs)
+                    .map(|_| end),
             }
         }
     };
@@ -1195,7 +1242,7 @@ fn run_fix_with(a: &FixArgs, ask: &dyn Fn() -> Option<String>) -> ExitCode {
             Ok(p) => (p, false),
             Err(e) => return fix_refusal(e),
         },
-        Target::Bootsector => match fix_plan_boot(a, &mut dom) {
+        Target::Bootsector => match fix_plan_boot(a, &mut dom, true) {
             Ok(x) => x,
             Err(e) => return fix_refusal(e),
         },
@@ -1457,7 +1504,7 @@ fn execute_plan(
     if revalidate {
         let nuevo = match a.target {
             Target::Gpt => fix_plan_gpt(a, dom, false),
-            Target::Bootsector => fix_plan_boot(a, dom).map(|(p, _)| p),
+            Target::Bootsector => fix_plan_boot(a, dom, false).map(|(p, _)| p),
         };
         if sigue_incompleta(&nuevo) {
             let cmd = format!(
@@ -2802,6 +2849,116 @@ mod tests {
         );
         assert_eq!(code, ExitCode::SUCCESS);
         assert_eq!(std::fs::read(&img).unwrap(), sano, "el +6 quedó idéntico al sector 0 sano");
+        limpiar(&img);
+    }
+
+    // ---- dominio sin tabla: la imagen de una partición (ensayo 2026-12-07)
+
+    /// Archivo con la réplica de partición, con los bytes indicados podridos.
+    fn img_particion(tag: &str, podrir: &[usize]) -> std::path::PathBuf {
+        let img = lab::imagen_temporal(tag);
+        let mut v = lab::imagen_particion_ntfs(1024);
+        for at in podrir {
+            corromper(&mut v, *at);
+        }
+        std::fs::write(&img, &v).unwrap();
+        img
+    }
+
+    /// FixArgs de laboratorio para bootsector sobre una imagen.
+    fn args_bootsector(img: &std::path::Path, extra: &[&str]) -> FixArgs {
+        let mut v = vec![img.to_string_lossy().into_owned()];
+        v.extend(extra.iter().map(|s| s.to_string()));
+        parse_fix_args(Target::Bootsector, &v).expect("el pedido del banco es válido")
+    }
+
+    #[test]
+    fn la_imagen_de_particion_sin_tabla_se_dictamina_sana_sin_escribir() {
+        // la réplica lleva texto de bootstrap donde una tabla declararía entradas:
+        // ninguna geometría debe tomarlo por tabla. El medio se lee como volumen
+        // único y sus dos copias de arranque están sanas: dictamen honesto.
+        let img = img_particion("t15_imagen_sana", &[]);
+        let antes = std::fs::read(&img).unwrap();
+        let a = args_bootsector(&img, &["--partition", "1"]);
+        let (_d, mut dom) = open_fix(&a).unwrap();
+        let (plan, _difiere) = fix_plan_boot(&a, &mut dom, false).unwrap();
+        assert!(plan.is_empty(), "par sano: cero escrituras, jamás una geometría de fantasma");
+        drop(dom);
+        assert_eq!(
+            cli_fix(&[
+                arg("bootsector"),
+                img.to_string_lossy().into_owned(),
+                arg("--partition"),
+                arg("1"),
+                arg("--dry-run"),
+            ]),
+            ExitCode::SUCCESS,
+            "el dictamen sobre la copia de partición es sano",
+        );
+        assert_eq!(std::fs::read(&img).unwrap(), antes, "el ensayo no toca el dominio");
+        assert_eq!(std::fs::read_dir(img.parent().unwrap()).unwrap().count(), 1, "ensayo: cero artefactos");
+        limpiar(&img);
+    }
+
+    #[test]
+    fn la_copia_de_particion_podrida_se_repara_desde_la_copia_del_final() {
+        // el arranque primario podrido hasta perder su firma: lo que sobrevive
+        // es la copia del último sector del volumen, y desde ella se proyecta
+        // — jamás desde una suposición.
+        let img = img_particion("t15_imagen_rota", &[5]); // rompe la firma «NTFS» del primario
+        let podrido = std::fs::read(&img).unwrap();
+        let espejo = podrido[(1024 - 1) * SS..1024 * SS].to_vec();
+        let a = args_bootsector(&img, &["--partition", "1"]);
+        let (_d, mut dom) = open_fix(&a).unwrap();
+        let (plan, diferencia) = fix_plan_boot(&a, &mut dom, false).unwrap();
+        assert_eq!(plan.len(), 1, "solo el primario podrido se proyecta a escritura");
+        assert_eq!(plan[0].lba, 0);
+        assert_eq!(plan[0].kind, WriteKind::BootPrimary);
+        assert_eq!(plan[0].origin, OriginRef::BackupCopy, "la fuente es la copia sana del final");
+        assert_eq!(plan[0].bytes, espejo, "copia exacta del espejo, no invención");
+        assert!(diferencia, "se declara que las dos copias no eran idénticas");
+        drop(dom);
+        assert_eq!(
+            cli_fix(&[
+                arg("bootsector"),
+                img.to_string_lossy().into_owned(),
+                arg("--partition"),
+                arg("1"),
+                arg("--dry-run"),
+            ]),
+            ExitCode::SUCCESS,
+            "el ensayo termina bien tras proyectar",
+        );
+        assert_eq!(std::fs::read(&img).unwrap(), podrido, "ensayo: dominio intacto");
+        assert_eq!(std::fs::read_dir(img.parent().unwrap()).unwrap().count(), 1, "ensayo: cero artefactos");
+        limpiar(&img);
+    }
+
+    #[test]
+    fn las_entradas_de_tabla_fuera_del_medio_no_son_geometria() {
+        // marca 55AA con entradas que declaran sectores más allá del dominio y
+        // ninguna copia de arranque que parsee: refus honesto, no lectura a
+        // ciegas hacia un sector inexistente (el fallo que el ensayo de campo
+        // destapó sobre la imagen real).
+        let img = lab::imagen_temporal("t15_entradas_falsas");
+        let mut v = vec![0u8; 1024 * SS];
+        v[510] = 0x55;
+        v[511] = 0xAA;
+        v[446 + 8..446 + 12].copy_from_slice(&0x61696369u32.to_le_bytes()); // start fuera del medio
+        v[446 + 12..446 + 16].copy_from_slice(&0x0d2e2e72u32.to_le_bytes()); // sectores fuera del medio
+        std::fs::write(&img, &v).unwrap();
+        assert_eq!(
+            cli_fix(&[
+                arg("bootsector"),
+                img.to_string_lossy().into_owned(),
+                arg("--partition"),
+                arg("1"),
+                arg("--dry-run"),
+            ]),
+            ExitCode::from(1),
+            "una tabla que no cabe en el medio no es tabla: refus",
+        );
+        assert_eq!(std::fs::read_dir(img.parent().unwrap()).unwrap().count(), 1, "refus: cero artefactos");
         limpiar(&img);
     }
 

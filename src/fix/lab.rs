@@ -48,6 +48,21 @@ pub fn ntfs_boot_sector() -> Vec<u8> {
     s
 }
 
+/// Réplica del producto de campo: copia de una partición sin tabla propia.
+/// El sector 0 es su propio arranque NTFS con texto de bootstrap en
+/// 446..462 — donde un MBR declararía entradas: ruido que ninguna geometría
+/// debe tomar por tabla — y su copia exacta en el último sector del dominio.
+pub fn imagen_particion_ntfs(sectors: usize) -> Vec<u8> {
+    assert!(sectors >= 8, "el laboratorio de particiones necesita al menos 8 sectores");
+    let mut boot = ntfs_boot_sector();
+    boot[446..462].copy_from_slice(b"ra reiniciar...\r");
+    put_u64(&mut boot, 0x28, sectors as u64 - 1); // sectors_nbr = span(0..=end)
+    let mut img = vec![0u8; sectors * SS];
+    img[..SS].copy_from_slice(&boot);
+    img[(sectors - 1) * SS..sectors * SS].copy_from_slice(&boot);
+    img
+}
+
 /// Sector de arranque FAT32 mínimo pero coherente: 512 B/sector, 4/clúster,
 /// reservado 32, 2 FAT de 4 sectores, raíz en clúster 2, FSInfo en +1 y
 /// respaldo en +6 (`parse_fat32_bpb` los exige declarados).

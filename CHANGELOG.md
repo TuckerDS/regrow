@@ -6,6 +6,19 @@ y el versionado sigue [Semantic Versioning](https://semver.org/lang/es/).
 
 ## [Unreleased]
 
+### Arreglado
+
+- `fix bootsector` sobre una imagen que es copia de una partición (sin tabla
+  de particiones propia): ya no falla al localizar la geometría. Las entradas
+  de tabla que declaran sectores fuera del medio se descartan como geometría
+  —en una imagen así las cuatro «entradas» no son tabla sino el bootstrap del
+  propio arranque—; cuando ninguna tabla es legible pero una copia de arranque
+  parsea en su colocación canónica (sector 0, último sector del volumen, +6
+  en FAT32), el medio se lee como un único volumen con la interpretación
+  declarada, y su partición 1 es el dominio completo. El par NTFS busca además
+  su contraparte en el último sector del dominio cuando ni el primario ni el
+  +6 parsean. Sobre discos con tabla legible ningún comportamiento cambia.
+
 ## [0.9.0-alpha.3] - 2026-12-07
 
 ### Fixed
