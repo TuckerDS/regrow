@@ -6,6 +6,17 @@ y el versionado sigue [Semantic Versioning](https://semver.org/lang/es/).
 
 ## [Unreleased]
 
+## [0.9.0-alpha.3] - 2026-12-07
+
+### Fixed
+
+- Windows: una corrida sobre un nodo crudo sintetizado como archivo regular
+  (`--dev <archivo>`, los loops de prueba) ya no refusaba al abrir: la
+  sonda de longitud del dispositivo rechazaba el handle del archivo, y ahora
+  la longitud se lee del sistema de archivos cuando la ruta es un archivo
+  regular con tamaño. Un handle de dispositivo o directorio que no responda
+  a la sonda sigue refusando honesto. En Unix y macOS nada cambia.
+
 ## [0.9.0-alpha.2] - 2026-12-07
 
 ### Añadido
