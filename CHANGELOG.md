@@ -6,6 +6,8 @@ y el versionado sigue [Semantic Versioning](https://semver.org/lang/es/).
 
 ## [Unreleased]
 
+## [0.9.0-alpha.4] - 2026-12-07
+
 ### Arreglado
 
 - `fix bootsector` sobre una imagen que es copia de una partición (sin tabla
